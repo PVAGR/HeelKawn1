@@ -120,6 +120,13 @@ var home_tile: Vector2i = Vector2i(-1, -1)
 ## This prevents duplicate death events, biography spam, and legacy duplication
 var is_dead: bool = false
 
+## Corpse retention: tick at which this dead pawn's node is removed from the
+## world (mourning/burial window). -1 = alive or no removal scheduled. Set in
+## HeelKawnian._die(), consumed by the dead-pawn early-out in _on_world_tick.
+## Stored in save/load so corpses neither resurrect nor linger forever.
+const CORPSE_RETENTION_TICKS: int = 6000
+var corpse_remove_tick: int = -1
+
 ## Display color used by the v1 circle renderer. Will be replaced by a sprite
 ## once we have pawn art. Kept on the data so it survives save/load.
 var color: Color = Color.WHITE
@@ -219,6 +226,10 @@ var clan_influence: float = 0.0
 ## Stage 4: Settlement/Homestead
 ## Settlement ID (-1 if not in a settlement)
 var settlement_id: int = -1
+## Home-origin settlement (stable center_region): where this pawn's household
+## story began / last belonged. Survives polity dissolution so cultural memory
+## has an explicit field instead of a dangling current-membership id.
+var home_settlement_id: int = -1
 ## Diaspora tracking: origin settlement for exiled pawns (-1 = native)
 var _diaspora_origin: int = -1
 ## Diaspora tracking: tick when this pawn was exiled
@@ -3968,6 +3979,14 @@ func to_save_dict() -> Dictionary:
 		"life_path_total": life_path_total,
 		"life_path_contributions": life_path_contributions.duplicate(true),
 		"regions_visited": regions_visited.duplicate(true),
+		"is_dead": is_dead,
+		"corpse_remove_tick": corpse_remove_tick,
+		"settlement_id": settlement_id,
+		"home_settlement_id": home_settlement_id,
+		"household_id": household_id,
+		"spouse_id": spouse_id,
+		"homestead_x": homestead_tile.x,
+		"homestead_y": homestead_tile.y,
 	}
 
 
@@ -4188,6 +4207,14 @@ static func from_save_dict(d: Dictionary) -> HeelKawnianData:
 		p.regions_visited = (d["regions_visited"] as Dictionary).duplicate(true)
 	# Restore agent bayes data if present
 	p.agent_bayes_data = d.get("agent_bayes", {}) if d.has("agent_bayes") else {}
+	# Restore death + membership continuity (absent in old saves -> defaults).
+	p.is_dead = bool(d.get("is_dead", false))
+	p.corpse_remove_tick = int(d.get("corpse_remove_tick", -1))
+	p.settlement_id = int(d.get("settlement_id", -1))
+	p.home_settlement_id = int(d.get("home_settlement_id", -1))
+	p.household_id = int(d.get("household_id", -1))
+	p.spouse_id = int(d.get("spouse_id", -1))
+	p.homestead_tile = Vector2i(int(d.get("homestead_x", -1)), int(d.get("homestead_y", -1)))
 	# End neural network / trait restore block; always return constructed HeelKawnianData
 	return p
 

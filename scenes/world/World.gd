@@ -616,6 +616,14 @@ func set_feature(x: int, y: int, feature: int) -> bool:
 	var i: int = data.index(x, y)
 	if data.features[i] == feature:
 		return false
+	# Bed registry truth: every feature mutation funnels through here, so keep
+	# _bed_tiles in sync or destroyed/overwritten beds linger as phantoms and
+	# housing pressure reads 0 while no usable bed exists.
+	var old_feature: int = int(data.features[i])
+	if old_feature == TileFeature.Type.BED and feature != TileFeature.Type.BED:
+		unregister_bed(Vector2i(x, y))
+	elif old_feature != TileFeature.Type.BED and feature == TileFeature.Type.BED:
+		register_bed(Vector2i(x, y))
 	data.features[i] = feature
 	RemnantMemory.on_feature_set(self, x, y, feature)
 	# Track for erosion

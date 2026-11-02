@@ -141,6 +141,41 @@ func alive_pawn_count() -> int:
 	return _alive_pawns_count_cache
 
 
+## Authoritative pawn-coherence snapshot for the [PAWN_COHERENCE] marker.
+## Compares every enumeration path so scene/registry/accessor disagreements
+## are visible in one line instead of scattered diagnostics. Read-only.
+func get_coherence_snapshot() -> Dictionary:
+	var reg_total: int = pawns.size()
+	var reg_alive: int = 0
+	var corpses: int = 0
+	var seen: Dictionary = {}
+	var dup_ids: int = 0
+	for p in pawns:
+		if p == null or not is_instance_valid(p) or p.data == null:
+			continue
+		var pid: int = int(p.data.id)
+		if seen.has(pid):
+			dup_ids += 1
+		else:
+			seen[pid] = true
+		if bool(p.data.is_dead):
+			corpses += 1
+		else:
+			reg_alive += 1
+	var scene_kids: int = get_child_count()
+	var access_alive: int = 0
+	if PawnAccess != null and PawnAccess.has_method("find_alive_pawns"):
+		access_alive = PawnAccess.find_alive_pawns().size()
+	return {
+		"registry_total": reg_total,
+		"registry_alive": reg_alive,
+		"corpses": corpses,
+		"scene_children": scene_kids,
+		"pawn_access": access_alive,
+		"stable_id_duplicates": dup_ids,
+	}
+
+
 func _prune_invalid_pawns() -> void:
 	var changed: bool = false
 	var i: int = pawns.size() - 1

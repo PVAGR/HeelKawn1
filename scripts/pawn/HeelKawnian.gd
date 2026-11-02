@@ -1236,7 +1236,10 @@ func _apply_pawn_time_lane(sim_dt: float) -> void:
 			})
 			data.add_mood_event(MoodEvent.Type.JOY, 30.0, 500)
 			if data.life_stage == HeelKawnianData.LifeStage.ADULT and data.household_id < 0:
-				_create_household()
+				# A founder coming of age constitutes their own household
+				# (single-person household is legitimate) — registered, not
+				# a discarded id. Pairing/merging happens later socially.
+				join_household(_create_household())
 			if data.life_stage == HeelKawnianData.LifeStage.ELDER:
 				data.max_health = maxf(50.0, data.max_health - 10.0)
 			elif data.life_stage == HeelKawnianData.LifeStage.ANCIENT:
@@ -4475,6 +4478,13 @@ func _apply_authoritative_continuous_frontier(frontier_seconds: float) -> bool:
 		return false
 	if not _pawn_sim_tick_armed:
 		return false
+	if bool(data.is_dead):
+		# Corpses integrate nothing (their hunger would otherwise decay to
+		# -infinity while health stays frozen, producing phantom starving
+		# readings). Still advance the cursor and report success so dead
+		# pawns never block the pawn_continuous lane-min.
+		_pc_integrated_through = frontier_seconds
+		return true
 	if _pc_integrated_through < 0.0:
 		if SimulationClock != null and SimulationClock.has_method("get_committed_world_time_seconds"):
 			_pc_integrated_through = float(SimulationClock.get_committed_world_time_seconds())
@@ -4506,8 +4516,21 @@ func _on_world_tick(_tick: int) -> void:
 	if data == null:
 		return
 
-	# CRITICAL: Dead pawns do NOT process ticks
+	# CRITICAL: Dead pawns do NOT process ticks. After the corpse retention
+	# window they are removed from the world entirely (see _die): without
+	# removal, dead nodes accumulated in the spawner registry and scene tree
+	# while excluded from every living-pawn query.
 	if data.is_dead:
+		var tick_now: int = GameManager.tick_count if GameManager != null else -1
+		if tick_now >= 0 and int(data.corpse_remove_tick) >= 0 and tick_now >= int(data.corpse_remove_tick):
+			var sp: PawnSpawner = _resolve_pawn_spawner()
+			if sp != null and sp.has_method("remove_pawn"):
+				sp.remove_pawn(self)
+				return
+			# Fallback: spawner unreachable — free directly so the corpse can
+			# never anchor quorums or counts again.
+			remove_from_group("pawns")
+			queue_free()
 		return
 
 	var _profiler_start: int = Time.get_ticks_usec() if TickProfiler != null and TickProfiler.is_enabled() else 0
@@ -4886,6 +4909,15 @@ func _apply_authoritative_discrete_frontier(frontier_seconds: float) -> bool:
 		return false
 	if not _pawn_sim_tick_armed:
 		return false
+	if bool(data.is_dead):
+		# Corpses deliberate nothing: clear any queued deadlines and advance
+		# applied-through to F so dead pawns never pin the pawn_discrete
+		# lane-min (their frozen IDLE state would otherwise queue unconsumed
+		# deadlines forever, one watchdog eviction after another).
+		_discrete_due_deadlines.clear()
+		_next_decision_world_time = frontier_seconds
+		_discrete_applied_through = maxf(_discrete_applied_through, frontier_seconds)
+		return true
 	if _discrete_applied_through < 0.0:
 		var seed: float = frontier_seconds
 		if SimulationClock != null and SimulationClock.has_method("get_committed_world_time_seconds"):
@@ -9766,6 +9798,18 @@ func _resolve_pawn_spawner() -> PawnSpawner:
 	return main_node.get_node_or_null("WorldViewport/PawnSpawner") as PawnSpawner
 
 
+## Household registry access. KinshipSystem lives behind SocialManager
+## (SocialManager itself exposes NO household methods — every prior call
+## through "/root/SocialManager" with create/add/get_household_* silently
+## no-oped, which is why zero households ever formed). Always resolve the
+## real KinshipSystem here.
+func _kinship() -> Node:
+	var sm: Node = get_node_or_null("/root/SocialManager")
+	if sm != null and sm.has_method("get_kinship_system"):
+		return sm.call("get_kinship_system")
+	return get_node_or_null("/root/KinshipSystem")
+
+
 func _alive_pawns_from_spawner(spawner: PawnSpawner) -> Array:
 	var candidates: Array = []
 	if spawner == null:
@@ -10821,15 +10865,17 @@ func marry(spouse: HeelKawnian) -> void:
 	data.trust[spouse_id] = 90.0
 	spouse.data.trust[int(data.id)] = 90.0
 	
-	# Create household if neither has one
+	# Create household if neither has one (registered in KinshipSystem via
+	# join_household — never bare ids, which the registry cannot resolve).
 	if data.household_id == -1 and spouse.data.household_id == -1:
 		var new_household_id: int = _create_household()
-		data.household_id = new_household_id
-		spouse.data.household_id = new_household_id
+		if new_household_id >= 0:
+			join_household(new_household_id)
+			spouse.join_household(new_household_id)
 	elif data.household_id != -1:
-		spouse.data.household_id = data.household_id
+		spouse.join_household(data.household_id)
 	elif spouse.data.household_id != -1:
-		data.household_id = spouse.data.household_id
+		join_household(spouse.data.household_id)
 	
 	data.append_biography_line("Married %s (pawn_id=%d)" % [spouse.data.display_name, spouse_id])
 	spouse.data.append_biography_line("Married %s (pawn_id=%d)" % [data.display_name, int(data.id)])
@@ -10911,14 +10957,16 @@ func have_child(partner: HeelKawnian) -> int:
 
 
 func _create_household() -> int:
-	# Create via SocialManager when available; keep deterministic fallback for safety.
+	# Create in the REAL registry (KinshipSystem). Never return a phantom id:
+	# an unregistered number is worse than none (it fakes membership the
+	# registry cannot resolve). -1 means "no household yet", honestly.
 	if data != null:
-		var kin: Node = get_node_or_null("/root/SocialManager")
+		var kin: Node = _kinship()
 		if kin != null and kin.has_method("create_household"):
 			var created: int = int(kin.call("create_household", int(data.id)))
 			if created >= 0:
 				return created
-	return WorldRNG.stream_seed(_pawn_stream("household_id"), _pawn_salt(53)) % 10000
+	return -1
 
 
 func join_household(household_id: int) -> void:
@@ -10930,7 +10978,7 @@ func join_household(household_id: int) -> void:
 	if int(data.household_id) == household_id:
 		return
 	data.household_id = household_id
-	var kin: Node = get_node_or_null("/root/SocialManager")
+	var kin: Node = _kinship()
 	if kin != null:
 		if kin.has_method("add_to_household"):
 			var joined: bool = bool(kin.call("add_to_household", household_id, int(data.id)))
@@ -10967,6 +11015,12 @@ func _maybe_form_household() -> void:
 			best_rapport = rapport
 			best = p
 	if best == null:
+		# No partner in reach: an adult alone long enough (10 in-game days
+		# after birth) constitutes their own solo household rather than
+		# remaining household-less forever. Tick-based, deterministic.
+		var tick_now: int = GameManager.tick_count if GameManager != null else 0
+		if tick_now - int(data.birth_tick) >= 6000:
+			join_household(_create_household())
 		return
 	var new_hh: int = _create_household()
 	if new_hh >= 0:
@@ -10985,7 +11039,7 @@ func leave_household() -> void:
 	var old_household: int = data.household_id
 	if old_household < 0:
 		return
-	var kin: Node = get_node_or_null("/root/SocialManager")
+	var kin: Node = _kinship()
 	var former_members: Array = []
 	if kin != null and kin.has_method("get_household_members"):
 		former_members = kin.call("get_household_members", old_household)
@@ -11013,7 +11067,7 @@ func get_household_stability() -> float:
 	
 	var stability: float = 0.0
 	var household_members: int = 0
-	var kin: Node = get_node_or_null("/root/SocialManager")
+	var kin: Node = _kinship()
 	if kin != null and kin.has_method("get_household_members"):
 		var members: Array = kin.call("get_household_members", int(data.household_id))
 		for other_id in members:
@@ -11125,6 +11179,50 @@ func get_total_labor_contributions() -> int:
 	return total
 
 
+## Structured personal reason trace (observer UI + F10 WHY).
+## Derived ONLY from live simulation state — current job + its stamped
+## need-source (reason/issuer_role), vital needs, household/homestead bond,
+## and settlement membership. No LLM, no fabrication: every line names the
+## field it came from so two pawns under one pressure can show different
+## reasons for different choices.
+func get_reason_trace() -> Dictionary:
+	var action: String = get_state_name() if has_method("get_state_name") else str(_state)
+	var reason: String = "idle"
+	var facts: Array[String] = []
+	if data == null:
+		return {"action": action, "reason": reason, "facts": facts}
+	if _current_job != null and is_instance_valid(_current_job):
+		action = Job.describe_type(int(_current_job.type))
+		reason = str(_current_job.reason) if str(_current_job.reason) != "" else "claimed_open_job"
+		facts.append("job#%d %s" % [int(_current_job.id), action])
+		if str(_current_job.reason) != "":
+			facts.append("need_source=%s" % str(_current_job.reason))
+		if int(_current_job.issuer_pawn_id) >= 0:
+			facts.append("issuer_pawn=%d role=%s" % [int(_current_job.issuer_pawn_id), str(_current_job.issuer_role)])
+		elif str(_current_job.issuer_role) != "":
+			facts.append("issuer=%s" % str(_current_job.issuer_role))
+	# Vital needs that modulate the choice (thresholds match the eat/sleep gates).
+	if float(data.hunger) <= 20.0:
+		facts.append("hunger=%.0f starving" % float(data.hunger))
+	elif float(data.hunger) <= 45.0:
+		facts.append("hunger=%.0f hungry" % float(data.hunger))
+	if float(data.rest) <= 25.0:
+		facts.append("rest=%.0f exhausted" % float(data.rest))
+	if float(data.health) < 50.0:
+		facts.append("health=%.0f hurt" % float(data.health))
+	# Household / home bond.
+	if int(data.household_id) >= 0:
+		facts.append("household=%d" % int(data.household_id))
+	if data.homestead_tile != Vector2i(-1, -1):
+		facts.append("home=(%d,%d)" % [data.homestead_tile.x, data.homestead_tile.y])
+	if int(data.spouse_id) >= 0:
+		facts.append("spouse=%d" % int(data.spouse_id))
+	# Settlement bond (stable center_region id).
+	if int(data.settlement_id) >= 0:
+		facts.append("settlement=%d" % int(data.settlement_id))
+	return {"action": action, "reason": reason, "facts": facts}
+
+
 ## Stage 4: Settlement/Homestead
 
 func join_settlement(settlement_id: int) -> void:
@@ -11183,7 +11281,13 @@ func _maybe_update_settlement_membership() -> void:
 	var region_key: int = _WM._region_key(data.tile_pos.x, data.tile_pos.y)
 	var center_rk: int = SettlementMemory.get_center_region_for_region(region_key)
 	if center_rk >= 0:
-		var sid: int = SettlementMemory.get_settlement_id_for_region(region_key)
+		# Authoritative identity: store the STABLE center_region key, not the
+		# legacy array index (which churns on every recompute re-sort and
+		# caused the 3->7->-1->3 membership bounce). Ruler/chief lookups,
+		# stockpiles, and jobs all key on center_region.
+		var sid: int = SettlementMemory.get_stable_settlement_id_for_region(region_key)
+		if sid < 0:
+			sid = center_rk
 		if sid >= 0 and sid != data.settlement_id:
 			join_settlement(sid)
 	else:
@@ -11932,6 +12036,15 @@ func _die(_p_cause: String = "") -> void:
 	# CRITICAL: Mark pawn as dead FIRST to prevent re-entry and duplicate death processing
 	if data != null:
 		data.is_dead = true
+		# Corpse retention window (mourning/burial): the node stays in the world
+		# so witnesses, memorials, and grave rites can reference it, then the
+		# dead-branch in _on_world_tick removes it via the spawner. Without
+		# this, corpses accumulated forever and poisoned every pawn count,
+		# membership quorum, and AI sample downstream (scene=27 vs alive=3).
+		if GameManager != null:
+			data.corpse_remove_tick = GameManager.tick_count + HeelKawnianData.CORPSE_RETENTION_TICKS
+		else:
+			data.corpse_remove_tick = HeelKawnianData.CORPSE_RETENTION_TICKS
 		# Religion: death events may create Death God believers among witnesses
 		if ReligionSystem != null:
 			ReligionSystem.on_significant_event(int(data.id), "death", 1.0)

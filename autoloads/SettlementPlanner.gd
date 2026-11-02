@@ -42,14 +42,24 @@ var _last_plan_tick: int = -1_000_000_000
 var _last_build_intent_tick: Dictionary = {}
 @onready var SpatialManager = get_node_or_null("/root/SpatialManager") # ARCHITECT T006
 var _plan_rr_cursor: int = 0
-## Budget tracking: disabled — planner runs uncapped.
-static var _plan_budget_usec: int = 0
+## Real pass budget: bounds the 47ms hotspot without aborting mid-mutation
+## (job posts are atomic; a budget break only defers lower-priority rules to
+## the next pass, and the round-robin cursor preserves coverage). Same
+## cursor-spreading convention as the construction seeder.
+const PLANNER_PASS_BUDGET_USEC: int = 8000
+static var _plan_budget_usec: int = 8000
 static var _plan_start_usec: int = 0
+## Last-pass telemetry for diagnostics.
+static var _plan_last_usec: int = 0
+static var _plan_last_processed: int = 0
+static var _plan_last_budget_hit: bool = false
 
 
-## Budget check: always returns false (no throttling).
+## Budget check: true once the current pass consumed its time slice.
 static func _budget_exceeded() -> bool:
-	return false
+	if _plan_start_usec <= 0:
+		return false
+	return Time.get_ticks_usec() - _plan_start_usec >= _plan_budget_usec
 
 
 func plan(world: World, main: Node2D, from_memory_dirty: bool) -> void:
@@ -71,11 +81,17 @@ func plan(world: World, main: Node2D, from_memory_dirty: bool) -> void:
 	var total: int = settlements.size()
 	if total <= 0:
 		return
+	_plan_start_usec = Time.get_ticks_usec()
+	_plan_budget_usec = PLANNER_PASS_BUDGET_USEC
+	_plan_last_budget_hit = false
 	var start_idx: int = _plan_rr_cursor % total
 	var max_settlements: int = _planner_pass_settlement_limit()
 	var processed: int = 0
 	var scanned: int = 0
 	while scanned < total and processed < max_settlements:
+		if _budget_exceeded():
+			_plan_last_budget_hit = true
+			break
 		var idx: int = (start_idx + scanned) % total
 		scanned += 1
 		var s: Variant = settlements[idx]
@@ -110,10 +126,24 @@ func plan(world: World, main: Node2D, from_memory_dirty: bool) -> void:
 		_plan_one_settlement(world, main, d, planning_regions)
 		processed += 1
 	_plan_rr_cursor = (start_idx + scanned) % total
+	_plan_last_usec = Time.get_ticks_usec() - _plan_start_usec
+	_plan_last_processed = processed
+	_plan_start_usec = 0
 
 
 static func _planner_pass_settlement_limit() -> int:
 	return PLANNER_MAX_SETTLEMENTS_PER_PASS
+
+
+## Read-only planner telemetry for the [CONSTRUCTION_PERF] marker.
+static func get_planner_snapshot() -> Dictionary:
+	return {
+		"last_usec": _plan_last_usec,
+		"last_processed": _plan_last_processed,
+		"budget_hit": _plan_last_budget_hit,
+		"budget_usec": PLANNER_PASS_BUDGET_USEC,
+		"over_budget": _plan_last_usec > PLANNER_PASS_BUDGET_USEC,
+	}
 
 
 static func _planner_interval_ticks() -> int:
@@ -128,7 +158,7 @@ static func _planner_interval_ticks() -> int:
 
 
 static func _planner_pass_budget_usec() -> int:
-	return 999999999
+	return PLANNER_PASS_BUDGET_USEC
 
 
 static func _planner_open_job_backpressure_limit() -> int:

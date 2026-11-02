@@ -344,7 +344,7 @@ func _build_stage_snapshot(settlement_id: int) -> Dictionary:
 	var pawns: Array[HeelKawnian] = _pawns_for_settlement(st, settlement_id)
 	var tech_score: int = _technology_score()
 	var knowledge_score: int = _knowledge_score(pawns)
-	var infrastructure_score: int = _infrastructure_score(st, center_region)
+	var infrastructure_score: int = _infrastructure_score(st, center_region, pawns.size())
 	var complexity_score: int = _complexity_score(pawns)
 	var quality_score: int = _quality_of_life_score(pawns)
 	var institution_score: int = _institution_score(pawns, st)
@@ -460,7 +460,7 @@ func _knowledge_score(pawns: Array[HeelKawnian]) -> int:
 	return mini(20, known_types.size() + record_bonus)
 
 
-func _infrastructure_score(st: Dictionary, center_region: int) -> int:
+func _infrastructure_score(st: Dictionary, center_region: int, living_count: int = 0) -> int:
 	var score: int = 0
 	if not st.is_empty():
 		var regs_v: Variant = st.get("regions", PackedInt32Array())
@@ -471,6 +471,12 @@ func _infrastructure_score(st: Dictionary, center_region: int) -> int:
 			score += 3
 		elif state == "reviving" or state == "recovering" or state == "revivable":
 			score += 1
+	# Built-event and stockpile points describe LIVING capability, not ruins:
+	# a dead civilization's 274 historical structures must not read as Bronze
+	# Age. Territory points above stand; inhabited activity below requires
+	# at least one living pawn in scope.
+	if living_count <= 0:
+		return mini(20, score)
 	if WorldMemory != null and WorldMemory.has_method("get_recent_events_for_settlement") and center_region >= 0:
 		var events: Array[Dictionary] = WorldMemory.get_recent_events_for_settlement(center_region, 128, true)
 		var built_count: int = 0
@@ -690,11 +696,12 @@ func _institution_score(pawns: Array[HeelKawnian], st: Dictionary) -> int:
 
 
 func _pawns_for_settlement(st: Dictionary, settlement_id: int) -> Array[HeelKawnian]:
-	var all_pawns: Array = PawnAccess.find_pawns()
+	var all_pawns: Array = PawnAccess.find_alive_pawns()
 	if st.is_empty() and settlement_id < 0:
 		var all_typed: Array[HeelKawnian] = []
 		for pawn in all_pawns:
-			all_typed.append(pawn)
+			if pawn != null and is_instance_valid(pawn) and pawn.data != null and not bool(pawn.data.is_dead):
+				all_typed.append(pawn)
 		return all_typed
 	var out: Array[HeelKawnian] = []
 	var center_region: int = int(st.get("center_region", settlement_id)) if not st.is_empty() else settlement_id
@@ -706,6 +713,8 @@ func _pawns_for_settlement(st: Dictionary, settlement_id: int) -> Array[HeelKawn
 	for p in all_pawns:
 		if p == null or not is_instance_valid(p) or p.data == null:
 			continue
+		if bool(p.data.is_dead):
+			continue
 		var pawn_sid: int = int(p.data.settlement_id)
 		var pawn_rk: int = WorldMemory._region_key(p.data.tile_pos.x, p.data.tile_pos.y) if WorldMemory != null else -1
 		if pawn_sid == settlement_id or pawn_sid == center_region or regions.has(pawn_rk):
@@ -716,9 +725,13 @@ func _pawns_for_settlement(st: Dictionary, settlement_id: int) -> Array[HeelKawn
 func _settlement_for_id(settlement_id: int) -> Dictionary:
 	if SettlementMemory == null or not SettlementMemory.has_method("get_settlements"):
 		return {}
+	# Stable identity only: match center_region (or legacy settlement_id field).
+	# Never index the array by id — ids are region keys, not positions.
+	if SettlementMemory.has_method("resolve_settlement_by_stable_id"):
+		var rst: Dictionary = SettlementMemory.resolve_settlement_by_stable_id(settlement_id)
+		if not rst.is_empty() and bool(rst.get("is_formal_settlement", false)):
+			return rst
 	var settlements: Array = SettlementMemory.get_formal_settlements()
-	if settlement_id >= 0 and settlement_id < settlements.size() and settlements[settlement_id] is Dictionary:
-		return (settlements[settlement_id] as Dictionary).duplicate(true)
 	for st_v in settlements:
 		if not (st_v is Dictionary):
 			continue

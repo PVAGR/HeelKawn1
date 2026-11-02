@@ -130,6 +130,16 @@ var _polity_last_region_count: Dictionary = {}
 var _polity_merge_stub_since: Dictionary = {}
 ## center_region -> formal founding chronicle already written.
 var _polity_formal_announced: Dictionary = {}
+## Historical founding registry: center_region -> {founding_tick,
+## founding_reason, last_seen_tick, empty_streak, active}. FOUNDING IS A
+## HISTORICAL FACT: once a proto formalizes, its identity survives recompute
+## re-sorts, member movement, and single failed gate evaluations. It ends only
+## via explicit causal transition (sustained emptiness, collapse, merge).
+## Consecutive empty recomputes before an inhabited formal identity ends.
+const FORMAL_EMPTY_END_STREAK: int = 3
+var _historical_formal: Dictionary = {}
+## Centers seen as protos (for proto_created / proto_faded lifecycle events).
+var _seen_proto_centers: Dictionary = {}
 
 ## Phase 8 HUD overlay: bundle lines for proof observability ([Main] listens in debug builds).
 signal phase8_proof_bundle_emitted(bundle_line: String)
@@ -498,9 +508,15 @@ func recompute(_world: World, budget_usec: int = -1) -> void:
 	# evaluated: every proto kept guild_candidate_reason="not_evaluated", formal
 	# settlements were re-cleared on each rebuild, and nothing ever formalized.
 	_apply_guild_settlement_gate(_world)
+	# Proto lifecycle + merging run on EVERY recompute like the gate (bounded
+	# O(S) work with cached indexes): at 200x the budget return below would
+	# otherwise skip them forever and empty protos would pile up without bound.
+	_fade_empty_protos()
+	merge_small_settlements()
+	_track_seen_proto_centers()
+	_repair_dangling_memberships()
 	if budget_usec >= 0 and Time.get_ticks_usec() - _recomp_start >= budget_usec:
 		return
-	merge_small_settlements()
 	_prune_settlement_state_truth_hysteresis()
 	_update_governance_state()
 	_apply_persisted_governance_forms()
@@ -770,10 +786,24 @@ func describe_infrastructure_formal_gate(st: Dictionary, center_tile: Vector2i) 
 func _has_local_stockpile(center_rk: int) -> bool:
 	if center_rk < 0 or StockpileManager == null:
 		return false
+	# Accept EITHER stable center_region ids (post-fix zones) OR legacy array-index
+	# ids (pre-fix zones): fall back to region-containment so a zone physically
+	# inside this settlement's regions counts even when its stored id uses the
+	# old convention. This is what makes sid=-1 / index-vs-key mismatches
+	# stop blocking infrastructure formalization.
+	var center_tile: Vector2i = SettlementPlanner._center_tile_of_region_key(center_rk)
 	for zone in StockpileManager.zones():
 		if zone == null or not is_instance_valid(zone):
 			continue
 		if int(zone.settlement_id) == center_rk:
+			return true
+		var zt: Vector2i = zone.tile
+		var zrk: int = WorldMemory._region_key(zt.x, zt.y) if WorldMemory != null else -1
+		if zrk >= 0 and get_center_region_for_region(zrk) == center_rk:
+			return true
+		if center_tile.x >= 0 and zone.chebyshev_distance_from(center_tile) <= 16:
+			# Proximity fallback: a stockpile at the camp counts even before
+			# ownership is stamped (bootstrap path creates zones with sid=-1).
 			return true
 	return false
 
@@ -799,6 +829,69 @@ func _formal_settlement_warmth_gate(candidate_center: Vector2i) -> Dictionary:
 			out["reason"] = "warmth_satisfied"
 			return out
 	return out
+
+
+## Event-driven lifecycle marker for the creator's next run. Prints ONLY on
+## transitions (founding / retention-regain / ending / proto appear / fade),
+## never per-tick.
+func _lifecycle_emit(event: String, center_rk: int, state: String, members: int, reason: String) -> void:
+	var tick: int = GameManager.tick_count if GameManager != null else -1
+	print("[SETTLEMENT_LIFECYCLE] tick=%d id=%d event=%s state=%s members=%d reason=%s" % [tick, center_rk, event, state, members, reason])
+
+
+## Record a new founding (or re-confirm an active one). First founding also
+## fires the polity_founded chronicle path via the existing announce guard.
+func _register_historical_formal(center_rk: int, reason: String, founding_tick: int) -> void:
+	var tick: int = GameManager.tick_count if GameManager != null else 0
+	var is_new: bool = not bool(_historical_formal.get(center_rk, {}).get("active", false)) and not _historical_formal.has(center_rk)
+	if not _historical_formal.has(center_rk):
+		_historical_formal[center_rk] = {}
+	var e: Dictionary = _historical_formal[center_rk] as Dictionary
+	if int(e.get("founding_tick", -1)) < 0:
+		e["founding_tick"] = founding_tick if founding_tick >= 0 else tick
+		e["founding_reason"] = reason
+	e["active"] = true
+	e["empty_streak"] = 0
+	e["last_seen_tick"] = tick
+	_historical_formal[center_rk] = e
+	if is_new:
+		_lifecycle_emit("formalized", center_rk, "active", -1, reason)
+
+
+## Refresh last-seen on a retained formal (gate failed but identity persists).
+func _touch_historical_formal(center_rk: int) -> void:
+	if not _historical_formal.has(center_rk):
+		return
+	var e: Dictionary = _historical_formal[center_rk] as Dictionary
+	e["last_seen_tick"] = GameManager.tick_count if GameManager != null else 0
+	if int(_historical_formal[center_rk].get("empty_streak", 0)) == 0:
+		e["empty_streak"] = 0
+	_historical_formal[center_rk] = e
+
+
+## End a formal identity through an explicit causal transition only.
+func _end_historical_formal(center_rk: int, reason: String) -> void:
+	if _historical_formal.has(center_rk):
+		(_historical_formal[center_rk] as Dictionary)["active"] = false
+		(_historical_formal[center_rk] as Dictionary)["end_reason"] = reason
+		(_historical_formal[center_rk] as Dictionary)["end_tick"] = GameManager.tick_count if GameManager != null else -1
+	_lifecycle_emit("formal_ended", center_rk, reason, 0, reason)
+
+
+## Count of historically-founded, still-active formal identities (survives gate
+## flicker; the honest "does a formal settlement exist" answer).
+func get_historical_formal_count() -> int:
+	var n: int = 0
+	for k in _historical_formal.keys():
+		if bool((_historical_formal[k] as Dictionary).get("active", false)):
+			n += 1
+	return n
+
+
+## True when this center holds an active historical founding (for membership
+## validation and coherence checks).
+func is_historical_formal_active(center_rk: int) -> bool:
+	return bool(_historical_formal.get(center_rk, {}).get("active", false))
 
 
 func _apply_guild_settlement_gate(world: World) -> void:
@@ -872,11 +965,49 @@ func _apply_guild_settlement_gate(world: World) -> void:
 		st["guild_candidate_path_component"] = int(gate.get("path_component", -1))
 		st["guild_candidate_stability_ticks"] = int(gate.get("stability_ticks", 0))
 		st["guild_candidate_reason"] = str(gate.get("reason", "unknown"))
-		st["is_formal_settlement"] = allowed
+		# HISTORICAL FOUNDING: the gate decides whether a proto BECOMES formal,
+		# never whether a founded settlement KEEPS its history. is_formal now
+		# derives from the historical registry (retained through ordinary
+		# member movement / one bad gate evaluation) and ends only through an
+		# explicit causal transition (sustained emptiness, collapse, merge).
+		var living_here: int = _pawns_in_settlement_indexed(st).size()
+		var collapsed: bool = is_collapsed_state(str(st.get("state", "")))
+		var was_formal: bool = bool(_historical_formal.get(center_rk, {}).get("active", false))
 		if allowed:
+			_register_historical_formal(center_rk, str(gate.get("reason", "guild_settlement")), int(gate.get("founding_tick", -1)))
+			st["is_formal_settlement"] = true
+		elif was_formal and not collapsed and living_here > 0:
+			_touch_historical_formal(center_rk)
+			st["is_formal_settlement"] = true
+			st["founding_reason"] = str(_historical_formal.get(center_rk, {}).get("founding_reason", "historical_retained"))
+			st["founding_tick"] = int(_historical_formal.get(center_rk, {}).get("founding_tick", -1))
+			_lifecycle_emit("formal_retained", center_rk, str(st.get("state", "")), living_here, str(gate.get("reason", "unknown")))
+		elif was_formal:
+			var end_reason: String = "abandoned_collapsed" if collapsed else "abandoned_empty"
+			if not collapsed and living_here <= 0:
+				var streak: int = int(_historical_formal.get(center_rk, {}).get("empty_streak", 0)) + 1
+				(_historical_formal[center_rk] as Dictionary)["empty_streak"] = streak
+				if streak < FORMAL_EMPTY_END_STREAK:
+					_touch_historical_formal(center_rk)
+					st["is_formal_settlement"] = true
+					st["founding_reason"] = "historical_retained_empty_%d" % streak
+					_lifecycle_emit("formal_retained", center_rk, str(st.get("state", "")), living_here, "empty_streak_%d" % streak)
+				else:
+					_end_historical_formal(center_rk, end_reason)
+					st["is_formal_settlement"] = false
+			else:
+				_end_historical_formal(center_rk, end_reason)
+				st["is_formal_settlement"] = false
+		else:
+			st["is_formal_settlement"] = false
+		# Retained formals keep formal presentation (kind/guild id) from their
+		# historical record — NOT from this pass's failed gate values.
+		var show_formal: bool = bool(st.get("is_formal_settlement", false))
+		if show_formal:
 			st["settlement_kind"] = "formal_settlement"
-			st["founding_reason"] = str(gate.get("reason", "guild_settlement"))
-			st["founding_tick"] = int(gate.get("founding_tick", -1))
+			if allowed:
+				st["founding_reason"] = str(gate.get("reason", "guild_settlement"))
+				st["founding_tick"] = int(gate.get("founding_tick", -1))
 			st["guild_id"] = "guild_%d_%d" % [center_rk, int(st.get("founding_tick", -1))]
 			if not _polity_formal_announced.has(center_rk) and WorldMemory != null:
 				var tick_now: int = GameManager.tick_count if GameManager != null else 0
@@ -911,6 +1042,11 @@ func _apply_guild_settlement_gate(world: World) -> void:
 			st["founding_reason"] = "guild_gate:%s" % str(gate.get("reason", "unknown"))
 			st["founding_tick"] = -1
 			st["guild_id"] = ""
+		# Authoritative identity stamp: stable center_region id + explicit
+		# proto lifecycle. Diagnostics and cross-system refs read THESE fields,
+		# never the array position. Stable across recompute re-sorts by design.
+		st["sid_stable"] = center_rk
+		st["lifecycle"] = "formal" if bool(st.get("is_formal_settlement", false)) else proto_lifecycle_state(st)
 		settlements[i] = st
 
 
@@ -1423,6 +1559,116 @@ func _count_beds_in_region_set(world: World, region_set: Dictionary) -> int:
 ## build anything.
 const MIN_MERGE_POP: int = 4
 const MAX_MERGE_REGION_DISTANCE: int = 6  # in region units (each region = 16x16 tiles)
+
+## Empty-proto streaks: center_region -> consecutive recomputes with zero
+## living members AND zero buildings. Non-historical protos fade after
+## PROTO_FADE_STREAK recomputes instead of lingering as ghost candidates.
+const PROTO_FADE_STREAK: int = 2
+var _proto_streaks: Dictionary = {}
+
+
+## Drop lifeless, infrastructure-less, history-less protos. Formal and
+## historically-founded settlements NEVER fade here (they end only via the
+## historical registry's explicit transitions). Runs before the budget gate.
+func _fade_empty_protos() -> void:
+	var i: int = settlements.size() - 1
+	while i >= 0:
+		if settlements[i] is Dictionary:
+			var st: Dictionary = settlements[i] as Dictionary
+			var center_rk: int = int(st.get("center_region", -1))
+			var is_formal: bool = bool(st.get("is_formal_settlement", false))
+			var historical: bool = bool(_historical_formal.get(center_rk, {}).get("active", false))
+			if center_rk >= 0 and not is_formal and not historical:
+				var living: int = _pawns_in_settlement_indexed(st).size()
+				var buildings: int = 0
+				var regv: Variant = st.get("regions", null)
+				if regv is PackedInt32Array:
+					for rk in (regv as PackedInt32Array):
+						buildings += int(WorldMeaning.get_region_meaning(int(rk)).get("buildings_constructed", 0))
+						if buildings > 0:
+							break
+				if living <= 0 and buildings <= 0:
+					var streak: int = int(_proto_streaks.get(center_rk, 0)) + 1
+					_proto_streaks[center_rk] = streak
+					if streak >= PROTO_FADE_STREAK:
+						_proto_streaks.erase(center_rk)
+						settlements.remove_at(i)
+						if _seen_proto_centers.has(center_rk):
+							_seen_proto_centers.erase(center_rk)
+							_lifecycle_emit("proto_faded", center_rk, "faded", 0, "empty_no_infrastructure")
+				else:
+					_proto_streaks[center_rk] = 0
+		i -= 1
+	# Drop streaks for centers no longer present (cluster re-formed elsewhere).
+	var present: Dictionary = {}
+	for st_v in settlements:
+		if st_v is Dictionary:
+			present[int((st_v as Dictionary).get("center_region", -2))] = true
+	for k in _proto_streaks.keys():
+		if not present.has(int(k)):
+			_proto_streaks.erase(k)
+
+
+## Track proto appearance for lifecycle events. New non-formal centers with
+## living members or buildings emit proto_created; silently-vanished centers
+## (e.g. absorbed by re-clustering) are pruned without spam.
+func _track_seen_proto_centers() -> void:
+	var present: Dictionary = {}
+	for st_v in settlements:
+		if not (st_v is Dictionary):
+			continue
+		var st: Dictionary = st_v as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		if center_rk < 0:
+			continue
+		present[center_rk] = true
+		if bool(st.get("is_formal_settlement", false)):
+			continue
+		if not _seen_proto_centers.has(center_rk):
+			_seen_proto_centers[center_rk] = true
+			var living: int = _pawns_in_settlement_indexed(st).size()
+			if living > 0:
+				_lifecycle_emit("proto_created", center_rk, str(st.get("settlement_kind", "camp")), living, str(st.get("guild_candidate_reason", "")))
+	for k in _seen_proto_centers.keys():
+		if not present.has(int(k)) and not bool(_historical_formal.get(int(k), {}).get("active", false)):
+			_seen_proto_centers.erase(k)
+
+
+## Clear current-membership ids no registry can resolve. A pawn whose sid
+## matches a current settlement center or an active historical identity keeps
+## it (possibly wandering). Otherwise the id is dangling: stash it to
+## home_settlement_id (origin memory, explicit field) and clear current
+## membership WITHOUT wiping the homestead — the home is real even when the
+## polity dissolved. Runs before the budget gate (bounded O(P)).
+func _repair_dangling_memberships() -> void:
+	var current: Dictionary = {}
+	for st_v in settlements:
+		if st_v is Dictionary:
+			current[int((st_v as Dictionary).get("center_region", -2))] = true
+	for p in _living_pawns():
+		if p == null or not is_instance_valid(p) or p.data == null:
+			continue
+		var sid: int = int(p.data.settlement_id)
+		if sid < 0:
+			continue
+		if current.has(sid):
+			continue
+		if bool(_historical_formal.get(sid, {}).get("active", false)):
+			continue
+		if int(p.data.home_settlement_id) < 0:
+			p.data.home_settlement_id = sid
+		p.data.settlement_id = -1
+		if WorldMemory != null:
+			WorldMemory.record_event({
+				"type": "settlement_detached",
+				"k": WorldMemory.Kind.SETTLEMENT_EVENT,
+				"t": GameManager.tick_count if GameManager != null else 0,
+				"pawn_id": int(p.data.id),
+				"pawn_name": str(p.data.display_name),
+				"settlement_id": sid,
+				"action": "detached_dangling",
+			})
+
 
 func merge_small_settlements() -> void:
 	if settlements.size() <= 1:
@@ -2189,12 +2435,96 @@ var _region_to_settlement_idx: Dictionary = {}
 
 ## Return the settlement array index for a given region key, or -1 if not in any settlement.
 ## Uses a cached map rebuilt on every recompute() for O(1) lookups.
+## LEGACY / UNSTABLE: indices churn when recompute() re-sorts the settlements
+## array. Do NOT store this in pawn/job/zone state. New code must use
+## get_stable_settlement_id_for_region() (center_region key). Kept only for
+## readers that genuinely index the settlements array (UI index views).
 func get_settlement_id_for_region(region_key: int) -> int:
 	if _region_to_settlement_idx.is_empty():
 		_rebuild_region_to_settlement_idx()
 	if _region_to_settlement_idx.has(region_key):
 		return int(_region_to_settlement_idx[region_key])
 	return -1
+
+
+## AUTHORITATIVE settlement identity: the stable center_region key for a member
+## region, or -1 when the region belongs to no settlement cluster. Unlike the
+## legacy array index, this survives recompute() re-sorts, save/load, and
+## formalization transitions. Pawn membership (HeelKawnianData.settlement_id),
+## Job.settlement_id, and Stockpile.settlement_id must store THIS value.
+## Proto-sites share the same identity space: a proto maturing into a formal
+## settlement keeps its center_region, so member refs never churn.
+func get_stable_settlement_id_for_region(region_key: int) -> int:
+	return get_center_region_for_region(region_key)
+
+
+## Resolve a settlement dict by stable id (center_region). Accepts a legacy
+## array index as a fallback for pre-fix saved state / readers, so old
+## sid values degrade gracefully instead of pointing at the wrong settlement.
+func resolve_settlement_by_stable_id(stable_id: int) -> Dictionary:
+	for st_v in settlements:
+		if st_v is Dictionary and int((st_v as Dictionary).get("center_region", -1)) == stable_id:
+			return (st_v as Dictionary).duplicate(true)
+	if stable_id >= 0 and stable_id < settlements.size() and settlements[stable_id] is Dictionary:
+		return (settlements[stable_id] as Dictionary).duplicate(true)
+	return {}
+
+
+## Explicit proto-site lifecycle for diagnostics and maturation.
+## Returns one of: "maturing" (near formal thresholds), "camp" (people+buildings),
+## "outpost" (people only), "works" (buildings only), "fading" (neither).
+func proto_lifecycle_state(st: Dictionary) -> String:
+	var pop: int = int(st.get("population", 0))
+	if pop <= 0:
+		var indexed: Array = _pawns_in_settlement_indexed(st)
+		pop = indexed.size()
+	var kind: String = str(st.get("settlement_kind", ""))
+	var reason: String = str(st.get("guild_candidate_reason", ""))
+	if bool(st.get("is_formal_settlement", false)):
+		return "formal"
+	if pop >= 3 and reason in ["needs_beds", "needs_hearth", "needs_storage", "insufficient_stability", "warmth_grace"]:
+		return "maturing"
+	if kind == "camp" or (pop >= 1 and int(st.get("buildings_constructed", 0)) >= 1):
+		return "camp"
+	if pop >= 1:
+		return "outpost"
+	if int(st.get("buildings_constructed", 0)) >= 1:
+		return "works"
+	return "fading"
+
+
+## Authoritative settlement-truth snapshot for F10 / diagnostics.
+## Formal and proto lists agree with get_formal_settlements()/get_proto_sites()
+## because they are built from the same array in one pass. Every entry carries
+## its stable id (center_region) so cross-system checks never use array indices.
+func get_settlement_truth_snapshot() -> Dictionary:
+	var formal: Array = []
+	var protos: Array = []
+	for st_v in settlements:
+		if not (st_v is Dictionary):
+			continue
+		var st: Dictionary = st_v as Dictionary
+		var entry: Dictionary = {
+			"stable_id": int(st.get("center_region", -1)),
+			"kind": str(st.get("settlement_kind", "")),
+			"formal": bool(st.get("is_formal_settlement", false)),
+			"lifecycle": ("formal" if bool(st.get("is_formal_settlement", false)) else proto_lifecycle_state(st)),
+			"reason": str(st.get("founding_reason", st.get("guild_candidate_reason", ""))),
+			"pop": int(st.get("population", 0)),
+			"members": int(st.get("guild_member_count", 0)),
+		}
+		if bool(entry["formal"]):
+			formal.append(entry)
+		else:
+			protos.append(entry)
+	return {
+		"formal_count": formal.size(),
+		"historical_formal_active": get_historical_formal_count(),
+		"proto_count": protos.size(),
+		"formal": formal,
+		"protos": protos,
+		"tick": GameManager.tick_count if GameManager != null else -1,
+	}
 
 func _rebuild_region_to_settlement_idx() -> void:
 	_region_to_settlement_idx.clear()
@@ -2251,7 +2581,14 @@ func _living_pawns() -> Array[HeelKawnian]:
 	var t: int = GameManager.tick_count if GameManager != null else 0
 	if t == _living_pawns_cache_tick:
 		return _living_pawns_cache
-	_living_pawns_cache = PawnAccess.find_pawns()
+	# LIVING ONLY: corpses (is_dead) must never count toward membership,
+	# population, quorums, or region indexes. find_pawns() includes the
+	# not-yet-removed dead, so filter explicitly here regardless of caller.
+	var all: Array[HeelKawnian] = PawnAccess.find_pawns()
+	_living_pawns_cache.clear()
+	for p in all:
+		if p != null and is_instance_valid(p) and p.data != null and not bool(p.data.is_dead):
+			_living_pawns_cache.append(p)
 	_living_pawns_cache_tick = t
 	# Build region→pawns index in the same pass
 	_pawns_by_region_cache.clear()
@@ -2477,13 +2814,30 @@ func to_save_dict() -> Dictionary:
 	var gf: Dictionary = {}
 	for k_any in _governance_form_by_center.keys():
 		gf[str(k_any)] = str(_governance_form_by_center[k_any])
-	return {"governance_forms": gf}
+	var hf: Dictionary = {}
+	for k_any in _historical_formal.keys():
+		var e: Variant = _historical_formal[k_any]
+		if e is Dictionary:
+			hf[str(k_any)] = (e as Dictionary).duplicate(true)
+	return {"governance_forms": gf, "historical_formal": hf}
 
 
 func from_save_dict(d: Variant) -> void:
 	_governance_form_by_center.clear()
+	_historical_formal.clear()
 	if d == null or not (d is Dictionary):
 		return
+	var hf_v: Variant = (d as Dictionary).get("historical_formal", {})
+	if hf_v is Dictionary:
+		for k_any in (hf_v as Dictionary).keys():
+			var ck: int = int(str(k_any))
+			var e_v: Variant = (hf_v as Dictionary)[k_any]
+			if ck >= 0 and e_v is Dictionary:
+				_historical_formal[ck] = (e_v as Dictionary).duplicate(true)
+				# A restored founding must not re-fire its chronicle/faction
+				# registration as if newly founded.
+				if bool((_historical_formal[ck] as Dictionary).get("active", false)):
+					_polity_formal_announced[ck] = true
 	var gf_v: Variant = (d as Dictionary).get("governance_forms", {})
 	if not (gf_v is Dictionary):
 		return

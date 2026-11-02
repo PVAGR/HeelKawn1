@@ -2126,6 +2126,18 @@ static func leader_direct_construction(settlement_id: int) -> int:
 	var chief_id: int = SettlementMemory.get_construction_chief_pawn_id(settlement_id)
 	if chief_id < 0:
 		return 0
+	# Authority validity: the chief must be a REAL LIVING pawn and a MEMBER of
+	# this settlement. A dead chief, a stranger, or a ruler of elsewhere
+	# confers no authority — without this the routine acts as a global mayor,
+	# spraying jobs into settlements it has no standing in.
+	var chief_valid: bool = false
+	if PawnAccess != null and PawnAccess.has_method("find_pawn_by_id"):
+		var chief = PawnAccess.find_pawn_by_id(chief_id)
+		if chief != null and is_instance_valid(chief) and chief.data != null \
+				and not bool(chief.data.is_dead) and int(chief.data.settlement_id) == settlement_id:
+			chief_valid = true
+	if not chief_valid:
+		return 0
 	var center: Vector2i = SettlementPlanner._center_tile_of_region_key(settlement_id)
 	var local_pop: int = 0
 	var settlement: Dictionary = {}
@@ -2134,6 +2146,14 @@ static func leader_direct_construction(settlement_id: int) -> int:
 			settlement = st_v as Dictionary
 			local_pop = int(settlement.get("population", 0))
 			break
+	if settlement.is_empty():
+		return 0
+	# No formal settlement and no maturing community -> no recognized authority
+	# to build for. Protos below the maturation line get Blueprints from need,
+	# not decrees from a self-appointed chief.
+	if not bool(settlement.get("is_formal_settlement", false)):
+		if local_pop < 3 or str(settlement.get("lifecycle", "")) not in ["maturing", "camp", "formal"]:
+			return 0
 	# Scan local features at settlement center (not wherever the chief is standing).
 	var features: Dictionary = _scan_local_features(center, 12)
 	if local_pop < 1:
@@ -2161,12 +2181,18 @@ static func leader_direct_construction(settlement_id: int) -> int:
 	var food_press: float = ColonySimServices.get_food_pressure() if ColonySimServices != null else 0.0
 	var housing_press: float = ColonySimServices.get_housing_pressure() if ColonySimServices != null else 0.0
 	var cold_uncovered: int = ColonySimServices.count_cold_uncovered_pawns(center_rk) if ColonySimServices != null else 0
+	# Shared hearth-need truth: the regional capped target (never more than
+	# 1 per ~4 residents), identical to the seeder/planner's. The old local
+	# formula (hearths + ceil(cold/4)) ratcheted upward every pass while cold
+	# never resolved — the hearth-spam engine behind 76 pits for 0 beds.
 	var hearths_needed: int = 0
-	if hearths <= 0 and local_pop > 0:
+	if ColonySimServices != null and center_rk >= 0 and ColonySimServices.has_method("regional_hearths_needed"):
+		hearths_needed = ColonySimServices.regional_hearths_needed(center_rk)
+	elif hearths <= 0 and local_pop > 0:
 		hearths_needed = 1
 	elif cold_uncovered > 0:
 		hearths_needed = hearths + int(ceil(float(cold_uncovered) / 4.0))
-	if warmth_press >= 0.12:
+	if warmth_press >= 0.12 and ColonySimServices == null:
 		hearths_needed = maxi(
 				hearths_needed,
 				maxi(1, int(ceil(float(local_pop) / 4.0))))
@@ -2215,17 +2241,23 @@ static func leader_direct_construction(settlement_id: int) -> int:
 	var market_press: float = float(build_priorities.get("market_press", 0.0))
 	var barracks_press: float = float(build_priorities.get("barracks_press", 0.0))
 	var cellar_press: float = float(build_priorities.get("cellar_press", 0.0))
-	var target_walls: int = 8 + local_pop * 2
+	var target_walls: int = 6 + local_pop
 	var pending_walls_leader: int = 0
 	if JobManager != null and JobManager.has_method("count_pending_jobs_near"):
 		pending_walls_leader = JobManager.count_pending_jobs_near(center, Job.Type.BUILD_WALL, 12)
 	var culture_type: int = SettlementPlanner.get_culture_type_for_settlement(settlement) if SettlementPlanner != null else 0
 	if culture_type == SettlementPlanner.CULTURE_DEFENSIVE:
-		target_walls = 12 + local_pop * 3
+		target_walls = 10 + local_pop * 2
+	# Purpose-driven walls only: defense pressure, defensive culture, or a real
+	# threat boost. Survival-alone no longer sprays perimeter jobs here — the
+	# construction seeder owns the survival wall ring, and the leader only adds
+	# segments when a boundary actually needs defending. Diminishing: stop at
+	# target instead of re-posting every cycle.
 	var wall_post_pri: int = 5 + int(defense_press * 3)
-	if (survival_met or defense_press > 0.5) and walls + pending_walls_leader < target_walls and local_pop >= 3:
-		build_queue.append({"type": Job.Type.BUILD_WALL, "priority": wall_post_pri, "work": 25, "reason": "perimeter"})
-	if (survival_met or defense_press > 0.5) and doors <= 0 and walls >= 2:
+	var wall_purpose: bool = defense_press > 0.3 or culture_type == SettlementPlanner.CULTURE_DEFENSIVE
+	if wall_purpose and walls + pending_walls_leader < target_walls and local_pop >= 3:
+		build_queue.append({"type": Job.Type.BUILD_WALL, "priority": wall_post_pri, "work": 25, "reason": "perimeter_defense"})
+	if wall_purpose and doors <= 0 and walls >= 2:
 		build_queue.append({"type": Job.Type.BUILD_DOOR, "priority": 5, "work": 15, "reason": "perimeter"})
 	if food_press > 0.35 and farms < farm_cap and local_pop >= 3:
 		build_queue.append({"type": Job.Type.BUILD_FARM_WHEAT, "priority": 5, "work": 40, "reason": "food_pressure"})

@@ -15,7 +15,8 @@ const SETTLEMENT_COLOR: Color = Color(1.0, 0.85, 0.3, 0.9)
 const STRUCTURE_COLOR: Color = Color(0.76, 0.69, 0.57, 0.85)
 const PROFESSION_COLOR: Color = Color(0.65, 0.80, 0.95, 0.9)
 const MOOD_COLOR: Color = Color(0.90, 0.85, 0.70, 0.9)
-const MAX_WIDTH: float = 260.0
+const MAX_WIDTH: float = 210.0
+const MAX_STRUCT_PARTS: int = 4
 const REFRESH_EVERY_N_FRAMES: int = 3
 
 var _panel: PanelContainer
@@ -108,27 +109,31 @@ func _refresh(tile: Vector2i) -> void:
 				lines.append("[color=#c9a84c][b]%s[/b][/color]" % bname)
 				if bdesc != "":
 					lines.append("[color=#bcaaa4]%s[/color]" % bdesc)
-				# Show key buffs
-				var buffs: Dictionary = building.get("buffs", {})
-				var buff_parts: PackedStringArray = []
-				for bkey in buffs:
-					var bval: Variant = buffs[bkey]
-					if bval is bool and bval:
-						buff_parts.append(bkey.replace("_", " "))
-					elif bval is float or bval is int:
-						if str(bkey) != "crop_type" and str(bkey) != "growth_ticks":
-							buff_parts.append("%s: %s" % [bkey.replace("_", " "), str(bval)])
-				if not buff_parts.is_empty():
-					lines.append("[color=#8fa][%s][/color]" % " | ".join(buff_parts))
+			# Show key buffs (compact: first 2 only)
+			var buffs: Dictionary = building.get("buffs", {})
+			var buff_parts: PackedStringArray = []
+			for bkey in buffs:
+				var bval: Variant = buffs[bkey]
+				if bval is bool and bval:
+					buff_parts.append(bkey.replace("_", " "))
+				elif bval is float or bval is int:
+					if str(bkey) != "crop_type" and str(bkey) != "growth_ticks":
+						buff_parts.append("%s: %s" % [bkey.replace("_", " "), str(bval)])
+				if buff_parts.size() >= 2:
+					break
+			if not buff_parts.is_empty():
+				lines.append("[color=#8fa][%s][/color]" % " | ".join(buff_parts))
 			else:
 				lines.append("[color=#bcaaa4]%s[/color]" % feat_name)
 		else:
 			lines.append("[color=#bcaaa4]%s[/color]" % feat_name)
 
-	# Elevation + Moisture (compact)
+	# Elevation + Moisture (compact, one line with biome)
 	var elev: float = _world.data.get_elevation(tile.x, tile.y)
 	var moist: float = _world.data.get_moisture(tile.x, tile.y)
 	lines.append("[color=%s]Elev %.0f%% · Moist %.0f%%[/color]" % [MUTED_COLOR.to_html(false), elev * 100.0, moist * 100.0])
+	if lines.size() > 3:
+		lines = lines.slice(0, 3)
 
 	# Meaning tags
 	var region_key: int = WorldMemory._region_key(tile.x, tile.y)
@@ -156,22 +161,16 @@ func _refresh(tile: Vector2i) -> void:
 			var culture_tag: String = ""
 			if not culture.is_empty():
 				culture_tag = " · %s" % culture
-			# Era from CivilizationStage
+			# Era from CivilizationStage (inline, compact)
 			var era_tag: String = ""
 			if CivilizationStage != null:
 				var civ_snap: Dictionary = CivilizationStage.get_stage_snapshot(region_key)
 				var civ_score: int = int(civ_snap.get("score", 0))
 				var civ_stage: int = int(civ_snap.get("stage", 0))
 				var era_name: String = CivilizationStage.get_stage_display_name(civ_stage, civ_score)
-				if era_name != "—":
-					era_tag = " · era %s" % era_name
-			# Myth age overlay
-			var myth_tag: String = ""
-			if MythAge != null:
-				var myth_name: String = MythAge.get_current_age_name()
-				if myth_name != "—":
-					myth_tag = " · [color=#e8c170]%s[/color]" % myth_name
-			lines.append("[color=%s]%s%s%s%s%s (%s, pop %d)[/color]" % [SETTLEMENT_COLOR.to_html(false), s_name, state_tag, culture_tag, era_tag, myth_tag, gov, pop])
+				if era_name != "—" and era_name != "":
+					era_tag = " · %s" % era_name
+			lines.append("[color=%s]%s%s%s%s (%s, pop %d)[/color]" % [SETTLEMENT_COLOR.to_html(false), s_name, state_tag, culture_tag, era_tag, gov, pop])
 			# Building counts from local feature scan (reduced radius for perf)
 			var center_rk: int = int(s.get("center_region", -1))
 			if center_rk >= 0:
@@ -212,7 +211,11 @@ func _refresh(tile: Vector2i) -> void:
 				if int(feats.get("boatyard", 0)) > 0:
 					struct_parts.append("boatyard×%d" % int(feats.get("boatyard", 0)))
 				if not struct_parts.is_empty():
-					lines.append("[color=%s]%s[/color]" % [STRUCTURE_COLOR.to_html(false), " · ".join(struct_parts)])
+					# Compact: at most MAX_STRUCT_PARTS entries so the tooltip never
+					# covers the colony it describes.
+					var shown: PackedStringArray = struct_parts.slice(0, MAX_STRUCT_PARTS)
+					var tail: String = "" if struct_parts.size() <= MAX_STRUCT_PARTS else " +%d" % (struct_parts.size() - MAX_STRUCT_PARTS)
+					lines.append("[color=%s]%s%s[/color]" % [STRUCTURE_COLOR.to_html(false), " · ".join(shown), tail])
 
 	# HeelKawnian at tile — with profession, job, mood, carrying
 	var pawns_here: Array = []
@@ -231,7 +234,12 @@ func _refresh(tile: Vector2i) -> void:
 							pawns_here.append(p)
 
 	if not pawns_here.is_empty():
+		# Compact: at most 3 pawn lines so a crowded tile never fills the screen.
+		var shown_pawns: int = 0
 		for p in pawns_here:
+			if shown_pawns >= 3:
+				lines.append("[color=#8a8a8a]+%d more here[/color]" % (pawns_here.size() - shown_pawns))
+				break
 			if p.data != null:
 				var nm: String = p.data.display_name if p.data.display_name != "" else "HeelKawnian"
 				var prof: String = p.data.profession_name() if p.data.has_method("profession_name") else ""
@@ -263,6 +271,7 @@ func _refresh(tile: Vector2i) -> void:
 				if carry != "":
 					line += "[color=%s]%s[/color]" % [MUTED_COLOR.to_html(false), carry]
 				lines.append(line)
+				shown_pawns += 1
 
 	_label.text = "\n".join(lines)
 	_panel.visible = not lines.is_empty()

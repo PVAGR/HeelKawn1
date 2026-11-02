@@ -119,6 +119,10 @@ var _cached_pawn_count_tick: int = -1
 
 # Historical tracking
 var major_turning_points: Array[String] = []
+## Causal record of the last age transition (descriptive-label audit).
+## Stores the observed inputs that produced the label so F10/diagnostics can
+## show WHY the age changed instead of implying a scripted threshold fired.
+var _age_last_transition: Dictionary = {}
 var civilization_achievements: Array[String] = []
 var world_ending_events: Array[String] = []
 var golden_ages: Array[Dictionary] = []
@@ -2659,9 +2663,31 @@ func _update_technological_progress() -> void:
 	if _deterministic_chance("tech_discovery_roll", tech_output["discovery_probability"], _world_salt(29)):
 		_generate_technological_discovery()
 	
-	# Update technological tier
+	# Update technological tier — REALITY-GATED: the tier describes
+	# human-carried capability, so it may only exceed what TechnologySystem
+	# has actually completed (researched through knowledge carriers with
+	# prerequisites). Roll counts alone can no longer declare a Bronze Age
+	# over a world with zero completed technologies.
 	if technological_discoveries.size() > get_tier_discoveries_required(technological_tier + 1):
-		technological_tier = min(technological_tier + 1, TechnologicalTier.QUANTUM)
+		var next_tier: int = mini(int(technological_tier) + 1, TechnologicalTier.QUANTUM)
+		if _completed_real_technologies() >= next_tier:
+			technological_tier = min(technological_tier + 1, TechnologicalTier.QUANTUM)
+	# Bound the discovery log (append-only would grow without limit at 200x).
+	while technological_discoveries.size() > 128:
+		technological_discoveries.pop_front()
+
+
+## Count genuinely completed technologies (researched via knowledge carriers).
+## -1 (unknown system) means "do not gate" — never fabricate a block.
+func _completed_real_technologies() -> int:
+	if TechnologySystem == null or not TechnologySystem.has_method("get_all_technologies"):
+		return 999
+	var n: int = 0
+	var all_techs: Dictionary = TechnologySystem.get_all_technologies()
+	for tech_id in all_techs.keys():
+		if TechnologySystem.has_method("is_technology_completed") and bool(TechnologySystem.is_technology_completed(str(tech_id))):
+			n += 1
+	return n
 
 func _update_civilization_development() -> void:
 	# Update civilization development metrics
@@ -2711,6 +2737,20 @@ func _advance_world_age() -> void:
 	
 	if total_pawns >= threshold["pawns"] and active_settlement_count >= threshold["settlements"] and technological_tier >= threshold["tech"]:
 		current_age = next_age
+		# Descriptive label only: the age name describes already-observed reality
+		# (pawns / active settlements / tech tier recorded below). Nothing in
+		# the sim reads current_age to unlock buildings, knowledge, institutions,
+		# or behavior — the only age-gated effects are PROTECTIVE cradle rules
+		# (no plague/famine/disease before era_1/2, no permanent abandonment
+		# before era_2), which shelter young settlements instead of scripting
+		# progress. The causal inputs are stored on the transition record.
+		_age_last_transition = {
+			"age": WorldAge.keys()[current_age],
+			"tick": GameManager.tick_count if GameManager != null else -1,
+			"pawns": total_pawns,
+			"active_settlements": active_settlement_count,
+			"tech_tier": technological_tier,
+		}
 		print("[WorldAI] Civilization advanced to age: %s" % WorldAge.keys()[current_age])
 		major_turning_points.append("Advanced to %s age" % WorldAge.keys()[current_age])
 

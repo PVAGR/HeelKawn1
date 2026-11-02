@@ -238,20 +238,36 @@ func _get_settlement_count() -> int:
 
 
 func _get_sample_pawn_states(count: int) -> Array:
-	var pawn_spawner: Node = get_node_or_null("/root/Main/WorldViewport/PawnSpawner")
-	if pawn_spawner == null or not pawn_spawner.has_method("pawns"):
-		return []
-	
+	# Authoritative living-pawn source. (The old path tested
+	# pawn_spawner.has_method("pawns") — but pawns is a VARIABLE, so the check
+	# was always false and sampling ALWAYS returned empty: the permanent
+	# no_pawns_sampled even with dozens of living pawns.)
 	var states: Array = []
-	var pawns: Array = pawn_spawner.pawns
-	if pawns.is_empty():
+	if PawnAccess == null or not PawnAccess.has_method("find_alive_pawns"):
 		return states
-	
-	for i in range(min(count, pawns.size())):
-		var pawn: Node = pawns[i]
+	var living: Array = PawnAccess.find_alive_pawns()
+	if living.is_empty():
+		return states
+	# Deterministic order: lowest stable pawn id first.
+	var ids: Array[int] = []
+	var by_id: Dictionary = {}
+	for p in living:
+		if p == null or not p.has_method("get_pawn_data"):
+			continue
+		var pdata = p.get_pawn_data()
+		if pdata == null:
+			continue
+		var pid: int = int(pdata.id)
+		if not by_id.has(pid):
+			by_id[pid] = p
+			ids.append(pid)
+	ids.sort()
+
+	for i in range(mini(count, ids.size())):
+		var pawn: Node = by_id[ids[i]] as Node
 		if pawn == null or not pawn.has_method("get_pawn_data"):
 			continue
-		var data: Node = pawn.get_pawn_data()
+		var data = pawn.get_pawn_data()
 		if data == null:
 			continue
 		var state_name: String = "unknown"

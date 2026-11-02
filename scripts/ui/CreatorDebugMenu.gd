@@ -288,7 +288,7 @@ func _process(delta: float) -> void:
 			_auto_print_last_ms = now_ms
 			var snapshot_dict := _build_ai_snapshot_dict()
 			print("\n===== AUTO-PRINT AI WORLD SNAPSHOT @tick %d (every %.1fs real time) =====" % [_get_or("GameManager", "tick_count"), _auto_print_interval_secs])
-			print(_snapshot_text(snapshot_dict))
+			_print_chunked(_snapshot_text(snapshot_dict))
 			print("===== END AUTO-PRINT SNAPSHOT =====")
 	if not visible:
 		return
@@ -450,6 +450,20 @@ func _on_export_button_pressed() -> void:
 			call_deferred("_restore_export_button", old_btn, index)
 
 # AI Diagnostic Methods
+## Overflow-safe console printer: one giant print() trips Godot's
+## "[output overflow, print less text!]". Chunk by lines so the full text
+## still reaches the log, in order, without truncation. All snapshot/section
+## log output must go through here — never raw print() a big string.
+func _print_chunked(text: String, chunk_lines: int = 40) -> void:
+	var lines: PackedStringArray = text.split("\n")
+	var total: int = lines.size()
+	var i: int = 0
+	while i < total:
+		var end: int = mini(total, i + chunk_lines)
+		print("\n".join(lines.slice(i, end)))
+		i = end
+
+
 func _on_copy_ai_snapshot() -> void:
 	var snapshot_dict = _build_ai_snapshot_dict()
 	var snapshot_text = _snapshot_text(snapshot_dict)
@@ -459,7 +473,7 @@ func _on_copy_ai_snapshot() -> void:
 		file.store_string(snapshot_text)
 		file.close()
 	print("\n===== FULL AI WORLD SNAPSHOT @tick %d (also written to user://heelkawn_world_snapshot.txt) =====" % _get_or("GameManager", "tick_count"))
-	print(snapshot_text)
+	_print_chunked(snapshot_text)
 	print("===== END FULL AI WORLD SNAPSHOT =====")
 	_snapshot_status_label.text = "Copied snapshot to clipboard/file and printed to log"
 	call_deferred("_clear_status_label", 2.0)
@@ -507,42 +521,42 @@ func _on_generate_ai_bundle() -> void:
 func _on_ai_overview() -> void:
 	var snapshot_dict = _build_ai_snapshot_dict()
 	var overview = _get_overview_section(snapshot_dict)
-	print(overview)
+	_print_chunked(overview)
 	_snapshot_status_label.text = "Overview printed to log"
 	call_deferred("_clear_status_label", 1.5)
 
 func _on_ai_pawns() -> void:
 	var snapshot_dict = _build_ai_snapshot_dict()
 	var pawns_section = _get_pawns_section(snapshot_dict)
-	print(pawns_section)
+	_print_chunked(pawns_section)
 	_snapshot_status_label.text = "Pawns section printed to log"
 	call_deferred("_clear_status_label", 1.5)
 
 func _on_ai_work() -> void:
 	var snapshot_dict = _build_ai_snapshot_dict()
 	var work_section = _get_work_section(snapshot_dict)
-	print(work_section)
+	_print_chunked(work_section)
 	_snapshot_status_label.text = "Work section printed to log"
 	call_deferred("_clear_status_label", 1.5)
 
 func _on_ai_civilization() -> void:
 	var snapshot_dict = _build_ai_snapshot_dict()
 	var civ_section = _get_civilization_section(snapshot_dict)
-	print(civ_section)
+	_print_chunked(civ_section)
 	_snapshot_status_label.text = "Civilization section printed to log"
 	call_deferred("_clear_status_label", 1.5)
 
 func _on_ai_world() -> void:
 	var snapshot_dict = _build_ai_snapshot_dict()
 	var world_section = _get_world_section(snapshot_dict)
-	print(world_section)
+	_print_chunked(world_section)
 	_snapshot_status_label.text = "World section printed to log"
 	call_deferred("_clear_status_label", 1.5)
 
 func _on_ai_engine() -> void:
 	var snapshot_dict = _build_ai_snapshot_dict()
 	var engine_section = _get_engine_section(snapshot_dict)
-	print(engine_section)
+	_print_chunked(engine_section)
 	_snapshot_status_label.text = "Engine section printed to log"
 	call_deferred("_clear_status_label", 1.5)
 
@@ -550,14 +564,14 @@ func _on_ai_anomalies() -> void:
 	var snapshot_dict = _build_ai_snapshot_dict()
 	var anomalies = _detect_anomalies(snapshot_dict)
 	var anomalies_text = _format_anomalies(anomalies)
-	print(anomalies_text)
+	_print_chunked(anomalies_text)
 	_snapshot_status_label.text = "Anomalies printed to log"
 	call_deferred("_clear_status_label", 1.5)
 
 func _on_ai_print_snapshot_log() -> void:
 	var snapshot_dict = _build_ai_snapshot_dict()
 	var snapshot_text = _snapshot_text(snapshot_dict)
-	print(snapshot_text)
+	_print_chunked(snapshot_text)
 	_snapshot_status_label.text = "Full snapshot printed to log"
 	call_deferred("_clear_status_label", 1.5)
 
@@ -1993,6 +2007,11 @@ func _analyze_pawn_behavior(pawn: Node, pawn_data: Object) -> Dictionary:
 		"carrying": carrying,
 		"can_work": can_work
 	}
+	# Structured personal reason trace from the pawn itself (needs + household +
+	# home + settlement + stamped job need-source). Same source the inspector
+	# shows, so F10 WHY and the observer panel agree.
+	if pawn.has_method("get_reason_trace"):
+		analysis["reason_trace"] = pawn.get_reason_trace()
 
 	# Analyze based on state
 	match state:
@@ -2223,8 +2242,25 @@ func _build_population_dict() -> Dictionary:
 	population["life_stage"] = life_stage_counts
 	population["occupation"] = occupation_counts
 	population["profession_liking"] = profession_liking_counts
-	
+
 	return population
+
+
+## Null-safe integer read of an autoload script VARIABLE (not method).
+## Object.get() takes exactly one argument, so two-arg .get() on a typed
+## autoload is a parse error — route all such reads through here.
+func _autoload_int(node: Node, prop: StringName) -> int:
+	if node == null:
+		return 0
+	var v: Variant = node.get(prop)
+	if v == null:
+		return 0
+	if v is int:
+		return v
+	if v is float:
+		return int(v)
+	return 0
+
 
 func _build_jobs_dict() -> Dictionary:
 	var jobs := {
@@ -2248,12 +2284,13 @@ func _build_jobs_dict() -> Dictionary:
 		if JobManager.has_method("get_active_jobs_union"):
 			var active_union = JobManager.get_active_jobs_union()
 			jobs["active_union"] = active_union.size() if active_union is Array else 0
-		if JobManager.has_method("posted_count"):
-			jobs["posted"] = JobManager.posted_count
-		if JobManager.has_method("completed_count"):
-			jobs["completed"] = JobManager.completed_count
-		if JobManager.has_method("cancelled_count"):
-			jobs["cancelled"] = JobManager.cancelled_count
+		# Lifetime counters are VARIABLES, not methods — Object.get() takes
+		# exactly one argument, so read null-safely via the helper.
+		jobs["posted"] = _autoload_int(JobManager, "posted_count")
+		jobs["completed"] = _autoload_int(JobManager, "completed_count")
+		jobs["cancelled"] = _autoload_int(JobManager, "cancelled_count")
+		jobs["abandoned"] = _autoload_int(JobManager, "abandoned_count")
+		jobs["completed_available"] = true
 		
 		# By type
 		if JobManager.has_method("get_open_jobs_snapshot"):
@@ -2293,6 +2330,13 @@ func _build_jobs_dict() -> Dictionary:
 			var abandon_stats = JobManager.get_abandon_stats()
 			if abandon_stats is Dictionary:
 				jobs["abandon_reasons"] = abandon_stats
+		# Claim funnel: open -> prefilter -> visible -> chosen + elapsed.
+		if JobManager.has_method("get_claim_snapshot"):
+			jobs["claim_funnel"] = JobManager.get_claim_snapshot()
+		if JobManager.has_method("get_claim_perf_snapshot"):
+			jobs["claim_perf"] = JobManager.get_claim_perf_snapshot()
+		if JobManager.has_method("get_job_health_snapshot"):
+			jobs["health"] = JobManager.get_job_health_snapshot()
 	
 	return jobs
 
@@ -2429,6 +2473,10 @@ func _build_settlements_dict() -> Dictionary:
 		
 		if SettlementMemory.has_method("get_active_polity_count"):
 			settlements["realms"]["count"] = SettlementMemory.get_active_polity_count()
+		# Authoritative truth snapshot: formal/proto from one pass with stable
+		# ids + lifecycle, so diagnostics agree instead of quoting two lists.
+		if SettlementMemory.has_method("get_settlement_truth_snapshot"):
+			settlements["truth"] = SettlementMemory.get_settlement_truth_snapshot()
 	
 	# Membership contract analysis
 	var membership_analysis := _analyze_settlement_membership_contract()
@@ -3034,6 +3082,10 @@ func _build_performance_dict() -> Dictionary:
 	if GameManager != null:
 		performance["autosave"]["next_autosave_tick"] = (int(GameManager.tick_count / 6000) + 1) * 6000
 		performance["autosave"]["ticks_until_autosave"] = performance["autosave"]["next_autosave_tick"] - GameManager.tick_count
+	# Construction-seed telemetry: bounded batch cost vs budget (no spam).
+	var _main_node: Node = get_node_or_null("/root/Main")
+	if _main_node != null and _main_node.has_method("get_construction_seed_snapshot"):
+		performance["construction_seed"] = _main_node.get_construction_seed_snapshot()
 	
 		# Check save files
 		var save_paths = [
@@ -3648,10 +3700,25 @@ func _get_work_section(snapshot: Dictionary) -> String:
 	lines.append("Open Jobs: %d" % jobs.get("open", 0))
 	lines.append("Claimed Jobs: %d" % jobs.get("claimed", 0))
 	lines.append("Active Union: %d" % jobs.get("active_union", 0))
-	lines.append("Posted: %d" % jobs.get("posted", 0))
-	lines.append("Completed: unavailable (JobManager maintains no completion counter)")
-	lines.append("Cancelled: %d" % jobs.get("cancelled", 0))
+	lines.append("Posted: %d (lifetime)" % jobs.get("posted", 0))
+	lines.append("Completed: %d (lifetime)" % jobs.get("completed", 0))
+	lines.append("Cancelled: %d (lifetime)" % jobs.get("cancelled", 0))
+	lines.append("Abandoned: %d (lifetime)" % jobs.get("abandoned", 0))
 	lines.append("")
+	var funnel = jobs.get("claim_funnel", {})
+	if not funnel.is_empty():
+		lines.append("Claim funnel (last claim): open=%d prefilter=%d visible=%d elapsed=%dus chosen=%d" % [
+			int(funnel.get("open", 0)), int(funnel.get("prefilter", 0)),
+			int(funnel.get("visible", 0)), int(funnel.get("elapsed_usec", 0)),
+			int(funnel.get("chosen_id", -1))])
+		lines.append("")
+	var jhealth = jobs.get("health", {})
+	if not jhealth.is_empty():
+		lines.append("Job health: completed_window=%d cancelled_window=%d null_claim_with_open=%d top_cancel=%s(%d)" % [
+			int(jhealth.get("completed_window", 0)), int(jhealth.get("cancelled_window", 0)),
+			int(jhealth.get("null_claim_with_open", 0)), str(jhealth.get("top_cancel_reason", "none")),
+			int(jhealth.get("top_cancel_count", 0))])
+		lines.append("")
 	
 	var by_type = jobs.get("by_type", {})
 	if by_type:

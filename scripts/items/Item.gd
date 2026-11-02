@@ -189,6 +189,10 @@ const HUNGER_RESTORE: Dictionary = {
 	Type.HIDE: 0.0,
 	Type.MEAD: 40.0,    # mild food value, main benefit is mood
 	Type.ALE: 35.0,     # mild food value, main benefit is mood
+	Type.FOOD: 50.0,    # generic field rations (military food_pack): edible.
+	# RAW_FOOD stays 0 (unprepared ingredient, like SEEDS): counted as stock,
+	# not as edible. is_food() derives from this table, so StockpileManager,
+	# ColonySimServices pressure, hauling, and pawn eating all agree.
 }
 
 

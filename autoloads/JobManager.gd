@@ -94,6 +94,47 @@ var _diag_created_this_window: int = 0
 var _diag_completed_this_window: int = 0
 var _diag_cancelled_this_window: int = 0
 var _diag_abandoned_this_window: int = 0
+## Claims that found nothing while the board was non-empty (idle-with-open).
+var _diag_null_claim_with_open: int = 0
+
+
+## Bounded job-health snapshot for the [JOB_HEALTH] marker + F10 WORK.
+## Uses only real counters and real reason strings recorded at cancel sites
+## (stale_invalid_tile, stale_valid_timeout, stale_hard_timeout,
+## food_crisis_reprieve, build_priority_reprieve, tile_invalid_walk,
+## tile_invalid, pawn_cancel, release_job, trade_invalid, trade_rejected).
+func get_job_health_snapshot() -> Dictionary:
+	var top_reason: String = "none"
+	var top_n: int = 0
+	for r in _cancel_reasons.keys():
+		var n: int = int(_cancel_reasons[r])
+		if n > top_n:
+			top_n = n
+			top_reason = str(r)
+	return {
+		"open": _open.size(),
+		"claimed": _claimed.size(),
+		"posted_lifetime": posted_count,
+		"completed_lifetime": completed_count,
+		"cancelled_lifetime": cancelled_count,
+		"abandoned_lifetime": abandoned_count,
+		"created_window": _diag_created_this_window,
+		"completed_window": _diag_completed_this_window,
+		"cancelled_window": _diag_cancelled_this_window,
+		"abandoned_window": _diag_abandoned_this_window,
+		"null_claim_with_open": _diag_null_claim_with_open,
+		"top_cancel_reason": top_reason,
+		"top_cancel_count": top_n,
+	}
+
+
+## Reset per-window job-health counters (called by the JOB_DIAG printer).
+func reset_job_health_window() -> void:
+	_diag_created_this_window = 0
+	_diag_completed_this_window = 0
+	_diag_cancelled_this_window = 0
+	_diag_abandoned_this_window = 0
+	_diag_null_claim_with_open = 0
 
 ## Global tile failure cache: tile_key(int) -> {tick: int, reason: String}.
 ## Prevents re-posting jobs on tiles that have failed recently (resource depleted,
@@ -617,7 +658,10 @@ func _cache_job_context(job: Job) -> void:
 	var tile: Vector2i = job.work_tile if job.work_tile != Vector2i.ZERO else job.tile
 	var region_key: int = WorldMemory._region_key(int(tile.x), int(tile.y)) if WorldMemory != null else -1
 	var settlement_center: int = SettlementMemory.get_center_region_for_region(region_key) if SettlementMemory != null else -1
-	var world_settlement_id: int = SettlementMemory.get_settlement_id_for_region(region_key) if SettlementMemory != null else -1
+	# Stable identity (center_region), NOT the legacy array index. Both sides
+	# of the visibility check derive this the same way, and ruler/chief,
+	# stockpile, and pawn-membership lookups all key on center_region.
+	var world_settlement_id: int = SettlementMemory.get_stable_settlement_id_for_region(region_key) if SettlementMemory != null else -1
 	_job_context_by_id[job.id] = {
 		"region_key": region_key,
 		"center_region": settlement_center,
@@ -662,7 +706,7 @@ func _build_pawn_visibility_context(pawn: Node, pd: Variant) -> Dictionary:
 	var pawn_rk: int = WorldMemory._region_key(int(pawn_tile.x), int(pawn_tile.y)) if WorldMemory != null else -1
 	ctx["region_key"] = pawn_rk
 	ctx["center_region"] = SettlementMemory.get_center_region_for_region(pawn_rk) if SettlementMemory != null else -1
-	ctx["settlement_id"] = SettlementMemory.get_settlement_id_for_region(pawn_rk) if SettlementMemory != null else -1
+	ctx["settlement_id"] = SettlementMemory.get_stable_settlement_id_for_region(pawn_rk) if SettlementMemory != null else -1
 	return ctx
 
 
@@ -992,6 +1036,67 @@ var _claim_vis_cache: Dictionary = {}
 # still gate each candidate inside the loop, so the winner is unchanged.
 var _claim_visible_list: Array = []
 var _claim_vis_list_ready: bool = false
+## Bounded claim telemetry for F10 (no per-tick spam): last claim's funnel.
+var _claim_diag_open: int = 0
+var _claim_diag_prefilter: int = 0
+var _claim_diag_visible: int = 0
+var _claim_diag_elapsed_usec: int = 0
+var _claim_diag_chosen_id: int = -1
+var _claim_diag_chosen_type: int = -1
+
+
+## Claim sub-cost aggregation for [CLAIM_PERF]: phase -> [total_us, samples].
+## Updated on every claim (a few integer adds; negligible vs ms-scale claims),
+## printed + reset every JOB_DIAG_INTERVAL_TICKS in debug builds. With ~10
+## open jobs a normal claim must be microseconds, not 10ms — this shows WHERE.
+var _claim_perf: Dictionary = {}
+var _claim_perf_worst_us: int = 0
+var _claim_perf_candidates_total: int = 0
+
+
+## Read-only claim-perf snapshot for the [CLAIM_PERF] marker + F10 WORK.
+func get_claim_perf_snapshot() -> Dictionary:
+	var n: int = 0
+	var out: Dictionary = {}
+	for phase in _claim_perf.keys():
+		var acc: Array = _claim_perf[phase]
+		var total_us: int = int(acc[0])
+		var samples: int = int(acc[1])
+		n = maxi(n, samples)
+		out[phase] = {"total_us": total_us, "samples": samples, "avg_us": total_us / maxi(1, samples)}
+	out["samples"] = n
+	out["worst_us"] = _claim_perf_worst_us
+	out["avg_candidates"] = float(_claim_perf_candidates_total) / float(maxi(1, n))
+	return out
+
+
+func _claim_perf_add(phase: String, us: int, candidates: int = 0) -> void:
+	if not _claim_perf.has(phase):
+		_claim_perf[phase] = [0, 0]
+	var acc: Array = _claim_perf[phase]
+	acc[0] = int(acc[0]) + us
+	acc[1] = int(acc[1]) + 1
+	_claim_perf[phase] = acc
+
+
+func _claim_perf_reset() -> void:
+	_claim_perf.clear()
+	_claim_perf_worst_us = 0
+	_claim_perf_candidates_total = 0
+
+
+## Read-only claim funnel for F10 ENGINE / diagnostics.
+func get_claim_snapshot() -> Dictionary:
+	return {
+		"open": _claim_diag_open,
+		"prefilter": _claim_diag_prefilter,
+		"visible": _claim_diag_visible,
+		"elapsed_usec": _claim_diag_elapsed_usec,
+		"chosen_id": _claim_diag_chosen_id,
+		"chosen_type": _claim_diag_chosen_type,
+		"attempts": _claim_attempts,
+		"successes": _claim_successes,
+	}
 
 ## Return the best open job for this pawn, or null. "Best" = highest priority
 ## (plus optional `priority_bonus` offset), then Chebyshev distance. `filter`
@@ -1018,16 +1123,37 @@ func claim_next_for(
 		_claim_ctx_tick = cur_tick
 		_claim_ctx_data = pawn_ctx
 		_claim_ctx_obedience = obedience_weight
-		# Precompute visibility for all open jobs once (cheap dict fill); the scan
-		# loop below reuses it via a lookup instead of recomputing per job.
+		# Precompute visibility once per (pawn, tick). NARROWED: cheap integer
+		# prefilter runs BEFORE the expensive visibility check (which does
+		# region/center/settlement dict lookups + context builds per job).
+		# Same-center jobs are always potentially visible; others must be
+		# within 48 tiles or carry a global/self/emergency scope. Personal
+		# scoring (filter/priority_bonus below) is untouched, so individuality
+		# is preserved — this only shrinks the candidate set before scoring.
 		_claim_vis_cache = {}
 		_claim_visible_list = []
+		_claim_diag_open = _open.size()
+		_claim_diag_prefilter = 0
+		var _pc: int = int(pawn_ctx.get("center_region", -1))
+		var _pt: Vector2i = pawn_ctx.get("tile", Vector2i(-1, -1))
 		for _vj in _open:
+			var _wt: Vector2i = _vj.work_tile
+			var _dpre: int = maxi(absi(_wt.x - _pt.x), absi(_wt.y - _pt.y))
+			if _dpre > 48 and _pc >= 0:
+				var _jc0: Dictionary = _job_context_for(_vj)
+				if (int(_jc0.get("center_region", -2)) != _pc
+						and str(_vj.visible_to).to_lower() != "all"
+						and str(_vj.issuer_role).to_lower() != "emergency"
+						and int(_vj.issuer_pawn_id) != int(pd.id)):
+					continue
+			_claim_diag_prefilter += 1
 			var _vj_vis: bool = _job_visible_to_pawn_with_context(_vj, pawn, pd, pawn_ctx)
 			_claim_vis_cache[_vj] = _vj_vis
 			if _vj_vis:
 				_claim_visible_list.append(_vj)
 		_claim_vis_list_ready = true
+	var _ploop_t0: int = Time.get_ticks_usec()
+	_claim_perf_add("ctx_vis", _ploop_t0 - _claim_t0)
 	var pawn_tile: Vector2i = pawn_ctx.get("tile", Vector2i(-1, -1))
 	
 	# PROMPT 3: Profession-based early-out — when there are many open jobs (>50)
@@ -1097,9 +1223,20 @@ func claim_next_for(
 			best_idx = i
 			best_eff = eff
 			best_dist = d
+	# Claim sub-cost split: ctx/vis was recorded above; score loop ends here.
+	var _score_loop_us: int = Time.get_ticks_usec() - _ploop_t0
+	_claim_perf_add("score_loop", _score_loop_us)
+	_claim_perf_candidates_total += walk_jobs.size()
 	if best_idx < 0:
 		# DIAGNOSTICS: slow claim warning (even on null return — O(N) scan may be slow)
 		var _claim_elapsed: int = Time.get_ticks_usec() - _claim_t0
+		_claim_perf_worst_us = maxi(_claim_perf_worst_us, _claim_elapsed)
+		_claim_diag_visible = _claim_visible_list.size()
+		_claim_diag_elapsed_usec = _claim_elapsed
+		_claim_diag_chosen_id = -1
+		_claim_diag_chosen_type = -1
+		if not _open.is_empty():
+			_diag_null_claim_with_open += 1
 		if _claim_elapsed > 2_000:
 			var pawn_id: int = -1
 			if pd != null and pd.has_method("get"):
@@ -1129,8 +1266,14 @@ func claim_next_for(
 	job.assigned_pawn = pawn
 	_bump_jobs_data_generation()
 	job_claimed.emit(job, pawn)
-	# DIAGNOSTICS: slow claim warning
+	# DIAGNOSTICS: slow claim warning + bounded funnel snapshot for F10.
 	var _claim_elapsed: int = Time.get_ticks_usec() - _claim_t0
+	_claim_perf_add("mutate", maxi(0, _claim_elapsed - (_ploop_t0 - _claim_t0) - _score_loop_us))
+	_claim_perf_worst_us = maxi(_claim_perf_worst_us, _claim_elapsed)
+	_claim_diag_visible = _claim_visible_list.size()
+	_claim_diag_elapsed_usec = _claim_elapsed
+	_claim_diag_chosen_id = int(job.id)
+	_claim_diag_chosen_type = int(job.type)
 	if _claim_elapsed > 2_000:
 		var pawn_id: int = -1
 		if pd != null:
@@ -1224,7 +1367,7 @@ func _job_visible_to_pawn_with_context(j: Job, pawn: Node, pd: Variant, pawn_ctx
 	if job_center < 0 and job_region_key >= 0 and SettlementMemory != null:
 		job_center = SettlementMemory.get_center_region_for_region(job_region_key)
 	if job_settlement_id < 0 and job_region_key >= 0 and SettlementMemory != null:
-		job_settlement_id = SettlementMemory.get_settlement_id_for_region(job_region_key)
+		job_settlement_id = SettlementMemory.get_stable_settlement_id_for_region(job_region_key)
 	var d: int = _chebyshev(pawn_tile, j.work_tile)
 	if str(j.visible_to).to_lower() == "all":
 		return true
@@ -1866,11 +2009,20 @@ func _on_game_tick_diag(tick: int) -> void:
 	for tn in sorted_types:
 		if int(type_counts[tn]) >= 3:
 			print("[JOB_DIAG]   %s: %d" % [tn, int(type_counts[tn])])
+	# Slow-claim sub-cost summary (aggregated; no per-call spam).
+	var perf: Dictionary = get_claim_perf_snapshot()
+	if int(perf.get("samples", 0)) > 0:
+		var parts: PackedStringArray = []
+		for phase in ["ctx_vis", "ctx_vis_cached", "score_loop", "mutate"]:
+			if perf.has(phase):
+				var pd: Dictionary = perf[phase]
+				parts.append("%s avg=%dus n=%d" % [phase, int(pd.get("avg_us", 0)), int(pd.get("samples", 0))])
+		print("[CLAIM_PERF] samples=%d worst=%dus avg_candidates=%.1f %s" % [
+			int(perf.get("samples", 0)), int(perf.get("worst_us", 0)),
+			float(perf.get("avg_candidates", 0.0)), " ".join(parts)])
+	_claim_perf_reset()
 	# Reset window counters
-	_diag_created_this_window = 0
-	_diag_completed_this_window = 0
-	_diag_cancelled_this_window = 0
-	_diag_abandoned_this_window = 0  # PHASE A: reset abandoned window counter
+	reset_job_health_window()
 
 func _notify_path_reservation_released(j: Job) -> void:
 	if j == null or j.type != Job.Type.BUILD_WALL:

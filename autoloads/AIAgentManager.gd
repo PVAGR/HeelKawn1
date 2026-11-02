@@ -1067,6 +1067,11 @@ func _maintain_agent_population() -> void:
 		var agent: AIAgent = agents[agent_id]
 		if agent.controlled_pawn_id >= 0:
 			var pawn_obs: Dictionary = ObservationAPI.observe_pawn(agent.controlled_pawn_id)
+			if pawn_obs.has("error"):
+				# Bound pawn is gone (died/removed): release to spectator mode
+				# instead of keeping a dangling controlled id.
+				agent.set_controlled_pawn(-1)
+				continue
 			if not pawn_obs.has("error"):
 				var pawn_health: float = pawn_obs.get("health", 0.0)
 				if pawn_health <= 0.0:
@@ -1167,13 +1172,29 @@ func force_spawn_agent(agent_type: AIAgent.AgentType) -> int:
 func force_incarnate_agent(agent_id: int, pawn_id: int) -> bool:
 	if not agents.has(agent_id):
 		return false
-	
+
 	var agent: AIAgent = agents[agent_id]
 	if _is_pawn_controlled(pawn_id):
 		return false
-	
+	# Bind only to a REAL LIVING pawn: incarnating onto a corpse or a missing
+	# id creates exactly the detached-agent contradiction (controlled id set,
+	# no person behind it) the coherence snapshot flags.
+	if PawnAccess != null and PawnAccess.has_method("find_pawn_by_id"):
+		var target = PawnAccess.find_pawn_by_id(pawn_id)
+		if target == null or not is_instance_valid(target) or target.data == null or bool(target.data.is_dead):
+			return false
+
 	agent.set_controlled_pawn(pawn_id)
 	return true
+
+
+## Count agents currently incarnated onto a verified living pawn.
+func bound_agent_count() -> int:
+	var n: int = 0
+	for agent in agents.values():
+		if agent != null and int(agent.controlled_pawn_id) >= 0:
+			n += 1
+	return n
 
 func get_agent_memory(agent_id: int) -> AIAgent.Memory:
 	if agents.has(agent_id):

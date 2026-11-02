@@ -3371,9 +3371,12 @@ func _on_game_tick(tick: int) -> void:
 	var ai_export_interval: int = _high_speed_interval(30, 60, 120)
 	if _is_main_lane_tick(tick, ai_export_interval, 157):
 		ObservationAPI.export_ai_state()
+	_emit_coherence_markers(tick)
 	if _is_simulation_worker_mode():
 		_maybe_log_tick_hotspots(tick, section_us)
 		return
+
+
 	# HUD snapshots are CPU-expensive — only when the realm/observer panel is open.
 	var obs_iv: int = _high_speed_interval(60, 45, 90)
 	if (
@@ -3427,6 +3430,144 @@ func _on_game_tick(tick: int) -> void:
 	# Multiplayer: connection state (passive)
 	
 	_maybe_log_tick_hotspots(tick, section_us)
+
+
+
+
+## Periodic coherence/health markers for the creator's next run. Every 2000
+## ticks, debug builds only, one line per marker. All data comes from
+## read-only snapshots — this never mutates simulation state.
+func _emit_coherence_markers(tick: int) -> void:
+	if not OS.is_debug_build():
+		return
+	if tick <= 0 or tick % 2000 != 0:
+		return
+	# [PAWN_COHERENCE]: every enumeration path must agree on living pawns.
+	var coh: Dictionary = {}
+	if _pawn_spawner != null and _pawn_spawner.has_method("get_coherence_snapshot"):
+		coh = _pawn_spawner.get_coherence_snapshot()
+	var ai_total: int = 0
+	var ai_bound: int = 0
+	if AIAgentManager != null:
+		if AIAgentManager.has_method("get_agent_count"):
+			ai_total = int(AIAgentManager.get_agent_count())
+		if AIAgentManager.has_method("bound_agent_count"):
+			ai_bound = int(AIAgentManager.bound_agent_count())
+	print("[PAWN_COHERENCE] tick=%d scene=%d registry=%d alive=%d corpses=%d pawn_access=%d dup_ids=%d ai_total=%d ai_bound=%d ai_unbound=%d" % [
+		tick, int(coh.get("scene_children", -1)), int(coh.get("registry_total", -1)),
+		int(coh.get("registry_alive", -1)), int(coh.get("corpses", -1)),
+		int(coh.get("pawn_access", -1)), int(coh.get("stable_id_duplicates", -1)),
+		ai_total, ai_bound, ai_total - ai_bound])
+	# [SETTLEMENT_COHERENCE]: formal truth + attachment integrity.
+	var formal_active: int = 0
+	var historical_formal: int = 0
+	var proto_count: int = 0
+	if SettlementMemory != null:
+		if SettlementMemory.has_method("get_settlement_truth_snapshot"):
+			var truth: Dictionary = SettlementMemory.get_settlement_truth_snapshot()
+			formal_active = int(truth.get("formal_count", 0))
+			historical_formal = int(truth.get("historical_formal_active", 0))
+			proto_count = int(truth.get("proto_count", 0))
+	var attached: int = 0
+	var dangling: int = 0
+	var unaffiliated: int = 0
+	if PawnAccess != null and PawnAccess.has_method("find_alive_pawns") and SettlementMemory != null:
+		for p in PawnAccess.find_alive_pawns():
+			if p == null or not is_instance_valid(p) or p.data == null:
+				continue
+			var sid: int = int(p.data.settlement_id)
+			if sid < 0:
+				unaffiliated += 1
+				continue
+			var resolved: Dictionary = SettlementMemory.resolve_settlement_by_stable_id(sid) if SettlementMemory.has_method("resolve_settlement_by_stable_id") else {}
+			if not resolved.is_empty() or SettlementMemory.is_historical_formal_active(sid):
+				attached += 1
+			else:
+				dangling += 1
+	var sid_provisional_zones: int = 0
+	if StockpileManager != null:
+		for z in StockpileManager.zones():
+			if z != null and is_instance_valid(z) and int(z.settlement_id) < 0:
+				sid_provisional_zones += 1
+	print("[SETTLEMENT_COHERENCE] tick=%d formal_active=%d historical_formal=%d protos=%d attached=%d dangling=%d unaffiliated=%d sid_provisional_zones=%d" % [
+		tick, formal_active, historical_formal, proto_count, attached, dangling, unaffiliated, sid_provisional_zones])
+	# [HOUSEHOLD_HEALTH]: households must exist once founders come of age.
+	# KinshipSystem is NOT an autoload (child of SocialManager, no class_name)
+	# so resolve it explicitly — a bare KinshipSystem reference would not compile.
+	var households: int = 0
+	var hh_assigned: int = 0
+	var homes: int = 0
+	var beds: int = 0
+	var kin_sys: Node = null
+	if SocialManager != null and SocialManager.has_method("get_kinship_system"):
+		kin_sys = SocialManager.get_kinship_system()
+	if kin_sys != null:
+		var hh: Variant = kin_sys.get("_households")
+		if hh is Dictionary:
+			households = (hh as Dictionary).size()
+	if PawnAccess != null and PawnAccess.has_method("find_alive_pawns"):
+		for p in PawnAccess.find_alive_pawns():
+			if p == null or not is_instance_valid(p) or p.data == null:
+				continue
+			if int(p.data.household_id) >= 0:
+				hh_assigned += 1
+			if p.data.homestead_tile != Vector2i(-1, -1):
+				homes += 1
+	if _world != null and _world.has_method("bed_count"):
+		beds = int(_world.bed_count())
+	var housing_press: float = ColonySimServices.get_housing_pressure() if ColonySimServices != null else -1.0
+	print("[HOUSEHOLD_HEALTH] tick=%d households=%d members_assigned=%d unassigned=%d homes=%d beds=%d housing_pressure=%.3f" % [
+		tick, households, hh_assigned, attached + unaffiliated - hh_assigned, homes, beds, housing_press])
+	# [FOOD_HEALTH]: one agreed edible number + need state.
+	var edible: int = StockpileManager.total_food() if StockpileManager != null and StockpileManager.has_method("total_food") else -1
+	var food_press: float = ColonySimServices.get_food_pressure() if ColonySimServices != null else -1.0
+	var hungry: int = 0
+	var starving: int = 0
+	var eating: int = 0
+	if PawnAccess != null and PawnAccess.has_method("find_alive_pawns"):
+		for p in PawnAccess.find_alive_pawns():
+			if p == null or not is_instance_valid(p) or p.data == null:
+				continue
+			if float(p.data.hunger) <= 20.0:
+				starving += 1
+			elif float(p.data.hunger) <= 45.0:
+				hungry += 1
+			if p.has_method("get_state") and int(p.get_state()) == HeelKawnian.State.EATING:
+				eating += 1
+	var food_jobs: int = 0
+	if JobManager != null and JobManager.has_method("count_open_by_type"):
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.FORAGE))
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.HUNT))
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.FISH))
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.COOK_MEAT))
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.COOK_BERRIES))
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.COOK_FISH))
+	print("[FOOD_HEALTH] tick=%d edible_stock=%d food_pressure=%.3f hungry=%d starving=%d eating=%d food_jobs=%d" % [
+		tick, edible, food_press, hungry, starving, eating, food_jobs])
+	# [JOB_HEALTH] + [CLAIM_PERF] + [CONSTRUCTION_PERF]: throughput truth.
+	if JobManager != null and JobManager.has_method("get_job_health_snapshot"):
+		var jh: Dictionary = JobManager.get_job_health_snapshot()
+		var idle_open: int = 0
+		if PawnAccess != null and PawnAccess.has_method("find_alive_pawns"):
+			for p in PawnAccess.find_alive_pawns():
+				if p != null and is_instance_valid(p) and p.has_method("get_state") and int(p.get_state()) == HeelKawnian.State.IDLE and int(jh.get("open", 0)) > 0:
+					idle_open += 1
+		print("[JOB_HEALTH] tick=%d open=%d claimed=%d created_w=%d completed_w=%d cancelled_w=%d idle_with_open=%d top_cancel=%s(%d)" % [
+			tick, int(jh.get("open", 0)), int(jh.get("claimed", 0)),
+			int(jh.get("created_window", 0)), int(jh.get("completed_window", 0)),
+			int(jh.get("cancelled_window", 0)), idle_open,
+			str(jh.get("top_cancel_reason", "none")), int(jh.get("top_cancel_count", 0))])
+	if JobManager != null and JobManager.has_method("get_claim_perf_snapshot"):
+		var cp: Dictionary = JobManager.get_claim_perf_snapshot()
+		print("[CLAIM_PERF] tick=%d samples=%d worst=%dus avg_candidates=%.1f" % [
+			tick, int(cp.get("samples", 0)), int(cp.get("worst_us", 0)), float(cp.get("avg_candidates", 0.0))])
+	var seed: Dictionary = get_construction_seed_snapshot()
+	var planner: Dictionary = SettlementPlanner.get_planner_snapshot() if SettlementPlanner != null and SettlementPlanner.has_method("get_planner_snapshot") else {}
+	print("[CONSTRUCTION_PERF] tick=%d seed_elapsed=%dus seed_budget=%dus seed_over=%s seed_posted=%d seed_zero_post=%d planner_us=%d planner_over=%s" % [
+		tick, int(seed.get("elapsed_usec", 0)), int(seed.get("budget_usec", 0)),
+		str(seed.get("over_budget", false)), int(seed.get("posted", 0)),
+		int(seed.get("zero_post_expensive", 0)), int(planner.get("last_usec", 0)),
+		str(planner.get("over_budget", false))])
 
 
 func _maybe_log_tick_hotspots(tick: int, section_us: Dictionary) -> void:
@@ -6899,8 +7040,44 @@ var _nav_dirty: bool = false  # batched nav notification for construction seed
 var _construction_seed_posts_since_log: int = 0
 var _last_construction_seed_log_tick: int = -10000
 var _construction_seed_cursor: int = 0
+## Bounded construction-seed telemetry for F10 (no per-tick spam).
+var _seed_diag_sites: int = 0
+var _seed_diag_expensive: int = 0
+var _seed_diag_posted: int = 0
+var _seed_diag_elapsed_usec: int = 0
+var _seed_diag_budget_usec: int = 0
+var _seed_diag_tick: int = -1
+## Per-section cost of the last seed pass (feature/priorities/pending/eval).
+var _seed_diag_sections: Dictionary = {}
+## Expensive scans that produced zero posts (the posted=0 pathology counter).
+var _seed_diag_zero_post_expensive: int = 0
+
+
+## Read-only seed telemetry for F10 ENGINE / diagnostics.
+func get_construction_seed_snapshot() -> Dictionary:
+	var secs: Dictionary = (_seed_diag_sections as Dictionary).duplicate(true) if _seed_diag_sections is Dictionary else {}
+	return {
+		"tick": _seed_diag_tick,
+		"sites_seen": _seed_diag_sites,
+		"expensive_scans": _seed_diag_expensive,
+		"expensive_cap": 2,
+		"posted": _seed_diag_posted,
+		"elapsed_usec": _seed_diag_elapsed_usec,
+		"budget_usec": _seed_diag_budget_usec,
+		"over_budget": _seed_diag_elapsed_usec > _seed_diag_budget_usec,
+		"zero_post_expensive": _seed_diag_zero_post_expensive,
+		"sections": secs,
+		"cursor": _construction_seed_cursor,
+	}
 var _feature_scan_cache: Dictionary = {}  # region_key -> {features, tick_cached}
 const FEATURE_SCAN_CACHE_TICKS: int = 600
+## Seeder evaluation caches: build priorities + ground spill per center. A
+## 10ms full rescan of UNCHANGED reality every 60 ticks is what produced
+## posted=0 warnings; TTL-gated reuse (invalidated on our own posts) keeps
+## causal reaction without the rescan.
+var _seeder_priorities_cache: Dictionary = {}  # center_rk -> {tick, pop, priorities}
+var _seeder_spill_cache: Dictionary = {}  # center_rk -> {tick, spill}
+const SEEDER_EVAL_CACHE_TICKS: int = 300
 var _last_planner_us: int = 0  # microseconds taken by last settlement planner pass
 var _planner_budget_gate_us: int = 12_000  # if last pass exceeded this, skip next pass
 
@@ -7046,6 +7223,10 @@ func _seeder_has_build_slot(_center_rk: int, jobs_this_settlement: int, job_cap:
 func _seeder_track_post(center_rk: int, job_cap: int) -> void:
 	if ColonySimServices != null:
 		ColonySimServices.try_consume_settlement_build_slot(center_rk, job_cap)
+	# Our own post changed this center's reality: drop its cached evaluation
+	# so the next pass recomputes from fresh facts (dirty invalidation).
+	_seeder_priorities_cache.erase(center_rk)
+	_seeder_spill_cache.erase(center_rk)
 
 
 func _seeder_consume_build_slot(center_rk: int, job_cap: int) -> bool:
@@ -7068,7 +7249,7 @@ func _stamp_seeder_job(job: Job, reason: String, settlement_id: int = -1, visibl
 		return
 	var sid: int = settlement_id
 	if sid < 0 and WorldMemory != null and job.tile.x >= 0:
-		sid = SettlementMemory.get_settlement_id_for_region(WorldMemory._region_key(job.tile.x, job.tile.y)) if SettlementMemory != null else -1
+		sid = SettlementMemory.get_stable_settlement_id_for_region(WorldMemory._region_key(job.tile.x, job.tile.y)) if SettlementMemory != null else -1
 	if sid >= 0:
 		job.settlement_id = sid
 		if WorldMemory != null:
@@ -7254,6 +7435,38 @@ func _seed_bootstrap_survival_food_jobs(center: Vector2i, pop: int) -> void:
 
 # Cached feature scan: avoids re-scanning the same settlement every 60 ticks
 # when features haven't changed. Cache keyed by region key, invalidated after 600 ticks.
+## Cached build priorities per settlement center. Reused while nothing
+## material changed: same population AND same structure signature (from the
+## feature scan) AND within TTL. Any own post invalidates immediately.
+func _get_cached_build_priorities(center_rk: int, local_pop: int, features_sig: String, features: Dictionary, materials_crisis: bool) -> Dictionary:
+	var tick: int = GameManager.tick_count if GameManager != null else 0
+	if _seeder_priorities_cache.has(center_rk):
+		var c: Dictionary = _seeder_priorities_cache[center_rk]
+		if tick - int(c.get("tick", 0)) < SEEDER_EVAL_CACHE_TICKS and int(c.get("pop", -1)) == local_pop and str(c.get("sig", "")) == features_sig:
+			return c.get("priorities", {})
+	var pri: Dictionary = {}
+	if ColonySimServices != null:
+		pri = ColonySimServices.compute_settlement_build_priorities(center_rk, local_pop, features, materials_crisis)
+	_seeder_priorities_cache[center_rk] = {"tick": tick, "pop": local_pop, "sig": features_sig, "priorities": pri}
+	if _seeder_priorities_cache.size() > 64:
+		_seeder_priorities_cache.clear()
+	return pri
+
+
+## Cached ground-resource spill per settlement center (TTL-gated reuse).
+func _get_cached_ground_spill(center_rk: int) -> Dictionary:
+	var tick: int = GameManager.tick_count if GameManager != null else 0
+	if _seeder_spill_cache.has(center_rk):
+		var c: Dictionary = _seeder_spill_cache[center_rk]
+		if tick - int(c.get("tick", 0)) < SEEDER_EVAL_CACHE_TICKS:
+			return c.get("spill", {})
+	var spill: Dictionary = _world.sum_ground_resources(center_rk) if _world != null and _world.has_method("sum_ground_resources") else {}
+	_seeder_spill_cache[center_rk] = {"tick": tick, "spill": spill}
+	if _seeder_spill_cache.size() > 64:
+		_seeder_spill_cache.clear()
+	return spill
+
+
 func _get_cached_feature_scan(region_key: int, center_tile: Vector2i, radius: int) -> Dictionary:
 	var tick: int = GameManager.tick_count
 	if region_key in _feature_scan_cache:
@@ -7380,6 +7593,16 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 		materials_crisis = true
 	if ColonySimServices != null:
 		ColonySimServices.begin_settlement_construction_pass()
+	# Pass-global queries, hoisted OUT of the per-settlement loop (tick-stable
+	# within one pass; hoisting is behavior-neutral and saves one full scan
+	# per settlement).
+	var _maint_candidates: Array = []
+	if BuildingUsageTracker != null and BuildingUsageTracker.has_method("get_due_maintenance_jobs"):
+		_maint_candidates = BuildingUsageTracker.get_due_maintenance_jobs(4)
+	var _at_risk_knowledge: Array = []
+	if KnowledgeSystem != null and KnowledgeSystem.has_method("get_at_risk_knowledge_types"):
+		_at_risk_knowledge = KnowledgeSystem.get_at_risk_knowledge_types()
+	_seed_diag_sections = {"feature_us": 0, "priorities_us": 0, "pending_us": 0, "eval_us": 0}
 
 	var posted: int = 0
 	var seeding_proto: bool = false
@@ -7388,6 +7611,13 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 	var settlements_seen: int = 0
 	var start_idx: int = _construction_seed_cursor % settlements.size()
 	var step: int = 0
+	# Bounded batches: at most 2 settlements do expensive scans per seed pass.
+	# The cursor round-robins, so coverage rotates across passes instead of
+	# scanning all 18 protos (feature scan + priorities + pending counts each)
+	# in one tick and blowing the 2ms budget with posted=0. Cheap skips
+	# (abandoned / no-pop / saturated) do not consume the expensive budget.
+	var expensive_done: int = 0
+	var expensive_cap: int = 2
 	for i in range(settlements.size()):
 		step = i
 		var s = settlements[(start_idx + step) % settlements.size()]
@@ -7407,23 +7637,32 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 		if local_pop < 1:
 			continue
 		settlements_seen += 1
-		
+
 		# EARLY EXIT: Skip expensive scan if settlement already has enough pending builds
 		var nearby_pending_builds: int = _count_pending_build_jobs_near(center_tile, 10, _cached_active_jobs)
 		if nearby_pending_builds >= 6:
 			continue
+		if expensive_done >= expensive_cap:
+			break
+		expensive_done += 1
 		
 		var scan_radius: int = 8
+		var t_feature0: int = Time.get_ticks_usec()
 		var features: Dictionary = _get_cached_feature_scan(center_rk, center_tile, scan_radius)
-		
+		_seed_diag_sections["feature_us"] = int(_seed_diag_sections.get("feature_us", 0)) + (Time.get_ticks_usec() - t_feature0)
+
 		# BUDGET CHECK: After feature scan
 		if Time.get_ticks_usec() - start_usec >= budget_usec:
 			break
-		
-		var build_priorities: Dictionary = {}
-		if ColonySimServices != null:
-			build_priorities = ColonySimServices.compute_settlement_build_priorities(
-					center_rk, local_pop, features, materials_crisis)
+
+		var t_prio0: int = Time.get_ticks_usec()
+		var features_sig: String = "%d/%d/%d/%d/%d/%d" % [
+			int(features.get("bed", 0)), int(features.get("wall", 0)),
+			int(features.get("hearth", 0)), int(features.get("storage_hut", 0)),
+			int(features.get("farm", 0)), int(features.get("workshop", 0))]
+		var build_priorities: Dictionary = _get_cached_build_priorities(
+				center_rk, local_pop, features_sig, features, materials_crisis)
+		_seed_diag_sections["priorities_us"] = int(_seed_diag_sections.get("priorities_us", 0)) + (Time.get_ticks_usec() - t_prio0)
 		
 		var beds: int = int(features.get("bed", 0))
 		var walls: int = int(features.get("wall", 0))
@@ -7443,6 +7682,7 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 		# (count_pending_jobs_near). Same counts, ~19x fewer per-union passes over
 		# the active-job set — the dominant cost in the construction seeder at
 		# high speed.
+		var t_pend0: int = Time.get_ticks_usec()
 		var pending_by_type: Dictionary = {}
 		if JobManager != null and JobManager.has_method("count_pending_by_types_near"):
 			pending_by_type = JobManager.count_pending_by_types_near(center_tile, [
@@ -7458,6 +7698,7 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 			# Fallback: legacy per-type scans (only if the single-pass helper is absent)
 			for jt in [Job.Type.BUILD_BED, Job.Type.BUILD_WALL, Job.Type.BUILD_DOOR, Job.Type.BUILD_FIRE_PIT, Job.Type.BUILD_STORAGE_HUT, Job.Type.BUILD_GRANARY, Job.Type.BUILD_FARM_WHEAT, Job.Type.BUILD_WORKSHOP, Job.Type.BUILD_APOTHECARY, Job.Type.BUILD_MARKET, Job.Type.BUILD_LIBRARY, Job.Type.BUILD_BARRACKS, Job.Type.BUILD_WATCHTOWER, Job.Type.BUILD_SCHOOL, Job.Type.BUILD_TRADING_POST, Job.Type.BUILD_ROAD, Job.Type.BUILD_CELLAR, Job.Type.TRADE_HAUL, Job.Type.TEACH_SKILL, Job.Type.MAINTAIN_STRUCTURE]:
 				pending_by_type[jt] = JobManager.count_pending_jobs_near(center_tile, jt, 12)
+		_seed_diag_sections["pending_us"] = int(_seed_diag_sections.get("pending_us", 0)) + (Time.get_ticks_usec() - t_pend0)
 		# BUDGET CHECK: After pending count pass, before job posting
 		if Time.get_ticks_usec() - start_usec >= budget_usec:
 			break
@@ -7465,7 +7706,7 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 		# Deferred: stockpile creation (add_child) is expensive in rendered mode
 		# Use settlement_id in the check so a stockpile owned by this settlement
 		# (even if > 16 tiles away) prevents redundant deferred creation requests.
-		var region_sid: int = SettlementMemory.get_settlement_id_for_region(center_rk) if SettlementMemory != null else -1
+		var region_sid: int = SettlementMemory.get_stable_settlement_id_for_region(center_rk) if SettlementMemory != null else -1
 		if not _settlement_has_nearby_stockpile(center_tile, region_sid):
 			call_deferred("_ensure_settlement_stockpile", center_tile)
 		# Post a handful of jobs per settlement per cycle; this is a scheduler, not a flood-fill.
@@ -7540,7 +7781,7 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 		var storage_needed: int = int(build_priorities.get("storage_needed", 0))
 		if ColonyBayesTree != null and ColonyBayesTree.has_method("get_build_priority_bonus"):
 			storage_needed = maxi(0, storage_needed + int(ColonyBayesTree.get_build_priority_bonus(Job.Type.BUILD_STORAGE_HUT, center_rk, features, local_pop, build_priorities)))
-		var ground_spill: Dictionary = _world.sum_ground_resources(center_rk) if _world != null and _world.has_method("sum_ground_resources") else {}
+		var ground_spill: Dictionary = _get_cached_ground_spill(center_rk)
 		var ground_wood: int = int(ground_spill.get("wood", 0))
 		var ground_food: int = int(ground_spill.get("food", 0))
 		var want_wood_pile: bool = ground_wood >= ground_food + 2 or storage_huts <= 0
@@ -7626,14 +7867,19 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 		var culture_wall_boost: int = _culture_wall_post_boost(culture_type)
 		var threat_boost: int = _threat_level_wall_boost(center_rk, center_tile)
 		var defense_met: bool = defense_pressure < 0.3
-		var wall_gate_relaxed: bool = culture_type == SettlementPlanner.CULTURE_DEFENSIVE or defense_pressure > 0.5
-		if local_pop >= 1 and not materials_crisis and not food_crit \
-				and (defense_met or wall_gate_relaxed) \
+		# Purpose-driven boundary: the survival wall ring only extends while the
+		# settlement is exposed (no real perimeter yet) AND there is a reason
+		# (defensive culture, elevated defense pressure, or nearby threat).
+		# Closed perimeters (defense_met) do not re-spray segments every cycle;
+		# diminishing demand: stop at target instead of ratcheting upward.
+		var wall_purpose: bool = culture_type == SettlementPlanner.CULTURE_DEFENSIVE or defense_pressure > 0.3 or threat_boost > 0
+		if local_pop >= 3 and not materials_crisis and not food_crit \
+				and wall_purpose and not defense_met \
 				and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
 			var ring_radius: int = 3 + mini(2, local_pop / 3)
-			var target_walls: int = 8 + local_pop * 2
+			var target_walls: int = 6 + local_pop
 			if culture_type == SettlementPlanner.CULTURE_DEFENSIVE:
-				target_walls = 12 + local_pop * 3
+				target_walls = 10 + local_pop * 2
 			if walls + pending_walls < target_walls:
 				var wall_post_rate: int = mini(3 + local_pop / 8 + culture_wall_boost + threat_boost, target_walls - walls - pending_walls)
 				var max_walls_this_cycle: int = maxi(1, wall_post_rate)
@@ -7721,7 +7967,7 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 		if _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap) and BuildingUsageTracker != null and BuildingUsageTracker.has_method("get_due_maintenance_jobs"):
 			var structural_maintenance: Array = []
 			var decorative_maintenance: Array = []
-			for due in BuildingUsageTracker.get_due_maintenance_jobs(4):
+			for due in _maint_candidates:
 				var mt: Vector2i = due.get("tile", Vector2i(-1, -1))
 				if mt.x < 0 or maxi(absi(mt.x - center_tile.x), absi(mt.y - center_tile.y)) > 12:
 					continue
@@ -7745,7 +7991,7 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 					jobs_this_settlement += 1
 					_seeder_track_post(center_rk, job_cap)
 		if _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap) and KnowledgeSystem != null and KnowledgeSystem.has_method("get_at_risk_knowledge_types"):
-			var at_risk_knowledge: Array = KnowledgeSystem.get_at_risk_knowledge_types()
+			var at_risk_knowledge: Array = _at_risk_knowledge
 			if not at_risk_knowledge.is_empty() and int(pending_counts.get(Job.Type.TEACH_SKILL, 0)) < 2:
 				var tj: Job = _post_seeded_job(Job.Type.TEACH_SKILL, center_tile, 7, 10, "knowledge_preservation", "settlement", center_rk)
 				if tj != null:
@@ -7915,8 +8161,11 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 		if Time.get_ticks_usec() - start_usec >= budget_usec:
 			break
 		# Priority 18: Local paths — post BUILD_ROAD along high-traffic tiles within settlement
-		# OPTIMIZATION: Skip road scan at high speed (>=50x) — expensive 9x9 grid scan
-		if not ambition_blocked and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap) and local_pop >= 2:
+		# Cost guard: the 9x9 traversal scan is skipped at >=50x (comment said so
+		# but the code never enforced it). Roads resume automatically at lower
+		# speeds or when the seeder has spare budget; no causal state is lost.
+		var seed_speed: float = GameManager.game_speed if GameManager != null else 1.0
+		if seed_speed < 50.0 and not ambition_blocked and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap) and local_pop >= 2:
 			var pending_roads: int = int(pending_counts.get(Job.Type.BUILD_ROAD, 0))
 			if pending_roads < 3:
 				var roads_posted: int = 0
@@ -7955,6 +8204,16 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 			var proto_center: Vector2i = Vector2i(prx * 16 + 8, pry * 16 + 8)
 			_seed_bootstrap_survival_food_jobs(proto_center, maxi(1, int(proto_sd.get("population", 0))))
 	_construction_seed_cursor = (start_idx + step + 1) % maxi(1, settlements.size())
+	# Diagnostics: bounded seed telemetry for F10 (sites/candidates/work/elapsed).
+	_seed_diag_sites = settlements_seen
+	_seed_diag_expensive = expensive_done
+	_seed_diag_posted = posted
+	_seed_diag_elapsed_usec = Time.get_ticks_usec() - start_usec
+	_seed_diag_budget_usec = budget_usec
+	_seed_diag_tick = tick
+	_seed_diag_sections["eval_us"] = maxi(0, _seed_diag_elapsed_usec - int(_seed_diag_sections.get("feature_us", 0)) - int(_seed_diag_sections.get("priorities_us", 0)) - int(_seed_diag_sections.get("pending_us", 0)))
+	if posted <= 0 and expensive_done > 0:
+		_seed_diag_zero_post_expensive += 1
 	# Micro-profile log: show which sections took the most time
 	var total_usec: int = Time.get_ticks_usec() - start_usec
 	if total_usec > 10000 and OS.is_debug_build():
@@ -8076,14 +8335,18 @@ func _post_house_blueprint_jobs(center: Vector2i, needed_beds: int, max_jobs: in
 			return posted
 		var bt: Vector2i = interior[i]
 		if _world.data.in_bounds(bt.x, bt.y) and not JobManager.has_job_at(bt):
-			var bj: Job = _post_seeded_job(Job.Type.BUILD_BED, bt, 8, 8, "house_blueprint")
+			# Household-driven: beds post because resident households lack
+			# sleeping capacity (housing pressure), not on a generic timer.
+			var bj: Job = _post_seeded_job(Job.Type.BUILD_BED, bt, 8, 8, "household_housing")
 			if bj != null:
 				posted += 1
 	if posted >= max_jobs:
 		return posted
 	var hearth_tile: Vector2i = anchor + Vector2i(2, 1)
 	if _world.data.in_bounds(hearth_tile.x, hearth_tile.y) and not JobManager.has_job_at(hearth_tile):
-		var hj: Job = _post_seeded_job(Job.Type.BUILD_FIRE_PIT, hearth_tile, 7, 12, "world_bootstrap_hearth")
+		# The dwelling's own hearth: household cooking/heating access, part of
+		# the home cluster rather than a scattered extra fire pit.
+		var hj: Job = _post_seeded_job(Job.Type.BUILD_FIRE_PIT, hearth_tile, 7, 12, "household_hearth")
 		if hj != null:
 			posted += 1
 	if posted >= max_jobs:
@@ -8098,7 +8361,7 @@ func _post_house_blueprint_jobs(center: Vector2i, needed_beds: int, max_jobs: in
 	posted += _post_wall_tiles_batch(wall_tiles, wall_budget)
 	var door_tile: Vector2i = anchor + Vector2i(1, 2)
 	if posted < max_jobs and _world.data.in_bounds(door_tile.x, door_tile.y) and not JobManager.has_job_at(door_tile):
-		var dj: Job = _post_seeded_job(Job.Type.BUILD_DOOR, door_tile, 7, 6, "house_blueprint")
+		var dj: Job = _post_seeded_job(Job.Type.BUILD_DOOR, door_tile, 7, 6, "household_dwelling")
 		if dj != null:
 			posted += 1
 	return posted
@@ -8117,7 +8380,7 @@ func _post_wall_tiles_batch(tiles: Array[Vector2i], max_jobs: int) -> int:
 			continue
 		if JobManager.has_job_at(t):
 			continue
-		var job: Job = _post_seeded_job(Job.Type.BUILD_WALL, t, BUILD_WALL_PRIORITY, BUILD_WALL_WORK_TICKS, "house_blueprint")
+		var job: Job = _post_seeded_job(Job.Type.BUILD_WALL, t, BUILD_WALL_PRIORITY, BUILD_WALL_WORK_TICKS, "household_dwelling")
 		if job == null:
 			continue
 		job.work_tile = work_tile
@@ -8278,7 +8541,11 @@ func _ensure_settlement_stockpile(center: Vector2i) -> void:
 	if _world == null or _world.pathfinder == null:
 		return
 	var rk: int = _WM._region_key(center.x, center.y)
-	var sid: int = SettlementMemory.get_settlement_id_for_region(rk)
+	# Stable identity: stockpile ownership is the center_region key, never the
+	# churn-prone array index. -1 means genuinely unowned (bootstrap), and
+	# _has_local_stockpile treats proximity as fallback so sid=-1 zones still
+	# count while owned ones compare exactly.
+	var sid: int = SettlementMemory.get_stable_settlement_id_for_region(rk)
 	if _settlement_has_nearby_stockpile(center, sid):
 		return
 	var main_component: int = _world.pathfinder.largest_component_id()
@@ -8342,7 +8609,7 @@ func _ensure_organic_pile(center: Vector2i) -> void:
 	if _world == null or _world.pathfinder == null:
 		return
 	var rk: int = _WM._region_key(center.x, center.y)
-	var sid: int = SettlementMemory.get_settlement_id_for_region(rk)
+	var sid: int = SettlementMemory.get_stable_settlement_id_for_region(rk)
 	if _settlement_has_nearby_stockpile(center, sid):
 		return
 	var main_component: int = _world.pathfinder.largest_component_id()
@@ -9336,7 +9603,7 @@ func _planner_can_post_settlement_build(tile: Vector2i, job_type: int) -> bool:
 	if WorldMemory == null or SettlementMemory == null or JobManager == null:
 		return true
 	var center_rk: int = WorldMemory._region_key(tile.x, tile.y)
-	var sid: int = SettlementMemory.get_settlement_id_for_region(center_rk)
+	var sid: int = SettlementMemory.get_stable_settlement_id_for_region(center_rk)
 	if sid < 0:
 		return true
 	if JobManager.has_pending_for_settlement(sid, job_type):
@@ -9351,7 +9618,7 @@ func _planner_can_post_settlement_build(tile: Vector2i, job_type: int) -> bool:
 func _planner_note_settlement_build_posted(tile: Vector2i, job_type: int) -> void:
 	if WorldMemory == null or SettlementMemory == null:
 		return
-	var sid: int = SettlementMemory.get_settlement_id_for_region(WorldMemory._region_key(tile.x, tile.y))
+	var sid: int = SettlementMemory.get_stable_settlement_id_for_region(WorldMemory._region_key(tile.x, tile.y))
 	if sid < 0:
 		return
 	_planner_mark_settlement_build_posted(sid, job_type)
@@ -9745,6 +10012,11 @@ func _build_save_dict() -> Dictionary:
 	var pawns_s: Array = []
 	for p in _pawn_spawner.pawns:
 		if p != null and is_instance_valid(p):
+			# Corpses are transient (mourning window, then removed): death facts
+			# already persist in WorldMemory/MemorialSystem, so the node itself
+			# is never saved and can never resurrect on load.
+			if p.data != null and bool(p.data.is_dead):
+				continue
 			var pdict: Dictionary = p.data.to_save_dict()
 			# If pawn has a live AgentBayesTree, serialize it into the save payload
 			if p._agent_bayes != null and p._agent_bayes.has_method("to_dict"):

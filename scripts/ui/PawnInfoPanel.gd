@@ -1310,6 +1310,17 @@ func _refresh(refresh_expensive_details: bool = false) -> void:
 			_tier_bar.value = 0.0
 	
 	_state_label.text = _pawn.describe_state()
+	# Personal reason trace: WHY this action, from structured state (no LLM).
+	# Shown directly under the activity line so the first screen prioritizes
+	# the person's life before debug internals.
+	if _pawn.has_method("get_reason_trace"):
+		var rt: Dictionary = _pawn.get_reason_trace()
+		var rt_facts: Array = rt.get("facts", [])
+		var rt_line: String = "Why: %s" % str(rt.get("reason", "idle"))
+		if not rt_facts.is_empty():
+			var shown_facts: PackedStringArray = PackedStringArray(rt_facts).slice(0, 3)
+			rt_line += " (%s)" % ", ".join(shown_facts)
+		_state_label.text += "\n" + rt_line
 	
 	if refresh_expensive_details:
 		_refresh_expensive_details(d)
@@ -1829,10 +1840,18 @@ func _build_settlement_line(d: HeelKawnianData) -> String:
 	var sid: int = int(d.settlement_id)
 	if sid < 0:
 		return "Unaffiliated — no settlement bond recorded."
-	var all_settlements: Array = SettlementMemory.get_formal_settlements()
-	if sid >= all_settlements.size():
-		return "Affiliation stale — settlement #%d no longer exists." % sid
-	var st: Dictionary = all_settlements[sid] as Dictionary
+	# Resolve by STABLE center_region id (post-fix membership); fall back to
+	# legacy array index for pre-fix saved pawns so old bonds degrade gracefully.
+	var st: Dictionary = SettlementMemory.resolve_settlement_by_stable_id(sid) if SettlementMemory != null and SettlementMemory.has_method("resolve_settlement_by_stable_id") else {}
+	if st.is_empty():
+		# Legacy index fallback: only small pre-fix sids are valid indices.
+		# A large stable id (center_region key) that resolves to nothing means
+		# the settlement genuinely dissolved — say so instead of indexing OOB.
+		var all_settlements: Array = SettlementMemory.get_formal_settlements() if SettlementMemory.has_method("get_formal_settlements") else []
+		if sid >= 0 and sid < all_settlements.size():
+			st = all_settlements[sid] as Dictionary
+	if st.is_empty():
+		return "Affiliation recorded (stable id #%d) — no matching settlement this recompute." % sid
 	var state: String = str(st.get("state", "unknown")).replace("_", " ")
 	var culture: String = str(st.get("culture_name", "unknown")).replace("_", " ")
 	var center_rk: int = int(st.get("center_region", -1))
@@ -2567,11 +2586,15 @@ func _format_tile_pos(tile: Vector2i) -> String:
 	return "(%d,%d)" % [tile.x, tile.y]
 
 
-## Get settlement name from settlement_id.
+## Get settlement name from settlement_id (stable center_region; legacy index fallback).
 func _get_settlement_name(settlement_id: int) -> String:
 	if SettlementMemory == null or settlement_id < 0:
 		return ""
-	
+	if SettlementMemory.has_method("resolve_settlement_by_stable_id"):
+		var st: Dictionary = SettlementMemory.resolve_settlement_by_stable_id(settlement_id)
+		if not st.is_empty():
+			return str(st.get("culture_name", "Unnamed Settlement"))
+		return "Settlement %d" % settlement_id
 	var settlements: Array = SettlementMemory.settlements
 	if settlement_id >= settlements.size():
 		return ""
@@ -2640,11 +2663,15 @@ func _get_family_summary(d: HeelKawnianData) -> String:
 	return " | ".join(parts)
 
 
-## Get settlement state as string.
+## Get settlement state as string (stable center_region; legacy index fallback).
 func _get_settlement_state(settlement_id: int) -> String:
 	if SettlementMemory == null or settlement_id < 0:
 		return "Unknown"
-	
+	if SettlementMemory.has_method("resolve_settlement_by_stable_id"):
+		var rst: Dictionary = SettlementMemory.resolve_settlement_by_stable_id(settlement_id)
+		if rst.is_empty():
+			return "Unknown"
+		return str(rst.get("state", "unknown")).capitalize()
 	var settlements: Array = SettlementMemory.settlements
 	if settlement_id >= settlements.size():
 		return "Unknown"

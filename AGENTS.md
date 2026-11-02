@@ -1115,6 +1115,62 @@ ow_tick), never float-based; all RNG stays in WorldRNG named streams (the new wa
 
 ---
 
+### 2026-09-07 — Session: opencode/muse-spark PASS 2 (Creator runtime evidence: corpse-coherence, historical founding, households, food truth, job/claim/seed budgets, age truth, F10 overflow)
+
+**Note:** code inspection + implementation only, NO Godot runs (workflow rule). Verification is STATIC ONLY (symbol/tab/comment/balance checks, diff review). Runtime acceptance is the creator's next manual run. Previous pass-1 changes are in the same uncommitted working tree; nothing committed (pre-existing .godot cache churn untouched).
+
+**Authoritative evidence used:** creator fresh-world run to tick ~44,551 (formal 1→0, protos 13-19, scene 27 vs PawnAccess 3, 22 affil vs contract 0, households 0, housing 0.0 with bed 0, FOOD 11 vs edible 0, hunger -195/health 100, 124 created/4 completed/119 cancelled, claim 11-15ms at ~10 jobs, seed ~10.3ms median posted=0 ×52, planner 47.89ms, tech 9 vs technology 0, F10 output overflow).
+
+**Root causes found (code-proven):**
+1. `_die()` never removed the node; `remove_pawn()` had zero callers → corpses accumulated in scene+registry while excluded from living queries (scene 27 vs alive 3; corpse-anchored affiliations, quorums, starving/idle counts). Continuous lane had no is_dead guard → corpse hunger decayed to -195 with health frozen. Discrete lane queued dead decisions → lane-min drag.
+2. `has_method("pawns")` tested a VARIABLE → always false → orchestrator sampling ALWAYS empty (permanent no_pawns_sampled). Agents with controlled_pawn_id=-1 are spectator-mode world strategists by design (AIAgent.gd:58), misread as detached people.
+3. Gate wrote `is_formal = current_result` every recompute → one bad evaluation erased founding history.
+4. `SettlementMemory._living_pawns()` used find_pawns() (incl. dead) → corpse quorums; `merge_small_settlements` sat below the 200x budget return → never ran at speed.
+5. All household traffic went through `/root/SocialManager`, which HAS NO household methods → every create/join/member call silently no-oped; adult-transition discarded the created id; RNG fallback minted phantom ids. Households could never form.
+6. `World.set_feature` never unregistered overwritten beds → phantom beds inflated bed_count → housing 0.0 with zero usable beds.
+7. `Type.FOOD` (WarProduction food_pack) missing from HUNGER_RESTORE → is_food false → 11 generic vs 0 edible; eaters/haulers/pressure blind to it.
+8. Planner `_budget_exceeded()` hardcoded false → 47.89ms unbounded passes.
+9. WorldAI tier climbed on roll counts only → tier 9; CivilizationStage summed historical build events + corpse professions → Bronze with tech 0, famine, 0 formal.
+10. F10 printed the ~69KB snapshot in ONE print() → output overflow; jobs dict read lifetime counters via has_method on VARIABLES → always 0/"unavailable".
+
+**Repairs (per dependency order 1-15):** corpse lifecycle (6000-tick mourning window, lane guards, save skips dead, is_dead/settlement/household/homestead/spouse/corpse_tick persisted); living-only settlement counts; sampler via PawnAccess; alive-only agent binding + dangling release + bound count; historical founding registry (retain/empty-streak-3/collapse end, persisted, no re-announce); dangling repair with home_settlement_id; proto fade (streak 2, non-historical, empty+unbuilt) + merge before budget gate + lifecycle events; household routing via get_kinship_system, solo founder/solo-isolated households, marriage registration; bed registry sync in set_feature; FOOD=50 rations; job health snapshot + null-claim counter + CLAIM_PERF sub-costs (ctx_vis/score_loop/mutate) in 600-tick JOB_DIAG; seeder priorities/spill TTL caches + hoisted maintenance/at-risk + section timings + zero_post_expensive; leader hearth ratchet replaced by capped regional target + living-member authority gate + proto-maturity gate; planner 8ms budget + snapshot; tier gated by completed real technologies + discoveries cap 128; stage scoring living-only + ruins-excluded infra + stable-id resolution; chunked F10 printing + real lifetime counters in WORK.
+
+**Deliberately unchanged (documented):** starvation health-drain (the -5 buffer + death IS the consequence chain; observed -195/health-100 fully explained by corpse decay); emergency -999 food veto (already correct; observed violations were corpses); sleep floor fallback (exists); FOOD slot reservation constants.
+
+**Files modified (pass 2):** autoloads/SettlementMemory.gd, autoloads/JobManager.gd, autoloads/HeelKawnianManager.gd, autoloads/AIAgentManager.gd, autoloads/SettlementPlanner.gd, autoloads/CivilizationStage.gd, scripts/pawn/HeelKawnian.gd, scripts/pawn/HeelKawnianData.gd, scripts/pawn/PawnSpawner.gd, scripts/ai/WorldAI.gd, scripts/ai/HeelKawnAIOrchestrator.gd, scripts/ui/CreatorDebugMenu.gd, scripts/items/Item.gd, scenes/main/Main.gd, scenes/world/World.gd (+ this entry).
+
+**New runtime markers (every 2000 ticks, debug only):** [PAWN_COHERENCE] [SETTLEMENT_COHERENCE] [HOUSEHOLD_HEALTH] [FOOD_HEALTH] [JOB_HEALTH] [CLAIM_PERF] [CONSTRUCTION_PERF]; event-driven [SETTLEMENT_LIFECYCLE] (formalized/retained/ended/proto_created/proto_faded); [CLAIM_PERF] sub-costs in 600-tick JOB_DIAG.
+
+---
+
+### 2026-09-07 — Session: opencode/muse-spark (Settlement identity + seeder/claim budgets + wall purpose gates + age audit + UI + reason trace)
+
+**Note:** code inspection + implementation only. No Godot binary exists in this environment, so verification is STATIC ONLY (symbol/tab/comment checks, diff review). All runtime acceptance (boot, 1x/50x/100x/200x, maturation, save/load, determinism A/B) is the user's live playtest — see the session final report.
+
+**What was done:**
+
+1. **PHASE 1 — one authoritative settlement identity (stable center_region).** Root cause of the settlements=0 / sid=-1 / proto-ghost contradictions: two ID conventions coexisted. Ruler/chief/governor/leader-loop all key on center_region (stable), while get_settlement_id_for_region returned the rebuilt-array INDEX (churns on every recompute re-sort, the documented 3-7--1-3 membership bounce) and zones/jobs stored that index — so SettlementMemory._has_local_stockpile (compares zone id to the center_region KEY) never matched and bootstrap stockpiles stayed sid=-1. Added get_stable_settlement_id_for_region (= center_region, survives re-sorts/save/load/formalization) + resolve_settlement_by_stable_id (center match, legacy-index fallback) + sid_stable/lifecycle stamped on every settlement in the formalization gate + get_settlement_truth_snapshot (formal+proto from one pass, stable ids). Migrated producers to stable: pawn membership (HeelKawnian._maybe_update_settlement_membership), Main stockpile/job stamping (_stamp_seeder_job, _ensure_settlement_stockpile, _ensure_organic_pile, seed region_sid, planner can/note), JobManager job/pawn context. Legacy index fn kept, marked deprecated, for genuine array-index readers. PawnInfoPanel resolvers updated stable-first with fallback. _has_local_stockpile now also accepts region-containment + 16-tile proximity so pre-fix sid=-1 zones count instead of blocking infra formalization. Proto lifecycle explicit via proto_lifecycle_state: formal / maturing (pop>=3 near formal thresholds) / camp / outpost / works / fading.
+
+2. **PHASE 2a — construction_seed bounded (8-10ms vs 2ms budget).** Root cause: each pass looped ALL settlements (18 protos x feature scan + priorities + pending counts) while the cursor only set start order, plus a road-scan skip that was commented but never enforced. Fix: max 2 expensive settlements per pass (cheap skips free; cursor round-robins coverage), road 9x9 scan actually skipped at >=50x, get_construction_seed_snapshot telemetry (sites/expensive/posted/elapsed/budget/over_budget/cursor/tick) wired into F10 ENGINE.
+
+3. **PHASE 2b — claim_next_for narrowed (11-14ms late-run claims).** Root cause: first scan per (pawn,tick) ran full visibility (region/center/settlement dict lookups) on EVERY open job before scoring. Fix: cheap Chebyshev prefilter first (same-center kept; others need d<=48 or all/self/emergency scope); filter/priority_bonus scoring untouched so individuality preserved. get_claim_snapshot funnel (open/prefilter/visible/elapsed/chosen/attempts/successes) wired into F10 WORK.
+
+4. **PHASE 3 — 200x honesty kept.** TickManager caps (64/frame) + 6ms slice vs 20-57ms ticks = CPU-bound; batch factors already 1. No caps raised (would fake throughput or spiral). Gains come from #2/#3; Effective World Speed + new snapshots are the honest readouts.
+
+5. **PHASE 4 — leader + wall purpose gates.** Leader wall target 8+pop*2 -> 6+pop (defensive 10+pop*2), posts only on wall_purpose (defense>0.3 / defensive culture), reason perimeter_defense. Seeder wall ring likewise purpose-gated (exposed + defensive/threat; closed perimeters stop re-spraying), target 6+pop. Fire-pit caps already correct (pop/4 + regional dedupe) — intact. House blueprint reasons retagged household_housing / household_hearth / household_dwelling.
+
+6. **PHASE 5 — household/home.** House blueprint (beds+hearth+walls+door dwelling cluster) kept as the household-driven path with household-tagged reasons; reason trace surfaces household/home/spouse/settlement bonds. No new managers, no imposed property law.
+
+7. **PHASE 6 — age audit: already descriptive.** WorldAI.current_age is read NOWHERE for gameplay (diagnostics/display only) — the label grants nothing. Only age-gated effects are PROTECTIVE cradle rules (no plague/famine/disease pre-era_1/2, no permanent abandonment pre-era_2). Added _age_last_transition causal record (pawns/active-settlements/tech at transition) + descriptive-contract comment. AgeMemory advances on stagnation/collapse pressure + myth dominance (min 120k ticks); tint/audio/culture nudge only.
+
+8. **PHASE 7 — observer UI compact.** TileTooltip MAX_WIDTH 260->210, buffs first-2, myth tag dropped (era inline), struct parts capped 4 (+N), pawn lines capped 3 (+N more). PawnInfoPanel gains a Why-line (reason + top 3 facts) under the activity line; settlement resolvers stable-first. No panel re-architecture.
+
+9. **PHASE 8 — structured reason trace.** HeelKawnian.get_reason_trace from live state only (job + stamped need-source + issuer + hunger/rest/health bands at eat/sleep gate thresholds + household/home/spouse/settlement). Surfaced in PawnInfoPanel + F10 WHY. No LLM.
+
+**Files modified:** autoloads/SettlementMemory.gd, autoloads/JobManager.gd, autoloads/HeelKawnianManager.gd, scripts/pawn/HeelKawnian.gd, scenes/main/Main.gd, scripts/ai/WorldAI.gd, scripts/ui/CreatorDebugMenu.gd, scripts/ui/PawnInfoPanel.gd, scripts/ui/TileTooltip.gd, AGENTS.md (this entry). Source diff +399/-70 across the 9 files, tabs clean, no C-comments, no new autoloads, no RNG/frame-coupling added. NOT committed (pre-existing .godot cache churn left untouched).
+
+---
+
 ### 2026-09-06 — Session: opencode/big-pickle (Construction Seeder Single-Pass Fix + F10 Full-Snapshot-to-Log)
 
 **Time:** ~UTC

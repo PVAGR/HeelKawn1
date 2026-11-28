@@ -1,6 +1,7 @@
 class_name World
 extends Node2D
 
+# Try to get AgeMemory node via scene tree path; fallback to singleton
 @onready var _age_memory: Node = get_node_or_null("/root/AgeMemory")
 
 ## Pixels of screen space per tile. The world is rendered as a 256x256 Image
@@ -68,6 +69,8 @@ func _ready() -> void:
 	_sprite.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	_sprite.scale = Vector2(TILE_PIXELS, TILE_PIXELS)
 	add_to_group("colony_world")
+	if _age_memory == null:
+		_age_memory = Engine.get_singleton("AgeMemory") as Node
 	pathfinder = PathFinder.new()
 	generate(_initial_world_seed())
 

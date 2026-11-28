@@ -1916,6 +1916,14 @@ func get_top_work_starved_pawns(max_pawns: int = 10) -> Array:
 	return result
 
 
+## PHASE B: Cleanup pawn-specific tracking when a pawn dies or is removed
+## Removes the pawn from consecutive no-claim streak tracking to prevent
+## ghost entries from accumulating over time.
+func cleanup_pawn_tracking(pawn_id: int) -> void:
+	if _consecutive_no_claim_streaks.has(pawn_id):
+		_consecutive_no_claim_streaks.erase(pawn_id)
+
+
 func _max_open_jobs_allowed() -> int:
 	if GameManager != null and GameManager.has_method("is_lightweight_simulation_mode") and GameManager.is_lightweight_simulation_mode():
 		return MAX_OPEN_JOBS_LIGHTWEIGHT

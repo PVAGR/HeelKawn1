@@ -12052,6 +12052,10 @@ func _die(_p_cause: String = "") -> void:
 	# Release any held job and bed reservation
 	release_job_if_any()
 	_release_bed_if_reserved()
+	
+	# PHASE B: Cleanup JobManager pawn tracking (consecutive no-claim streaks)
+	if JobManager != null and JobManager.has_method("cleanup_pawn_tracking"):
+		JobManager.cleanup_pawn_tracking(int(data.id))
 
 	# MV-CANCEL: Death abandons any in-flight movement (counted as a
 	# cancellation, credit dropped) and stops the visual lane entirely —

@@ -852,9 +852,9 @@ func _validate_copy_output() -> void:
 		_fail("early-world world section did not render 'Settlement Centers (0)': %s" % path)
 	if not text.contains("Proto Site Centers (0)"):
 		_fail("early-world world section did not render 'Proto Site Centers (0)': %s" % path)
-	## 2C job truth: completed is a documented gap, never a misleading 0.
-	if not text.contains("Completed: unavailable (JobManager maintains no completion counter)"):
-		_fail("%s missing 'Completed: unavailable' job truth" % path)
+	## 2C job truth: completed is now tracked (Phase B), so it shows a count.
+	if not text.contains("Completed:"):
+		_fail("%s missing 'Completed:' job count" % path)
 	## 2C food truth: edible-vs-generic split must be labeled.
 	if not text.contains("Edible Food (Item.is_food)"):
 		_fail("%s missing edible-food definition label" % path)

@@ -2,11 +2,17 @@ extends RefCounted
 
 class_name BookBinder
 
-## NPC job for binding books from paper + leather + ink.
+## NPC job for binding books from paper (leather/ink assumed via stockpile).
+## NOTE: Full multi-material recipe (5 paper + 2 leather + 1 ink) requires
+## multi-item inventory; for now we gate on the primary material (paper).
 
 func perform_work(pawn: HeelKawnian, job: Job) -> bool:
-	# Check for 5 paper, 2 leather, 1 ink
-	# Consume from stockpile or carried
+	# Require the pawn to actually be carrying the primary material.
+	if pawn.data.carrying != Item.Type.PAPER or pawn.data.carried_count < 5:
+		return false
+
+	# Consume 5 paper, produce 1 book
+	pawn.data.carried_count -= 5
 	var book = BookItem.new("")  # empty content
 	StockpileManager.add_item_to_nearest(book, pawn.data.tile_pos)
 	WorldMemory.record_event({

@@ -2,14 +2,15 @@ extends RefCounted
 
 class_name ToolMaker
 
-## NPC job for crafting pens from stick + wood + meat (leather strip).
+## NPC job for crafting pens from sticks.
 
 func perform_work(pawn: HeelKawnian, job: Job) -> bool:
-	# Check materials in inventory or stockpile
-	if pawn.data.carried_count < 3:  # stick, wood, meat
+	# Require the pawn to actually be carrying the required materials.
+	if pawn.data.carrying != Item.Type.STICK or pawn.data.carried_count < 3:
 		return false
 
-	# Consume
+	# Consume 3 sticks, produce 1 pen
+	pawn.data.carried_count -= 3
 	var pen = Item.new()
 	pen.type = Item.Type.PEN
 	StockpileManager.add_item_to_nearest(pen, pawn.data.tile_pos)

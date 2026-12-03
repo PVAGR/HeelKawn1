@@ -2,20 +2,16 @@ extends RefCounted
 
 class_name BookBinder
 
-## NPC job for binding books from paper + leather + ink.
+## NPC job for binding books (recipe: Item.CRAFTING_RECIPES[BOOK] -- paper,
+## leather and ink). Inputs are drawn from carried items and stockpiles, so the
+## full multi-material recipe works with the single-slot carry model.
+
+const _Craft = preload("res://scripts/jobs/CraftingHelper.gd")
 
 func perform_work(pawn: HeelKawnian, job: Job) -> bool:
-	# Check for 5 paper, 2 leather, 1 ink
-	# Consume from stockpile or carried
-	var book = BookItem.new("")  # empty content
-	StockpileManager.add_item_to_nearest(book, pawn.data.tile_pos)
-	WorldMemory.record_event({
-		"type": "book_bound",
-		"pawn_id": int(pawn.data.id),
-		"tile": job.tile,
-		"tick": GameManager.tick_count,
-	})
-
+	if not _Craft.craft(pawn, Item.Type.BOOK):
+		return false
+	_Craft.record(pawn, job, "book_bound")
 	job.complete(pawn)
 	return true
 

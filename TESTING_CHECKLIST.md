@@ -2,7 +2,7 @@
 
 **For:** Human tester (PVAGR)  
 **Version:** v1.0 RC (Release Candidate)  
-**Date:** May 6, 2026
+**Date:** May 6, 2026  
 
 ---
 
@@ -130,6 +130,77 @@ Holy Ground tiles: [number]
 
 ---
 
+## ✅ Job Claim Snapshot Runtime Verification
+
+**Purpose:** Verify the indexed claim path (`get_indexed_candidate_snapshot` + `claim_from_snapshot`) is deterministic, does not regress into O(N) full scans, and produces sane claim telemetry.
+
+### Claim latency and null claims
+- [ ] Run at 1x for 2–3 minutes with an active settlement.
+- [ ] Check `[JOB_DIAG]` output:
+  - [ ] `claim_next_for` warnings (if any) are rare, not every tick
+  - [ ] No sustained `> 2ms` claim latency warnings
+  - [ ] `null_claim_with_open` does not grow rapidly while open jobs exist
+- [ ] Run at 100x for 2–3 minutes.
+  - [ ] No claim-latency death spiral
+  - [ ] `claim_next_for` warnings do not dominate the log
+
+### Job health snapshot (F10 WORK)
+- [ ] Open F10 → WORK / job-health panel.
+- [ ] Confirm the snapshot shows:
+  - [ ] Non-negative `open` and `claimed` counts
+  - [ ] `posted_lifetime`, `completed_lifetime`, `cancelled_lifetime`, `abandoned_lifetime` increasing plausibly
+  - [ ] `null_claim_with_open` not exploding while jobs are available
+  - [ ] `top_cancel_reason` is a real reason string, not `none` when cancels are occurring
+
+### Index integrity
+- [ ] Trigger the index integrity check (`_verify_index_integrity`) via the available debug/F10 path or a test hook.
+- [ ] Confirm:
+  - [ ] `valid: true`
+  - [ ] No `Open job ... missing from _open_index_by_id` errors
+  - [ ] No `index mismatch` errors
+  - [ ] No duplicate stable job IDs across open+claimed
+
+### Determinism spot-check
+- [ ] With the same save/seed, run the same 60-second window twice at the same speed.
+- [ ] Confirm:
+  - [ ] Same set of jobs claimed (by job ID) in the same order where observable
+  - [ ] No nondeterministic “race_condition” spam
+  - [ ] No pawn repeatedly failing to claim while eligible jobs exist
+
+---
+
+## ✅ Phase B Systems Runtime Verification
+
+### Matrix AI / development profiles
+- [ ] Open F10 → `49 · HeelKawnians`.
+- [ ] Confirm sampled pawns show:
+  - [ ] Non-empty development profile (soul id, phase, drive, next need)
+  - [ ] Matrix job pulls / rationale where applicable
+  - [ ] No error spam from identity/manager lookups
+
+### Settlement ambition chains
+- [ ] Let a settlement run for several in-game days.
+- [ ] Check `WorldMemory` / F10 observability for:
+  - [ ] `chain_start`, `step_complete`, `step_retry`, `chain_complete` events
+  - [ ] No permanent chain lock (chains eventually advance or clear)
+  - [ ] No chain-step false positives on dense settlements
+
+### Egregore norms and pressures
+- [ ] Open ColonyHUD watch mode.
+- [ ] Confirm:
+  - [ ] `Egregore[...]` line renders without errors
+  - [ ] Settlement cohesion and top pressures update over time
+  - [ ] Norm emergence/fade events appear in `WorldMemory` when thresholds are crossed
+
+### Preservation and learning
+- [ ] Let pawns go idle with knowledge/teaching opportunities nearby.
+- [ ] Confirm:
+  - [ ] `matrix_preservation_action` events appear when applicable
+  - [ ] `matrix_learning_seed` events appear when applicable
+  - [ ] No unbounded job posting / queue amplification at 26x/50x/100x
+
+---
+
 ## ✅ Performance Tests
 
 ### Frame Rate
@@ -172,4 +243,4 @@ Game Tick:
 
 ---
 
-*Testing checklist v1.0 — May 6, 2026*
+*Testing checklist v1.0 — May 6, 2026; runtime verification section added 2026-12-03.*

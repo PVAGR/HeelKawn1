@@ -39,6 +39,16 @@ target/
 *.swp
 *.swo
 
+# Runtime/debug artifacts
+*_err.txt
+*_out.txt
+smoke_prog_*.txt
+vc_out.txt
+
+# One-off fix/temp scripts
+temp_*.ps1
+fix_gm*.ps1
+
 # Editors
 .vscode/
 .idea/

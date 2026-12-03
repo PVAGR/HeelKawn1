@@ -2,25 +2,14 @@ extends RefCounted
 
 class_name InkMaker
 
-## NPC job for making ink from berries.
+## NPC job for making ink (recipe: Item.CRAFTING_RECIPES[INK]).
+
+const _Craft = preload("res://scripts/jobs/CraftingHelper.gd")
 
 func perform_work(pawn: HeelKawnian, job: Job) -> bool:
-	# Require the pawn to actually be carrying the required material.
-	if pawn.data.carrying != Item.Type.BERRY or pawn.data.carried_count < 1:
+	if not _Craft.craft(pawn, Item.Type.INK):
 		return false
-
-	# Consume 1 berry, produce 1 ink
-	pawn.data.carried_count -= 1
-	var ink = Item.new()
-	ink.type = Item.Type.INK
-	StockpileManager.add_item_to_nearest(ink, pawn.data.tile_pos)
-	WorldMemory.record_event({
-		"type": "ink_made",
-		"pawn_id": int(pawn.data.id),
-		"tile": job.tile,
-		"tick": GameManager.tick_count,
-	})
-
+	_Craft.record(pawn, job, "ink_made")
 	job.complete(pawn)
 	return true
 

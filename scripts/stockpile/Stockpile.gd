@@ -169,6 +169,8 @@ func take_any_food() -> int:
 	inventory[food_type] = int(inventory[food_type]) - 1
 	if inventory[food_type] <= 0:
 		inventory.erase(food_type)
+	inventory_changed.emit(self)
+	queue_redraw()
 	return food_type
 
 

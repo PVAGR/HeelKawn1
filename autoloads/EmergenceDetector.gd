@@ -108,8 +108,13 @@ func _open_region_chains(rk: int, constraint: String, etype: String, tick: int) 
 	var ry: int = (rk >> 16) & 0xFFFF
 	var opened: int = 0
 	var pawns: Array = pa.call("find_alive_pawns")
+	# Up to 8 affected pawns notice the constraint (was 3): the chain's later
+	# phases need the ACTOR to also be a natural teacher, and with only 3
+	# attributed pawns the funnel starved when the lowest-id pawns happened to
+	# be non-teachers (measured: shared_total stayed 0 across whole soaks).
+	var attribution_cap: int = 8
 	for p in pawns:
-		if opened >= 3:
+		if opened >= attribution_cap:
 			break
 		if p == null or not is_instance_valid(p) or p.data == null:
 			continue
@@ -119,7 +124,7 @@ func _open_region_chains(rk: int, constraint: String, etype: String, tick: int) 
 			opened += 1
 	if opened == 0 and rk == 0:
 		# Unknown region (no formal settlement yet): a colony-wide constraint
-		# like famine pressure touches everyone — attribute to the 3 lowest-id
+		# like famine pressure touches everyone — attribute to the lowest-id
 		# living pawns (deterministic).
 		var candidates: Array = []
 		for p in pawns:
@@ -127,7 +132,7 @@ func _open_region_chains(rk: int, constraint: String, etype: String, tick: int) 
 				candidates.append(p)
 		candidates.sort_custom(func(a, b): return int(a.data.id) < int(b.data.id))
 		for p in candidates:
-			if opened >= 3:
+			if opened >= attribution_cap:
 				break
 			_open_chain(int(p.data.id), constraint, etype, tick)
 			opened += 1
@@ -237,6 +242,16 @@ func _pawn_name(pid: int) -> String:
 
 
 func get_emergence_stats() -> Dictionary:
+	var open_detail: Array = []
+	for c in open_chains:
+		open_detail.append({
+			"actor_id": int(c["actor_id"]),
+			"constraint": str(c["constraint"]),
+			"notice_tick": int(c["notice_tick"]),
+			"acted": bool(c["acted"]),
+			"act_type": str(c["act_type"]),
+			"shared_count": (c["shared_with"] as Array).size(),
+		})
 	return {
 		"open_chains": open_chains.size(),
 		"completed_chains": completed_chains.size(),
@@ -244,4 +259,5 @@ func get_emergence_stats() -> Dictionary:
 		"opened_total": chains_opened_total,
 		"acted_total": chains_acted_total,
 		"shared_total": chains_shared_total,
+		"open_detail": open_detail,
 	}

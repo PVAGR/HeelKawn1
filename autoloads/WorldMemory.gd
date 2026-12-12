@@ -465,8 +465,26 @@ func _recompute_last_pawn_death_tick_for_region(rk: int) -> void:
 ## Generic deterministic event appender for non-core typed events (e.g. player input).
 ## PHASE 4: Added skill-gated probability to reduce event spam
 ## ARCHITECTURE: Also emits through EventBus for decoupled system communication
+## Event types the Stage-4 §6.9 detector consumes. These are observed BEFORE
+## the significance filter: the filter exists to keep the chronicle readable
+## (e.g. job_completed only for skill-5+ pawns), but the detector needs every
+## pawn's real acts to detect constraint→response chains. Keep in sync with
+## EmergenceDetector's NOTICE_TYPES / ACT_TYPES / teaching_success.
+const EMERGENCE_EVENT_TYPES: Dictionary = {
+	"famine_warning": true, "knowledge_lost": true, "gear_break": true,
+	"starvation_event": true, "survival_warning": true, "settlement_collapse": true,
+	"structure_built": true, "hearth_built": true, "storage_built": true,
+	"tool_crafted": true, "forage_event": true, "resource_gathered": true,
+	"food_cooked": true, "job_completed": true, "teaching_success": true,
+}
+
 func record_event(e: Dictionary) -> void:
 	# PERFORMANCE: Event noise reduction - skip low-significance events
+	# (but let the §6.9 detector see its event types first — see above).
+	_ensure_emergence_detector()
+	var _raw_type: String = str(e.get("type", ""))
+	if _emergence_detector_ref != null and EMERGENCE_EVENT_TYPES.has(_raw_type):
+		_emergence_detector_ref.observe(_detector_view_of(e))
 	if not _event_passes_significance_threshold(e):
 		return
 
@@ -481,20 +499,36 @@ func record_event(e: Dictionary) -> void:
 		var event_type: String = str(payload.get("type", "unknown"))
 		EventBus.emit(event_type, payload)
 
-	# Stage 4: optional emergence hook (§6.9 chain detector). Loose lookup so
-	# the kernel never depends on the detector being present. Reference cached
-	# after first resolve; retry until boot settles (autoload order means the
-	# detector may not exist when the first events are recorded).
+
+## Resolve (and cache) the optional EmergenceDetector autoload reference.
+## Loose lookup so the kernel never depends on the detector being present;
+## retries until boot settles (autoload order means the detector may not
+## exist when the first events are recorded).
+func _ensure_emergence_detector() -> void:
 	if _emergence_detector_ref == null:
 		var boot_settled: bool = GameManager != null and GameManager.tick_count > 200
 		if not _emergence_detector_miss or not boot_settled:
 			_emergence_detector_ref = get_node_or_null("/root/EmergenceDetector")
 			_emergence_detector_miss = _emergence_detector_ref == null
-	if _emergence_detector_ref != null:
-		# Guard against feedback loops: the detector's own completion events
-		# are not themselves chain material.
-		if str(payload.get("type", "")) != "emergence_chain_complete":
-			_emergence_detector_ref.observe(payload)
+
+
+## Minimal view of a raw event with just the fields EmergenceDetector.observe
+## reads (type / tick / pawn_id / r, plus the teaching pair). Avoids full
+## normalization cost and the chronicle for pre-filter events.
+func _detector_view_of(e: Dictionary) -> Dictionary:
+	var view: Dictionary = {
+		"type": str(e.get("type", "")),
+		"tick": int(e.get("tick", GameManager.tick_count if GameManager != null else 0)),
+	}
+	if e.has("pawn_id"):
+		view["pawn_id"] = int(e["pawn_id"])
+	if e.has("r"):
+		view["r"] = int(e["r"])
+	if e.has("teacher_id"):
+		view["teacher_id"] = int(e["teacher_id"])
+	if e.has("apprentice_id"):
+		view["apprentice_id"] = int(e["apprentice_id"])
+	return view
 
 
 ## PHASE 4: Skill-gated event significance filter

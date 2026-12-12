@@ -69,6 +69,30 @@ func _finish(tick: int) -> void:
 	print("[EMERGE] DONE tick=%d open_chains=%s completed=%s funnel opened=%s acted=%s shared=%s" % [tick, str(stats.get("open_chains", "?")), str(stats.get("completed_chains", "?")), str(stats.get("opened_total", "?")), str(stats.get("acted_total", "?")), str(stats.get("shared_total", "?"))])
 	for c in (stats.get("completed", []) as Array):
 		print("[EMERGE] CHAIN %s" % JSON.stringify(c))
+	for c in (stats.get("open_detail", []) as Array):
+		print("[EMERGE] OPEN %s" % JSON.stringify(c))
+	# Who teaches? Chain completion needs a chain's ACTOR to teach, so a
+	# teacher histogram vs the open-chain actors shows where the funnel dies.
+	var ks: Node = root.get_node_or_null("KnowledgeSystem")
+	if ks != null and "teaching_records" in ks:
+		var teacher_counts: Dictionary = {}
+		for r in (ks.get("teaching_records") as Array):
+			var tid: int = int((r as Dictionary).get("teacher_id", -1))
+			teacher_counts[tid] = int(teacher_counts.get(tid, 0)) + 1
+		var pairs: Array = []
+		var tkeys: Array = teacher_counts.keys()
+		tkeys.sort()
+		for tid in tkeys:
+			pairs.append("%d:%d" % [tid, int(teacher_counts[tid])])
+		print("[EMERGE] teachers_by_id %s" % " ".join(PackedStringArray(pairs)))
+	# Full event-type histogram (top 12 by count) for notice-starvation diagnosis.
+	var counts2: Dictionary = wm.call("get_event_type_counts") if wm != null and wm.has_method("get_event_type_counts") else {}
+	var sorted_types: Array = counts2.keys()
+	sorted_types.sort_custom(func(a, b): return int(counts2[a]) > int(counts2[b]))
+	var top_parts: PackedStringArray = []
+	for i in range(mini(12, sorted_types.size())):
+		top_parts.append("%s=%d" % [str(sorted_types[i]), int(counts2[sorted_types[i]])])
+	print("[EMERGE] event_types %s" % " ".join(top_parts))
 	var counts: Dictionary = wm.call("get_event_type_counts") if wm != null and wm.has_method("get_event_type_counts") else {}
 	print("[EMERGE] teaching_success=%s emergence_chain_complete=%s famine_warning=%s" % [
 		str(counts.get("teaching_success", 0)), str(counts.get("emergence_chain_complete", 0)), str(counts.get("famine_warning", 0))])

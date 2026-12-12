@@ -1715,19 +1715,37 @@ static func get_learning_target_for_pawn(pawn: Variant) -> Dictionary:
 	# 5. Research-driven learning targets (ResearchSystem integration)
 	if target_knowledge_type < 0:
 		var ResearchSystem: Node = Engine.get_main_loop().root.get_node_or_null("ResearchSystem") if Engine.get_main_loop() != null else null
-		if ResearchSystem != null and ResearchSystem.has_method("get_active_project") and settlement_id >= 0:
-			var active = ResearchSystem.get_active_project(settlement_id)
-			if active != null:
-				# Research is active — bias toward general knowledge development
-				# Pawn should learn teaching to support research, or pick any knowledge gap
-				if not known.has(KnowledgeSystem.KnowledgeType.TEACHING):
-					target_knowledge_type = KnowledgeSystem.KnowledgeType.TEACHING
-					reason = "active research: learn teaching to accelerate project %s" % active.name
-					priority = 3.5
-				elif not known.has(KnowledgeSystem.KnowledgeType.WRITING):
-					target_knowledge_type = KnowledgeSystem.KnowledgeType.WRITING
-					reason = "active research: learn writing to document findings"
-					priority = 3.0
+		# Research projects are keyed by the settlement's CENTER REGION key,
+		# not the settlement id. The old call passed settlement_id with one
+		# argument (crashed every idle tick: "Expected 2 argument(s)"), and
+		# would have looked up the wrong key even with two.
+		if ResearchSystem != null and ResearchSystem.has_method("get_all_active_projects") and settlement_id >= 0:
+			var sm: Node = Engine.get_main_loop().root.get_node_or_null("SettlementMemory") if Engine.get_main_loop() != null else null
+			var research_center: int = -1
+			if sm != null and sm.get("settlements") is Array:
+				for st_v in (sm.get("settlements") as Array):
+					if st_v is Dictionary and int(st_v.get("id", -1)) == settlement_id:
+						research_center = int(st_v.get("center_region", -1))
+						break
+			if research_center >= 0:
+				var active_list: Array = ResearchSystem.get_all_active_projects(research_center)
+				if not active_list.is_empty():
+					var active: Variant = active_list[0]
+					var proj_name: String = "?"
+					if active is Dictionary:
+						proj_name = str(active.get("name", "?"))
+					elif "name" in active:
+						proj_name = str(active.name)
+					# Research is active — bias toward general knowledge development
+					# Pawn should learn teaching to support research, or pick any knowledge gap
+					if not known.has(KnowledgeSystem.KnowledgeType.TEACHING):
+						target_knowledge_type = KnowledgeSystem.KnowledgeType.TEACHING
+						reason = "active research: learn teaching to accelerate project %s" % proj_name
+						priority = 3.5
+					elif not known.has(KnowledgeSystem.KnowledgeType.WRITING):
+						target_knowledge_type = KnowledgeSystem.KnowledgeType.WRITING
+						reason = "active research: learn writing to document findings"
+						priority = 3.0
 
 	# 6. Default: pick a skill the pawn is weakest at
 	if target_skill < 0 and target_knowledge_type < 0:

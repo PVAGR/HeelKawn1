@@ -7613,7 +7613,19 @@ func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
 		return
 	if frame_start_usec >= 0 and _tick_budget_exceeded(frame_start_usec):
 		return
-	if not _world_time_lane_due("constr_seed_inner", 60, 0):
+	# Speed-aware inner cadence: construction unfolds over thousands of ticks,
+	# but this expensive scan (feature scan + priorities + pending counts)
+	# ran every 60 ticks at ALL speeds — ~10ms/pass (5x over the 2ms budget)
+	# at 200x, halving FPS once settlements formalized.
+	var _seed_speed: float = GameManager.game_speed if GameManager != null else 1.0
+	var seed_interval: int = 60
+	if _seed_speed >= 200.0:
+		seed_interval = 600
+	elif _seed_speed >= 100.0:
+		seed_interval = 300
+	elif _seed_speed >= 50.0:
+		seed_interval = 120
+	if not _world_time_lane_due("constr_seed_inner", seed_interval, 0):
 		return
 	# Speed-aware budget: tight at high speed to avoid lag spikes
 	var _budget_speed: float = GameManager.game_speed if GameManager != null else 1.0

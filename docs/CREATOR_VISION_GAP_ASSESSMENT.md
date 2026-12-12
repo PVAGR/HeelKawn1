@@ -140,6 +140,25 @@ player without losing their accumulated existence."*
 - Family/consent/caregiving pipeline enabled after resident loop is stable
 
 ### Stage 4 — Emergence evidence (ongoing, the actual point)
+**Progress log (2026-12-12, commit cafd0739):**
+- ✅ Automated §6.9 detection: new `EmergenceDetector` autoload watches every WorldMemory
+  event and records an `emergence_chain_complete` chronicle event when the full proof
+  chain occurs — agent notices a real constraint (famine warning, gear break, knowledge
+  loss) → acts with available resources (builds/crafts/cooks in the matching category) →
+  shares (successful teaching) → a second agent builds on the same category. 6000-tick
+  window, deterministic, evidence captured (who noticed, what they did, who built).
+- ✅ Pipeline fixes the detector surfaced: `teaching_success` and `gear_break` were
+  silently dropped by the significance filter (now core/always-recorded — 76 teaching
+  events flow per 3k-tick soak); WorldAI's neural matrix lacked the
+  `knowledge_retention` neuron its own handler mutates (latent crash); region-level
+  famine warnings now attribute to the pawns actually affected; ChronicleFeed narrates
+  completed chains.
+- ✅ Verified: synthetic chain probe end-to-end through the real `record_event` path;
+  organic 3k-tick soak opened 3 chains (1 reached acted; full chains are genuinely
+  rare — the strict §6.9 shape should be infrequent, not constant).
+- 🔶 Ongoing tuning: organic full-chain occurrence rate over longer soaks (seeds
+  recorded); teach-then-build chains depend on apprenticeship loops maturing past
+  early-game bootstrap.
 The success criterion is watching HeelKawnians do something **neither creator nor developer
 instructed** ("would it still matter if nobody were watching?"):
 - Define the measurable proof-of-concept test from Contemplations §6.9: agent notices a real

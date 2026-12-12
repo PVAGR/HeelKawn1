@@ -276,6 +276,22 @@ player without losing their accumulated existence."*
   with a need-driven neural recompute (~10–12 ms each, now bounded) —
   micro-stutter territory, not the 22–26 ms repeated-stall regime the
   creator's playtest reported.
+- ✅ 3k-tick post-fix funnel soak (2026-12-12): with the significance-filter
+  bypass + attribution cap 8 in place, the 3000-tick organic soak (default
+  seed, fenced) measures the funnel at scale: opened=8 → acted=8 →
+  shared=12 → **completed=7** by tick 3020 (900t run: completed=1; pre-fix
+  3k baseline: acted=1). All 7 completed chains share one noticed root —
+  the t30 `famine_warning` (constraint=food) fans out to 8 regional chains
+  whose acts (t42–752) land with 7 distinct taught builders (t911–2921),
+  and the chronicle records 7 `emergence_chain_complete` events. Teaching
+  spread across 23 pawns (max 11 sessions each) — no single-teacher
+  bottleneck. The chain rate is now bottlenecked by DISTINCT notice
+  events, not by the funnel mechanics: 1 famine warning → 8 chains. The
+  next tuning lever is notice-event diversity (more notice-worthy
+  constraint events), not detector caps. 0 script errors; marriages=2
+  under cap; ages 22–55 (age-seed fix holding). Fence compliance:
+  `emergence_soak.gd` + `claim_perf_checklist.gd` now enforce
+  `--playtest-no-save` per the Permanent Tool Rule.
 The success criterion is watching HeelKawnians do something **neither creator nor developer
 instructed** ("would it still matter if nobody were watching?"):
 - Define the measurable proof-of-concept test from Contemplations §6.9: agent notices a real

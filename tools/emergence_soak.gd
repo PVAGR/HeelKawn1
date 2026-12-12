@@ -18,12 +18,23 @@ func _initialize() -> void:
 
 
 func _spawn_main() -> void:
+	## Permanent Tool Rule (AGENTS.md): this tool boots Main and advances the
+	## simulation, so it MUST fence production autosave writes.
+	if not OS.get_cmdline_user_args().has("--playtest-no-save"):
+		push_error("[EMERGE] this tool boots Main and must run with --playtest-no-save; refusing to run")
+		quit(1)
+		return
 	var packed: PackedScene = load("res://scenes/main/Main.tscn") as PackedScene
 	if packed == null:
 		push_error("[EMERGE] Failed to load Main.tscn")
 		quit(1)
 		return
-	root.add_child(packed.instantiate())
+	var main: Node = packed.instantiate()
+	root.add_child(main)
+	if not bool(main.get("_save_writes_disabled_for_playtest")):
+		push_error("[EMERGE] Main autosave fence not active (Main._save_writes_disabled_for_playtest=false); refusing to run")
+		quit(1)
+		return
 	var gm: Node = root.get_node_or_null("GameManager")
 	if gm != null:
 		if gm.has_method("set_game_tick_trace_enabled"):

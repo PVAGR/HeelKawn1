@@ -239,6 +239,14 @@ player without losing their accumulated existence."*
   matrix recomputes halved, determinism preserved (no RNG changes). Verified:
   boot smoke OK, a8 resident checklist 9/9, family pipeline checklist 12/12
   (marriage, birth, and care behaviors intact).
+- ✅ Perf regression gate (2026-12-12, follows 48bf07c8): new
+  `tools/claim_perf_checklist.gd` boots the sim at 200x, suppresses the
+  periodic diag reset, and asserts generous ceilings on the claim-path
+  counters (claim worst ≤15 ms, matrix recomputes ≤70, neural misses ≤110,
+  ground-scan worst ≤5 ms; exit 1 on breach). First run PASS (527 claims,
+  worst 8.5 ms, matrix 45, neural 81 misses, SGR 10 µs) — the recompute-storm
+  fixes are now protected against future regressions by the repo's standard
+  headless-gate pattern.
 The success criterion is watching HeelKawnians do something **neither creator nor developer
 instructed** ("would it still matter if nobody were watching?"):
 - Define the measurable proof-of-concept test from Contemplations §6.9: agent notices a real

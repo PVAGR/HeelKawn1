@@ -30,14 +30,17 @@ const BIRTH_CHECK_INTERVAL: int = 5000
 ## How often to update dynasty status (ticks)
 const DYNASTY_UPDATE_INTERVAL: int = 10000
 
-## Minimum age for marriage (in sim ticks, ~18 years)
-const MARRIAGE_MIN_AGE: int = 8640
+## Minimum age for marriage, in YEARS. Pawn age is data.age_years (1 year =
+## 1500 ticks); the old value 8640 was a tick-scale number compared against a
+## field ("age_ticks") that never existed, so every pawn read as age 0 and
+## nobody was ever eligible to marry.
+const MARRIAGE_MIN_AGE: int = 21
 
-## Maximum age for first marriage (in sim ticks, ~40 years)
-const MARRIAGE_MAX_FIRST_AGE: int = 19200
+## Maximum age for first marriage, in YEARS (elders begin at 51).
+const MARRIAGE_MAX_FIRST_AGE: int = 50
 
-## Pregnancy duration (in sim ticks, ~9 months)
-const PREGNANCY_DURATION: int = 4320
+## Pregnancy duration in ticks: 0.75 sim years (1500 ticks per sim year).
+const PREGNANCY_DURATION: int = 1125
 
 ## Base chance of conception per birth check
 const CONCEPTION_BASE_CHANCE: float = 0.15
@@ -193,10 +196,10 @@ func _find_eligible_partners(tick: int) -> Array[Dictionary]:
 			continue
 		if p.data == null:
 			continue
-		var _age_ticks = p.data.get("age_ticks")
-		if _age_ticks == null:
-			_age_ticks = 0
-		var age: int = int(_age_ticks)
+		# Age in YEARS: data.age_years is the canonical accumulating age
+		# (seeded from data.age 18–55 at spawn). The old code read
+		# "age_ticks", a field that never existed → everyone aged 0.
+		var age: int = int(p.data.age_years)
 		if age < MARRIAGE_MIN_AGE:
 			continue
 		# Check if already married
@@ -212,7 +215,9 @@ func _find_eligible_partners(tick: int) -> Array[Dictionary]:
 			"id": int(p.data.id),
 			"age": age,
 			"family_id": _get_family_for_pawn(int(p.data.id)),
-			"prestige": float(p.data.get("prestige") if p.data.has("prestige") else 0.0),
+			# HeelKawnianData is a RefCounted script, not a Dictionary: Object
+			# has no .has(). get() returns null when the property is absent.
+			"prestige": float(p.data.get("prestige")) if p.data.get("prestige") != null else 0.0,
 		})
 	return eligible
 
@@ -228,6 +233,12 @@ func _are_compatible_partners(pa: Dictionary, pb: Dictionary, tick: int) -> bool
 		if KinshipSystem != null and KinshipSystem.has_method("are_related"):
 			if KinshipSystem.are_related(pa["id"], pb["id"]):
 				return false
+	# Kin avoidance regardless of family-registry membership: no marriage
+	# between blood relatives within 3 generations, even when one or both
+	# pawns have no family_id assigned.
+	if KinshipSystem != null and KinshipSystem.has_method("are_related"):
+		if KinshipSystem.are_related(pa["id"], pb["id"]):
+			return false
 	# Compatible prestige levels (within 30 points)
 	if abs(pa["prestige"] - pb["prestige"]) > 30.0:
 		return false
@@ -238,7 +249,13 @@ func _arrange_marriage(pa: Dictionary, pb: Dictionary, tick: int) -> void:
 	"""Arrange a marriage between two pawns."""
 	var mid: int = _next_marriage_id
 	_next_marriage_id += 1
-	var is_arranged: bool = true  # Default to arranged; love matches are rarer
+	# CONSENT: arranged matches are the default canon; when the pair already
+	# share a high romance bond (SocialDynamics' marriage-potential threshold,
+	# 0.7 on a -1..1 scale) it is a love match — both chose each other.
+	var romance_ab: float = 0.0
+	if SocialDynamics != null and SocialDynamics.has_method("get_romance"):
+		romance_ab = float(SocialDynamics.get_romance(pa["id"], pb["id"]))
+	var is_arranged: bool = romance_ab < 0.7
 	var family_alliance: bool = pa["family_id"] >= 0 and pb["family_id"] >= 0 and pa["family_id"] != pb["family_id"]
 	marriages[mid] = {
 		"id": mid,
@@ -250,9 +267,11 @@ func _arrange_marriage(pa: Dictionary, pb: Dictionary, tick: int) -> void:
 		"children": [],
 		"status": "active",
 	}
-	# Register in KinshipSystem
-	if KinshipSystem != null and KinshipSystem.has_method("marry"):
-		KinshipSystem.marry(pa["id"], pb["id"])
+	# Register in KinshipSystem (canonical spouse edges — the old
+	# has_method("marry") guard never matched any real method, so spouses
+	# were silently never linked).
+	if KinshipSystem != null and KinshipSystem.has_method("add_spouses"):
+		KinshipSystem.add_spouses(pa["id"], pb["id"])
 	# If family alliance, boost family relations
 	if family_alliance:
 		var fa: Dictionary = families.get(pa["family_id"], {})
@@ -354,7 +373,13 @@ func _get_pawn_spawner() -> PawnSpawner:
 	var main_node: Node = tree.root.get_node_or_null("Main")
 	if main_node == null:
 		return null
-	return main_node.get_node_or_null("PawnSpawner") as PawnSpawner
+	# The spawner lives at Main/WorldViewport/PawnSpawner in Main.tscn; the
+	# old lookup only tried a direct child, so child pawns could never spawn
+	# and every birth degraded to a name-only record.
+	var spawner: Node = main_node.get_node_or_null("PawnSpawner")
+	if spawner == null:
+		spawner = main_node.get_node_or_null("WorldViewport/PawnSpawner")
+	return spawner as PawnSpawner
 
 
 func _process_birth(mother_id: int, preg: Dictionary, tick: int) -> void:
@@ -404,8 +429,12 @@ func _process_birth(mother_id: int, preg: Dictionary, tick: int) -> void:
 		if OS.is_debug_build():
 			print("[Birth] WARNING: Failed to spawn child pawn; recording only: %s" % child_name_used)
 	
-	if KinshipSystem != null and KinshipSystem.has_method("record_birth"):
-		KinshipSystem.record_birth(mother_id, father_id, child_name_used, tick)
+	# Canonical lineage record: KinshipSystem.register_birth(child, mother,
+	# father) queues the parent-child edges. The old call targeted
+	# record_birth(mother, father, name, tick), which never existed, so
+	# births were silently never recorded in the kinship graph.
+	if child != null and child.data != null and KinshipSystem != null and KinshipSystem.has_method("register_birth"):
+		KinshipSystem.register_birth(child_id, mother_id, father_id)
 	
 	for mid in marriages.keys():
 		var m: Dictionary = marriages[mid]

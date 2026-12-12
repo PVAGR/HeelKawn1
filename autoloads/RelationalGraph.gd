@@ -30,9 +30,20 @@ func add_edge(from_id, to_id, edge_type: String, data: Dictionary = {}) -> void:
 func get_edges(node_id, edge_type: String = "") -> Array:
 	var out: Array = []
 	for e in edges:
-		if (e["from"] == node_id or e["to"] == node_id) and (edge_type == "" or e["type"] == edge_type):
+		if _edge_touches(e, node_id) and (edge_type == "" or str(e.get("type", "")) == edge_type):
 			out.append(e)
 	return out
+
+
+## Type-tolerant endpoint match: pawn edges use int ids while household and
+## other conceptual nodes use String ids, so comparing across types must be
+## false — never a SCRIPT ERROR ('String' == 'int' is invalid in GDScript).
+func _edge_touches(e: Dictionary, node_id) -> bool:
+	var ef: Variant = e.get("from")
+	var et: Variant = e.get("to")
+	if typeof(ef) == typeof(node_id) and ef == node_id:
+		return true
+	return typeof(et) == typeof(node_id) and et == node_id
 
 
 ## Query all nodes of a given type
@@ -48,8 +59,8 @@ func get_nodes_by_type(node_type: String) -> Array:
 func get_neighbors(node_id, edge_type: String = "") -> Array:
 	var out: Array = []
 	for e in edges:
-		if (e["from"] == node_id or e["to"] == node_id) and (edge_type == "" or e["type"] == edge_type):
-			var neighbor = e["to"] if e["from"] == node_id else e["from"]
+		if _edge_touches(e, node_id) and (edge_type == "" or str(e.get("type", "")) == edge_type):
+			var neighbor = e["to"] if (typeof(e.get("from")) == typeof(node_id) and e["from"] == node_id) else e["from"]
 			out.append(neighbor)
 	return out
 

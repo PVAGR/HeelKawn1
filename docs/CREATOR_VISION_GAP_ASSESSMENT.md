@@ -141,8 +141,26 @@ The core acceptance test (adapted from the transcript A8 checklist + observation
   picker entry/exit, so the resident loop actually runs in-game. Also fixed
   `_find_pawn` (checked `has_method("pawns")` on a property — incarnate could never
   find any pawn).
-- 🔶 Remaining Stage 3 breadth: family/consent/caregiving pipeline (after resident loop,
-  per plan); in-UI playtest of the picker flow at 1x.
+- ✅ Family/consent pipeline VERIFIED (2026-12-12, `tools/family_pipeline_checklist.gd` 9/9
+  headless in ~1 min): marriage → canonical spouse edges → reciprocal-consent flag
+  (arranged canon; love match at SocialDynamics romance ≥ 0.7) → pregnancy → live
+  birth → lineage registered → kin avoidance blocks child×parent marriage, with
+  no-polygamy and no-kin-marriage guards. Five stacked dead links found and fixed:
+  (1) eligibility read a nonexistent `age_ticks` field against tick-scale constants —
+  every pawn was age 0 forever; now reads `data.age_years` with 21/50-year thresholds;
+  (2) KinshipSystem calls targeted methods that never existed (`marry`, `record_birth`,
+  `get_spouses`, `are_related`) behind has_method guards that silently skipped — now
+  calls the real `add_spouses`/`register_birth`, and `get_spouses`/`are_related` were
+  added as canonical read APIs; (3) `RelationalGraph.gd` was never registered as an
+  autoload, so ALL spouse/parent/household edge writes silently no-op'd — registered
+  (before KinshipSystem) and hardened its edge scans against mixed String/int node ids;
+  (4) `_get_pawn_spawner` looked for a direct `Main/PawnSpawner` child but the node
+  lives at `Main/WorldViewport/PawnSpawner` — births degraded to name-only records;
+  (5) gestation was 4320 ticks (2.9 sim years) — now 1125 (0.75 year). A8 core
+  checklist re-verified 9/9 after the changes.
+- 🔶 Remaining Stage 3 breadth: caregiving economy (KinshipSystem household food
+  pool has zero callers — pawns do not yet feed hungry kin), and in-UI playtest of
+  the incarnation picker at 1x.
 The transcript's stated next milestone: *"witnessing an actual HeelKawnian remain in the
 world, pursue their own activities and subsequently return to the control of their original
 player without losing their accumulated existence."*

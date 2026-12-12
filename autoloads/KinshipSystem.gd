@@ -54,6 +54,13 @@ func _same_id(left: Variant, right: Variant) -> bool:
 	return left == right
 
 
+## Type-tolerant endpoint match: household/conceptual edges use String ids,
+## pawn edges use int ids; 'String' == 'int' is a GDScript error, not false.
+func _endpoint_is(e: Dictionary, key: String, person_id: int) -> bool:
+	var v: Variant = e.get(key)
+	return typeof(v) == typeof(person_id) and v == person_id
+
+
 func _is_household_ref(value: Variant, household_id: int) -> bool:
 	if typeof(value) == TYPE_INT:
 		return int(value) == household_id
@@ -112,9 +119,9 @@ func _parent_ids(person_id: int) -> Array:
 	if RelationalGraph == null:
 		return parents
 	for e in RelationalGraph.edges:
-		if e.get("type", "") == "parent" and e.get("to") == person_id:
+		if str(e.get("type", "")) == "parent" and _endpoint_is(e, "to", person_id):
 			_append_unique_id(parents, e.get("from"))
-		elif e.get("type", "") == "child" and e.get("from") == person_id:
+		elif str(e.get("type", "")) == "child" and _endpoint_is(e, "from", person_id):
 			_append_unique_id(parents, e.get("to"))
 	return _sorted_ids(parents)
 
@@ -124,9 +131,9 @@ func _child_ids(person_id: int) -> Array:
 	if RelationalGraph == null:
 		return children
 	for e in RelationalGraph.edges:
-		if e.get("type", "") == "parent" and e.get("from") == person_id:
+		if str(e.get("type", "")) == "parent" and _endpoint_is(e, "from", person_id):
 			_append_unique_id(children, e.get("to"))
-		elif e.get("type", "") == "child" and e.get("to") == person_id:
+		elif str(e.get("type", "")) == "child" and _endpoint_is(e, "to", person_id):
 			_append_unique_id(children, e.get("from"))
 	return _sorted_ids(children)
 
@@ -136,10 +143,10 @@ func _spouse_ids(person_id: int) -> Array:
 	if RelationalGraph == null:
 		return spouses
 	for e in RelationalGraph.edges:
-		if e.get("type", "") == "spouse":
-			if e.get("from") == person_id:
+		if str(e.get("type", "")) == "spouse":
+			if _endpoint_is(e, "from", person_id):
 				_append_unique_id(spouses, e.get("to"))
-			elif e.get("to") == person_id:
+			elif _endpoint_is(e, "to", person_id):
 				_append_unique_id(spouses, e.get("from"))
 	return _sorted_ids(spouses)
 
@@ -238,9 +245,9 @@ func get_siblings(person_id: int) -> Array:
 		return siblings
 	for e in RelationalGraph.edges:
 		if e.get("type", "") == "sibling":
-			if e.get("from") == person_id:
+			if _endpoint_is(e, "from", person_id):
 				_append_unique_id(siblings, e.get("to"))
-			elif e.get("to") == person_id:
+			elif _endpoint_is(e, "to", person_id):
 				_append_unique_id(siblings, e.get("from"))
 	for parent_id in _parent_ids(person_id):
 		for child_id in _child_ids(parent_id):
@@ -617,6 +624,35 @@ func register_birth(child_id: int, mother_id: int, father_id: int) -> void:
 	}
 
 
+## All spouse ids of a pawn (canonical read over the RelationalGraph spouse
+## edges). DynastyFamilySystem uses this for marriage eligibility so already-
+## married pawns are never matched twice.
+func get_spouses(person_id: int) -> Array:
+	if person_id <= 0:
+		return []
+	return _spouse_ids(person_id)
+
+
+## True when the two pawns share known blood within 3 generations (direct
+## parent/child, siblings, or a common ancestor). Marriage kin-avoidance.
+## Reads the canonical lineage dicts (dict-backed births) AND graph edges.
+func are_related(a_id: int, b_id: int) -> bool:
+	if a_id <= 0 or b_id <= 0 or a_id == b_id:
+		return true
+	if get_lineage_parents(a_id).has(b_id) or get_lineage_parents(b_id).has(a_id):
+		return true
+	if get_lineage_children(a_id).has(b_id) or get_lineage_children(b_id).has(a_id):
+		return true
+	var anc_a: Array = get_lineage_ancestors(a_id, 3)
+	if anc_a.is_empty():
+		return false
+	var anc_b: Array = get_lineage_ancestors(b_id, 3)
+	for v in anc_a:
+		if anc_b.has(v):
+			return true
+	return false
+
+
 ## Get direct children of a pawn (lineage)
 func get_lineage_children(pawn_id: int) -> Array[int]:
 	if pawn_id <= 0:
@@ -630,11 +666,11 @@ func get_lineage_children(pawn_id: int) -> Array[int]:
 	# Also check graph if available
 	if RelationalGraph:
 		for e in RelationalGraph.edges:
-			if e.get("type", "") == "parent" and e.get("from") == pawn_id:
+			if str(e.get("type", "")) == "parent" and _endpoint_is(e, "from", pawn_id):
 				var cid = int(e.get("to", -1))
 				if cid > 0 and not result.has(cid):
 					result.append(cid)
-			elif e.get("type", "") == "child" and e.get("to") == pawn_id:
+			elif str(e.get("type", "")) == "child" and _endpoint_is(e, "to", pawn_id):
 				var cid = int(e.get("from", -1))
 				if cid > 0 and not result.has(cid):
 					result.append(cid)
@@ -656,11 +692,11 @@ func get_lineage_parents(pawn_id: int) -> Array[int]:
 	# Also check graph if available
 	if RelationalGraph:
 		for e in RelationalGraph.edges:
-			if e.get("type", "") == "parent" and e.get("to") == pawn_id:
+			if str(e.get("type", "")) == "parent" and _endpoint_is(e, "to", pawn_id):
 				var pid = int(e.get("from", -1))
 				if pid > 0 and not result.has(pid):
 					result.append(pid)
-			elif e.get("type", "") == "child" and e.get("from") == pawn_id:
+			elif str(e.get("type", "")) == "child" and _endpoint_is(e, "from", pawn_id):
 				var pid = int(e.get("to", -1))
 				if pid > 0 and not result.has(pid):
 					result.append(pid)

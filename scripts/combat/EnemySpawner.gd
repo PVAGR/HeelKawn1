@@ -133,7 +133,48 @@ func _spawn_forces_internal(
 	_war_strength = strength
 	var spawn_tiles: Array[Vector2i] = []
 
-	# Pick spawn tiles along one edge
+	# Raid destination: the formal settlement being raided (target if given,
+	# else the first formal settlement). Raiders spawn on the nearest map edge
+	# to it and march toward its center instead of wandering blind — without
+	# this, edge-spawned raids time out before ever finding the village.
+	var raid_center: Vector2i = Vector2i(-999999, -999999)
+	var sm: Node = get_node_or_null("/root/SettlementMemory")
+	if sm != null and sm.has_method("get_formal_settlements"):
+		var formal: Array = sm.call("get_formal_settlements")
+		var chosen: Dictionary = {}
+		for s in formal:
+			if not (s is Dictionary):
+				continue
+			if target_settlement_id >= 0 and int(s.get("settlement_id", -1)) != target_settlement_id:
+				continue
+			chosen = s
+			break
+		if chosen.is_empty() and not formal.is_empty() and formal[0] is Dictionary:
+			chosen = formal[0]
+		if not chosen.is_empty():
+			var cr: Variant = chosen.get("center_tile", chosen.get("center", null))
+			if cr is Vector2i:
+				raid_center = cr
+			elif cr != null:
+				raid_center = Vector2i(int((cr as Vector2).x), int((cr as Vector2).y))
+
+	# When raiding a known settlement, pick the edge tile closest to it so the
+	# march-in is short and readable (deterministic: pure distance comparison).
+	if raid_center.x >= 0:
+		var best_edge: int = spawn_edge
+		var best_dist: int = 2147483647
+		for e in range(4):
+			var probe: Vector2i
+			match e:
+				0: probe = Vector2i(WorldData.WIDTH / 2, 0)
+				1: probe = Vector2i(WorldData.WIDTH / 2, WorldData.HEIGHT - 1)
+				2: probe = Vector2i(0, WorldData.HEIGHT / 2)
+				3: probe = Vector2i(WorldData.WIDTH - 1, WorldData.HEIGHT / 2)
+			var d: int = absi(probe.x - raid_center.x) + absi(probe.y - raid_center.y)
+			if d < best_dist:
+				best_dist = d
+				best_edge = e
+		spawn_edge = best_edge
 	match spawn_edge:
 		0:  # Top edge
 			for x in range(0, WorldData.WIDTH, 5):
@@ -182,8 +223,11 @@ func _spawn_forces_internal(
 
 		var enemy := Enemy.new()
 		add_child(enemy)
-		enemy.bind(enemy_type, tile, world)
 		enemies.append(enemy)
+		enemy.bind(enemy_type, tile, world)
+		# Point the enemy at the raid target so it marches in instead of wandering.
+		if raid_center.x >= 0 and tile != raid_center:
+			enemy.raid_destination_tile = raid_center
 		spawned += 1
 	_is_battle_active = enemies.size() > 0
 	return spawned

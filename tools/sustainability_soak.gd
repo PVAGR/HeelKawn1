@@ -118,16 +118,18 @@ func _finish(tick: int) -> void:
 		if delta != 0:
 			deltas[k] = delta
 	print("[SOAK] EVENT_DELTAS %s" % JSON.stringify(deltas))
-	# Death forensics: kind 0 = pawn, kind 1 = animal (WorldMemory.Kind)
+	# Death forensics: events store kind under "k" (0 = pawn, 1 = animal)
 	if wm != null and wm.has_method("get_events"):
 		var events: Array = wm.call("get_events")
 		var death_lines: Array[String] = []
 		for ev in events:
-			if int(ev.get("kind", -1)) == 0 or int(ev.get("kind", -1)) == 1:
-				death_lines.append("t=%d kind=%d type=%s cause=%s pawn=%s" % [
-					int(ev.get("tick", -1)), int(ev.get("kind", -1)),
-					str(ev.get("type", "?")), str(ev.get("cause", ev.get("data", {}).get("cause", "?"))),
-					str(ev.get("pawn_id", ev.get("data", {}).get("pawn_id", "?")))])
+			var k: int = int(ev.get("k", -1))
+			if k == 0 or k == 1:
+				var data: Dictionary = ev.get("data", {}) if ev.get("data", {}) is Dictionary else {}
+				death_lines.append("t=%d k=%d type=%s cause=%s pawn=%s" % [
+					int(ev.get("tick", -1)), k,
+					str(ev.get("type", "?")), str(ev.get("cause", data.get("cause", "?"))),
+					str(ev.get("pawn_id", data.get("pawn_id", "?")))])
 		print("[SOAK] DEATHS count=%d" % death_lines.size())
 		for line in death_lines.slice(0, 60):
 			print("[SOAK] DEATH %s" % line)

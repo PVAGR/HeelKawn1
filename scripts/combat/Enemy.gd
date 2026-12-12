@@ -69,6 +69,9 @@ var _last_chase_target_tile: Vector2i = Vector2i(-999999, -999999)
 var _last_wander_path_fail_target: Vector2i = Vector2i(-999999, -999999)
 var _next_wander_path_retry_tick: int = -1
 var _last_chase_path_fail_target: Vector2i = Vector2i(-999999, -999999)
+## Where this raid is headed (settlement center) while no pawn is in vision.
+## Set by EnemySpawner at spawn; enemies march there, then wander normally.
+var raid_destination_tile: Vector2i = Vector2i(-999999, -999999)
 var _next_chase_path_retry_tick: int = -1
 
 func _enemy_stream(label: String) -> StringName:
@@ -161,8 +164,20 @@ func _on_game_tick(tick: int) -> void:
 			var target_tile: Vector2i = _world.world_to_tile(_target_pawn.position)
 			_maybe_repath_to_target(target_tile, tick)
 	else:
-		# Random wander
-		if WorldRNG.chance_for(_enemy_stream("idle_wander"), 0.05, _enemy_salt(3)):
+		# March toward the raid destination (settlement) if set and unreached,
+		# otherwise random wander. Keeps edge-spawned raids from timing out
+		# before they ever find the village.
+		var dest_valid: bool = raid_destination_tile.x >= 0 \
+			and raid_destination_tile != tile_pos \
+			and _world.data.in_bounds(raid_destination_tile.x, raid_destination_tile.y)
+		if dest_valid:
+			var dest_world: Vector2 = _world.tile_to_world(raid_destination_tile)
+			if position.distance_to(dest_world) > SPECIES_DATA[enemy_type].vision_range * 1.5:
+				_maybe_repath_to_target(raid_destination_tile, tick)
+			else:
+				# Close enough for vision to take over; drop the destination.
+				raid_destination_tile = Vector2i(-999999, -999999)
+		if _current_path.is_empty() and WorldRNG.chance_for(_enemy_stream("idle_wander"), 0.05, _enemy_salt(3)):
 			_wander()
 
 

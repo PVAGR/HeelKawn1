@@ -239,6 +239,23 @@ player without losing their accumulated existence."*
   matrix recomputes halved, determinism preserved (no RNG changes). Verified:
   boot smoke OK, a8 resident checklist 9/9, family pipeline checklist 12/12
   (marriage, birth, and care behaviors intact).
+- ✅ First ORGANIC §6.9 chain completes (2026-12-12, commit d843ecd1): the
+  emergence funnel was measured end-to-end and unblocked — three blockers
+  found. (1) The chronicle significance filter starved the detector's ACT
+  phase: `job_completed` only passes the filter for skill-5+ pawns (nobody in
+  the early game), so chains could never see their actor act; the detector
+  now observes its event types BEFORE the filter via a lightweight view
+  while the chronicle keeps its noise gating. (2) Region notice attribution
+  cap 3 → 8 affected pawns (with only 3 the funnel starved whenever the
+  lowest-id pawns were non-teachers — measured shared_total=0 across whole
+  soaks). (3) `emergence_soak.gd` now reports open-chain detail, a
+  teacher-id histogram, and the top-12 event-type histogram. Result on a
+  900-tick organic soak (default seed): funnel opened=8 → acted=8 →
+  shared=4 → **completed=1** — pawn 8 noticed the famine warning (t30),
+  responded with work (t42), taught pawn 5, and pawn 5 built on it (t911);
+  recorded as `emergence_chain_complete` with full evidence and narrated by
+  ChronicleFeed. The §6.9 proof-of-concept is now machine-observable, not
+  creator-watch-dependent. Perf gate PASS (claim counters unchanged).
 - ✅ Perf regression gate (2026-12-12, follows 48bf07c8): new
   `tools/claim_perf_checklist.gd` boots the sim at 200x, suppresses the
   periodic diag reset, and asserts generous ceilings on the claim-path

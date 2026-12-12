@@ -116,6 +116,21 @@ The core acceptance test (adapted from the transcript A8 checklist + observation
 - Balance fixes the AI_README already flags: food spiral, housing pressure, labor pacing
 
 ### Stage 3 — The resident/incarnation loop verified (2–4 weeks)
+**Progress log (2026-12-12, commit 961213c6):**
+- ✅ A8 Resident Experiment checklist ported to Godot (`tools/a8_resident_checklist.gd`)
+  and verified **9/9** headless: incarnate entry, single canonical body per player,
+  existence during control, release, autonomous continuation while absent (300-tick
+  absence — pawn kept living and moving), re-entry into the same individual (2 body
+  epochs), existence survives the handoff, permanent death is permanent (dead body
+  rejects incarnation), death-while-incarnated auto-releases with penalty cooldown.
+- ✅ CRITICAL WIRING FIX: `PlayerIncarnationSystem.gd` (1157 lines: body handoff, buffs,
+  camera follow, cooldowns, death release) was completely orphaned — not registered as
+  an autoload, referenced by nothing. Now registered and called from Main's incarnation
+  picker entry/exit, so the resident loop actually runs in-game. Also fixed
+  `_find_pawn` (checked `has_method("pawns")` on a property — incarnate could never
+  find any pawn).
+- 🔶 Remaining Stage 3 breadth: family/consent/caregiving pipeline (after resident loop,
+  per plan); in-UI playtest of the picker flow at 1x.
 The transcript's stated next milestone: *"witnessing an actual HeelKawnian remain in the
 world, pursue their own activities and subsequently return to the control of their original
 player without losing their accumulated existence."*

@@ -158,9 +158,21 @@ The core acceptance test (adapted from the transcript A8 checklist + observation
   lives at `Main/WorldViewport/PawnSpawner` — births degraded to name-only records;
   (5) gestation was 4320 ticks (2.9 sim years) — now 1125 (0.75 year). A8 core
   checklist re-verified 9/9 after the changes.
-- 🔶 Remaining Stage 3 breadth: caregiving economy (KinshipSystem household food
-  pool has zero callers — pawns do not yet feed hungry kin), and in-UI playtest of
-  the incarnation picker at 1x.
+- ✅ Caregiving economy WIRED (2026-12-12): the creator's "autonomous care" stage now
+  runs on the canonical KinshipSystem obligation ledger. A starving pawn with no
+  reachable stockpile food requests kin care (`_request_kin_care` → `care_feed`
+  obligation + `family_care_request` WorldMemory event, 600-tick cooldown); an idle
+  well-fed household member answers (`_try_answer_kin_care` on a 120-tick staggered
+  cadence): picks up food from a stockpile, walks to the kin member via the
+  autonomy-draft path, hands the food over on arrival (`care_feed` purpose in
+  `_finish_autonomy_draft_walk`), the recipient eats immediately, both gain
+  mood/rapport, the obligation closes, and a `family_care` event is recorded
+  (both care event types added to the significance-filter core list so the
+  emergence detector can see them). Previously the household food pool and the
+  whole obligation ledger had ZERO callers. Verified: family checklist extended to
+  12/12 (request → accept → pickup → delivery feeds hunger 5→42, obligation closed,
+  event recorded); A8 core still 9/9; zero script errors.
+- 🔶 Remaining Stage 3 breadth: in-UI playtest of the incarnation picker at 1x.
 The transcript's stated next milestone: *"witnessing an actual HeelKawnian remain in the
 world, pursue their own activities and subsequently return to the control of their original
 player without losing their accumulated existence."*

@@ -489,7 +489,11 @@ func get_obligations_for_person(person_id: int) -> Array:
 	for obligation_id in obligations.keys():
 		var obligation: Dictionary = obligations[obligation_id]
 		if obligation.get("from_id") == person_id or obligation.get("to_id") == person_id:
-			result.append(obligation.duplicate(true))
+			var dup: Dictionary = obligation.duplicate(true)
+			# Include the ledger id so callers can fulfill/cancel a specific
+			# obligation (fulfill_obligation takes the id).
+			dup["obligation_id"] = int(obligation_id)
+			result.append(dup)
 	return result
 
 # === Inheritance System ===

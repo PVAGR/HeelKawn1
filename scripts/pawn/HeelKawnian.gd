@@ -483,6 +483,10 @@ const REPRODUCTION_MATE_RANGE_NO_BEDS_MIN_TILES: float = 22.0
 ## Softer than general job hunger gates so pairs can raise children under colony stress.
 const REPRODUCTION_MIN_HUNGER: float = 48.0
 const REPRODUCTION_MIN_REST: float = 42.0
+## CAREGIVING cadence: how often a starving pawn re-requests kin care, and how
+## often an idle pawn checks for care obligations to answer.
+const KIN_CARE_REQUEST_COOLDOWN_TICKS: int = 600
+const KIN_CARE_CHECK_COOLDOWN_TICKS: int = 120
 ## Requires [member HeelKawnianData.social_rapport] built from co-presence (Main._accumulate_social_rapport).
 const REPRODUCTION_MIN_RAPPORT: int = 72
 const COHORT_UPDATE_TICKS: int = 200
@@ -1074,6 +1078,12 @@ var _autonomy_draft_peer_id: int = -1
 var _last_autonomy_feedback: String = ""
 var _next_autonomy_grudge_tick: int = 0
 var _next_autonomy_social_seek_tick: int = 0
+## CAREGIVING: kin care requests (this pawn starving) and answers (this pawn
+## feeding a starving household member). See _request_kin_care /
+## _try_answer_kin_care.
+var _next_kin_care_request_tick: int = 0
+var _next_kin_care_check_tick: int = 0
+var _care_feed_obligation_id: int = -1
 var _last_nonurgent_path_fail_target: Vector2i = Vector2i(-999999, -999999)
 var _next_nonurgent_path_retry_tick: int = -1
 ## One [WorldAI.build_idle_parity_context_for_pawn] snapshot per pawn per tick (NPC / player parity).
@@ -1346,6 +1356,13 @@ func _pc_discrete_survival_checks() -> void:
 		_emergency_seek_food()
 		if data.hunger < 10.0:
 			_record_consciousness_event("near_death", "Starving — hunger at %.0f" % data.hunger, -80.0, 9, "survival")
+	# CAREGIVING: idle pawns check for family care obligations on a light
+	# cadence, staggered by pawn id to spread the scan across pawns.
+	if _state == State.IDLE and _current_job == null:
+		var care_tick: int = GameManager.tick_count if GameManager != null else 0
+		if care_tick >= _next_kin_care_check_tick and posmod(care_tick + int(data.id) * 7, KIN_CARE_CHECK_COOLDOWN_TICKS) == 0:
+			_next_kin_care_check_tick = care_tick + KIN_CARE_CHECK_COOLDOWN_TICKS
+			_try_answer_kin_care()
 	# Death conditions (with grace period via _harmful_pressure_scale which is 0 early)
 	if data.hunger <= -5.0:
 		_die("")
@@ -2378,6 +2395,9 @@ func _finish_autonomy_draft_walk(purpose: String, peer_id: int) -> void:
 				data.mood = clampf(data.mood - 0.4, 0.0, 100.0)
 				if data.neural_network != null and data.neural_network.has_method("record_memory_event"):
 					data.neural_network.record_memory_event(tick, "confront_attempt", peer_id, -0.08)
+		"care_feed":
+			_finish_kin_care_delivery(peer, _care_feed_obligation_id)
+			_care_feed_obligation_id = -1
 		_:
 			pass
 	_next_autonomy_grudge_tick = tick + 80
@@ -10151,7 +10171,151 @@ func _emergency_seek_food() -> void:
 	if stockpile != null:
 		_begin_going_to_eat(stockpile)
 	else:
-		pass # No emergency food source found.
+		# No reachable stored food: ask the household for help (caregiving).
+		_request_kin_care()
+
+
+## CAREGIVING — request side. A starving pawn with no reachable stockpile
+## food asks its household for help through the canonical KinshipSystem
+## obligation ledger. The best caregiver is a well-fed living household
+## member; requests re-fire on a cooldown until help arrives or food is found.
+func _request_kin_care() -> void:
+	var kin: Node = get_node_or_null("/root/KinshipSystem")
+	if kin == null or data == null or int(data.household_id) < 0:
+		return
+	var tick: int = GameManager.tick_count if GameManager != null else 0
+	if tick < _next_kin_care_request_tick:
+		return
+	_next_kin_care_request_tick = tick + KIN_CARE_REQUEST_COOLDOWN_TICKS
+	var caregiver_id: int = _best_kin_caregiver_id(kin)
+	if caregiver_id < 0:
+		return
+	for ob_any in kin.call("get_obligations_for_person", int(data.id)):
+		var ob: Dictionary = ob_any if ob_any is Dictionary else {}
+		if str(ob.get("type", "")) == "care_feed" and int(ob.get("to_id", -1)) == int(data.id) and not bool(ob.get("fulfilled", false)):
+			return  # a pending request already exists
+	kin.call("create_obligation", caregiver_id, int(data.id), "care_feed", 1.0, "starving kin")
+	if WorldMemory != null:
+		WorldMemory.record_event({
+			"type": "family_care_request",
+			"k": WorldMemory.Kind.FOOD_EVENT,
+			"tick": tick,
+			"from_id": int(data.id),
+			"caregiver_id": caregiver_id,
+		})
+
+
+func _best_kin_caregiver_id(kin: Node) -> int:
+	var best_id: int = -1
+	var best_dist: int = 2147483647
+	for member_any in kin.call("get_household_members", int(data.household_id)):
+		var member_id: int = int(member_any)
+		if member_id == int(data.id) or member_id <= 0:
+			continue
+		var member: HeelKawnian = _find_pawn_by_id(member_id)
+		if member == null or not is_instance_valid(member) or member.data == null or bool(member.data.is_dead):
+			continue
+		if member.data.hunger < 55.0:
+			continue  # a hungry kin member cannot spare food
+		var d: int = absi(member.data.tile_pos.x - data.tile_pos.x) + absi(member.data.tile_pos.y - data.tile_pos.y)
+		if d < best_dist:
+			best_dist = d
+			best_id = member_id
+	return best_id
+
+
+## CAREGIVING — answer side. An idle pawn with food access feeds a starving
+## household member: pick up food from any stockpile, walk to the kin member
+## (autonomy draft), hand the food over on arrival.
+func _try_answer_kin_care() -> bool:
+	if data == null or _current_job != null or _state != State.IDLE:
+		return false
+	var kin: Node = get_node_or_null("/root/KinshipSystem")
+	if kin == null:
+		return false
+	for ob_any in kin.call("get_obligations_for_person", int(data.id)):
+		var ob: Dictionary = ob_any if ob_any is Dictionary else {}
+		if str(ob.get("type", "")) != "care_feed" or bool(ob.get("fulfilled", false)):
+			continue
+		if int(ob.get("from_id", -1)) != int(data.id):
+			continue  # this pawn is the recipient, not the caregiver
+		var ob_id: int = int(ob.get("obligation_id", -1))
+		var recipient_id: int = int(ob.get("to_id", -1))
+		var recipient: HeelKawnian = _find_pawn_by_id(recipient_id)
+		if recipient == null or not is_instance_valid(recipient) or recipient.data == null or bool(recipient.data.is_dead):
+			if ob_id >= 0:
+				kin.call("fulfill_obligation", ob_id)  # recipient is gone; clear the ledger
+			continue
+		if recipient.data.hunger >= 40.0:
+			if ob_id >= 0:
+				kin.call("fulfill_obligation", ob_id)  # recovered on their own
+			continue
+		if data.hunger < 55.0:
+			return false  # too hungry to give food away; wait
+		if not (data.is_carrying() and Item.is_food(data.carrying)):
+			if not _take_food_for_care():
+				return false  # no food in stores yet; retry later
+		if recipient.data.tile_pos == data.tile_pos:
+			_finish_kin_care_delivery(recipient, ob_id)
+			return true
+		_care_feed_obligation_id = ob_id
+		autonomy_draft_goto(recipient.data.tile_pos, "care_feed", recipient_id)
+		return true
+	return false
+
+
+func _take_food_for_care() -> bool:
+	if StockpileManager == null or _world == null:
+		return false
+	var pathfinder: PathFinder = _world.pathfinder if _world.pathfinder != null else null
+	var sp: Stockpile = StockpileManager.find_food_source(data.tile_pos, pathfinder)
+	if sp == null and int(data.settlement_id) >= 0:
+		sp = StockpileManager.find_food_source_for_settlement(int(data.settlement_id), data.tile_pos, pathfinder)
+	if sp == null:
+		return false
+	for t in [_Item.Type.BERRY, _Item.Type.COOKED_BERRIES, _Item.Type.MEAT, _Item.Type.COOKED_MEAT, _Item.Type.FISH, _Item.Type.COOKED_FISH, _Item.Type.DRIED_MEAT]:
+		if sp.count_of(t) > 0 and sp.take_item(t, 1) > 0:
+			data.carrying = t
+			data.carrying_qty = 1
+			return true
+	return false
+
+
+## CAREGIVING — delivery. Transfer the carried food to the kin member, who
+## eats it immediately; both gain mood/rapport, the obligation closes, and
+## the act is recorded in WorldMemory.
+func _finish_kin_care_delivery(recipient: HeelKawnian, ob_id: int) -> void:
+	var kin: Node = get_node_or_null("/root/KinshipSystem")
+	var delivered: bool = false
+	if recipient != null and is_instance_valid(recipient) and recipient.data != null and not bool(recipient.data.is_dead):
+		if data.is_carrying() and Item.is_food(data.carrying) and recipient.data.hunger < 60.0 \
+				and (int(recipient.data.carrying) == int(_Item.Type.NONE) or not Item.is_food(recipient.data.carrying)):
+			recipient.data.carrying = data.carrying
+			recipient.data.carrying_qty = data.carrying_qty
+			data.carrying = _Item.Type.NONE
+			data.carrying_qty = 0
+			recipient._eat_from_hand()
+			data.mood = min(100.0, data.mood + 1.0)
+			recipient.data.mood = min(100.0, recipient.data.mood + 2.0)
+			data.add_social_rapport(int(recipient.data.id), 5)
+			recipient.data.add_social_rapport(int(data.id), 6)
+			delivered = true
+			if WorldMemory != null:
+				WorldMemory.record_event({
+					"type": "family_care",
+					"k": WorldMemory.Kind.FOOD_EVENT,
+					"tick": GameManager.tick_count if GameManager != null else 0,
+					"caregiver_id": int(data.id),
+					"recipient_id": int(recipient.data.id),
+				})
+			if data.neural_network != null and data.neural_network.has_method("record_memory_event"):
+				data.neural_network.record_memory_event(GameManager.tick_count if GameManager != null else 0, "family_care", int(recipient.data.id), 0.3)
+	if ob_id >= 0 and kin != null:
+		kin.call("fulfill_obligation", ob_id)
+	if not delivered:
+		# Keep the food if the recipient no longer needs it; otherwise the
+		# pawn simply continues its day.
+		pass
 
 
 func _harmful_pressure_scale() -> float:

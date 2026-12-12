@@ -157,9 +157,65 @@ func _run_checks(tick: int) -> void:
 	_check("kin_avoidance_blocks_parent_marriage", avoid_ok,
 		"are_related(child,mother)=%s" % str(kin.call("are_related", child_id, id1)))
 
+	_run_caregiving_checks(tick, kin, p1, p2, id1, id2)
+
 	var passed: int = 0
 	for r in _results:
 		if bool(r[1]):
 			passed += 1
 	print("[FAM] RESULT %d/%d at tick %d" % [passed, _results.size(), tick])
 	quit(0 if passed == _results.size() else 1)
+
+
+## CAREGIVING slice: a starving household member requests kin care through the
+## obligation ledger; a well-fed member picks up food from a stockpile and
+## feeds them on arrival.
+func _run_caregiving_checks(tick: int, kin: Node, p1: Node, p2: Node, id1: int, id2: int) -> void:
+	var sm: Node = root.get_node_or_null("StockpileManager")
+	var wm: Node = root.get_node_or_null("WorldMemory")
+	if sm == null or wm == null:
+		_check("caregiving_systems_present", false, "missing StockpileManager/WorldMemory")
+		return
+	# Shared household so the care request targets the other check pawn.
+	var hh: int = int(kin.call("create_household", id1))
+	kin.call("add_to_household", hh, id1)
+	kin.call("add_to_household", hh, id2)
+	p1.data.household_id = hh
+	p2.data.household_id = hh
+	# Fresh stockpile zone seeded with berries (organic world may have none yet).
+	var sp_script: Script = load("res://scripts/stockpile/Stockpile.gd")
+	var sp: Node2D = sp_script.new()
+	sp.tile = p1.data.tile_pos
+	root.add_child(sp)
+	sm.call("register", sp)
+	sp.call("add_item", 1, 4)  # Item.Type.BERRY
+	# 10. The starving pawn requests kin care via the obligation ledger.
+	p1.data.hunger = 5.0
+	p2.data.hunger = 85.0
+	p1.call("_request_kin_care")
+	var care_ob: Dictionary = {}
+	for ob_any in kin.call("get_obligations_for_person", id2):
+		var ob: Dictionary = ob_any if ob_any is Dictionary else {}
+		if str(ob.get("type", "")) == "care_feed" and int(ob.get("to_id", -1)) == id1:
+			care_ob = ob
+			break
+	_check("care_request_recorded", not care_ob.is_empty(),
+		"caregiver=%s" % str(care_ob.get("from_id", "?")))
+	# 11. The caregiver (idle) accepts: picks up food and walks to the kin member.
+	p2.set("_current_job", null)
+	p2.set("_state", 0)  # State.IDLE
+	var accepted: bool = bool(p2.call("_try_answer_kin_care"))
+	_check("caregiver_accepts_care_task", accepted and int(p2.data.carrying) == 1,
+		"carrying=%s" % str(p2.data.carrying))
+	# 12. Delivery feeds the kin member, closes the obligation, records the act.
+	var hunger_before: float = float(p1.data.hunger)
+	p2.call("_finish_kin_care_delivery", p1, int(care_ob.get("obligation_id", -1)))
+	var ob_closed: bool = true
+	for ob_any2 in kin.call("get_obligations_for_person", id2):
+		var ob2: Dictionary = ob_any2 if ob_any2 is Dictionary else {}
+		if str(ob2.get("type", "")) == "care_feed" and int(ob2.get("to_id", -1)) == id1 and not bool(ob2.get("fulfilled", false)):
+			ob_closed = false
+	var counts: Dictionary = wm.call("get_event_type_counts") if wm.has_method("get_event_type_counts") else {}
+	_check("care_delivery_feeds_kin", float(p1.data.hunger) > hunger_before + 3.0 and ob_closed,
+		"hunger %.0f->%.0f closed=%s family_care_events=%s" % [
+			hunger_before, float(p1.data.hunger), str(ob_closed), str(counts.get("family_care", 0))])

@@ -531,7 +531,8 @@ func _event_passes_significance_threshold(e: Dictionary) -> bool:
 							  "settlement_destroyed", "settlement_revived", "settlement_abandoned",
 							  "knowledge_inscribed", "knowledge_read", "teaching_event", "skill_taught",
 							  "teaching_success", "generational_birth", "ai_chronicle_written", "ai_layer_decision",
-							  "heelkawnian_development", "chronicle_summary", "emergence_chain_complete"]
+							  "heelkawnian_development", "chronicle_summary", "emergence_chain_complete",
+							  "family_care", "family_care_request"]
 	if core_events.has(typ):
 		return true
 

@@ -1204,3 +1204,28 @@ ow_tick), never float-based; all RNG stays in WorldRNG named streams (the new wa
 - Next perf lever (user's earlier choice): profile the user's REAL saved colony past day 20 at 200x — now that F10 dumps the full bundle to the log (and AUTO-PRINT streams it), the user just plays with AUTO-PRINT on and shares the log; the bundled ENGINE/Anomalies sections show Effective World Speed + any starvation/claim anomalies for attribution. Claim-path memoization (chunk 2 2026-09-06) is in place but needs mature-scale verification.
 - Pre-existing open diagnostics stand: P3 per-stage job-rejection counters; P4 per-pawn starvation trace (component-split food reachability); P5 autosave stage timing. Frame-coupled `_process` movement remains the deferred determinism/visual cross-cut.
 - The doc-cleanup commit (09-06, ~247 files) remains a separate pending commit, untouched by this session.
+
+---
+
+### 2026-12-12 — Session: Mistral Vibe (Claim-Path Recompute-Storm Fix + First-Decision Spike + §6.9 Emergence Funnel Unblock)
+
+**Time:** ~UTC
+
+**What was done:**
+
+1. **Claim-perf recompute-storm fix (`48bf07c8`).** Profiled `claim_next_for` via new instrumentation (CB_PERF filter/bonus split, NEURAL_PERF, MATRIX_PERF, SGR_PERF, per-phase worst in CLAIM_PERF, slow-claim breakdowns in `autoloads/JobManager.gd`). Root causes and fixes:
+   - `WorldAI.get_pawn_neural_state` recomputed 81×/window at ~10–15ms (80% in NN forward_propagate). Its cache sig included region_key/settlement_center though outputs do not depend on location, and 12.5-unit need buckets flipped constantly → sig slimmed to need-bucket /25 (multipliers 1/5/25/125 via new `_pawn_neural_need_bucket`) + scar_count, TTL 128 unchanged.
+   - `HeelKawnianManager.get_matrix_decision_for_pawn` recomputed per tick → 90-tick TTL cache (`MATRIX_DECISION_CACHE_TTL_TICKS=90`, 5-unit need-drift exception kept).
+   - `PawnNeuralNetwork.forward_propagate` zero-input skip + lazy labels via existing `_sanitize_float_fmt` (bit-identical outputs).
+   - `World.sum_ground_resources` generation-keyed per-center cache (`_ground_items_generation`, `_sgr_cache`) bumped in `add_ground_item`/`take_ground_items`, invalidated in `load_world_data`/`generate`.
+   - Result: claim worst 8.4→4.5–6.2ms.
+2. **Perf gate (`33ba1078`).** NEW `tools/claim_perf_checklist.gd` — boots at 200x fenced, suppresses the tick-600 JobManager diag reset, asserts ceilings: claim worst ≤15ms, claim_samples ≥100, matrix computes ≤70, neural misses ≤110, SGR calls ≤200 / worst ≤5ms; exit 1 on breach. PASS (527 claims, worst 8.5ms).
+3. **First-decision spike fix (`4dcd210f`).** 30–56ms worst neural resolves were the lazy `_get_forward_matrix` build (3 layers × ~6000 connection lookups + String concats) landing in a pawn's FIRST decision. Matrices now warmed eagerly in `PawnNeuralNetwork._init` and after `from_dict`. No RNG consumed — determinism safe. Neural resolve worst 54.5→11.8ms; claim worst 8.5→6.9ms.
+4. **Emergence funnel unblock (`d843ecd1`) — first organic §6.9 chain.** Three blockers: (1) `WorldMemory` significance filter starved the detector's ACT phase (`job_completed` only passed for skill-5+ pawns) → `EmergenceDetector` now observes its 15 event types BEFORE the filter via a lightweight read-only `_detector_view_of` (type/tick/pawn_id/r/teacher_id/apprentice_id; new `EMERGENCE_EVENT_TYPES` const + `_ensure_emergence_detector` in `autoloads/WorldMemory.gd`); (2) region notice attribution cap 3→8 in `EmergenceDetector._open_region_chains`; (3) `tools/emergence_soak.gd` now prints OPEN chain detail, teachers_by_id histogram, event-type histogram. Result: funnel opened=8 acted=8 shared=4 completed=1 at t942 — pawn 8 noticed famine (t30), acted (t42), taught pawn 5, pawn 5 built (t911). **Mid-fix regression caught: the initial `_detector_view_of` stripped teacher_id/apprentice_id so shared=0; fixed by adding them — re-verify after any view-shaping change.**
+5. **Doc status-log updates** to `docs/CREATOR_VISION_GAP_ASSESSMENT.md` (`86cfaab1`, `4a7b22c4`).
+
+**Kernel-rule compliance:** all caches keyed on tick count + deterministic sigs over stateless WorldRNG-derived outputs (no stream-order dependence, same purity argument as the 2026-09-03 B1 TTL entry); TTLs tick-based, no frame coupling; the detector view is read-only observation (meaning layer over kernel facts — Facts First preserved); no new RNG streams, no seed changes.
+
+**Verification:** `sim_boot_smoke.gd` OK; `a8_resident_checklist.gd` 9/9; `family_pipeline_checklist.gd` 12/12; `claim_perf_checklist.gd` PASS (0 script errors); 3k soak 0 errors (pre-funnel-fix baseline: funnel opened=3 acted=1); 900t soak with fixes funnel fully open + 1 completed; `emergence_soak.gd` extended with open-chain/histogram detail.
+
+**Known remaining:** ~63 slow claims per 3k ticks remain (single-candidate scans coinciding with need-driven neural recomputes, ~10–12ms bounded micro-stutters); eliminating them entirely needs float32 math in the neural core (changes seed→history mapping) — deferred pending user playtest. `knowledge_lost` events (WorldAI.gd ~1752) carry no pawn_id so the NOTICE phase cannot attribute them (pre-existing). Pending: user 200x playtest acceptance; §6.9 chain-rate tuning over longer soaks (funnel now measurable).

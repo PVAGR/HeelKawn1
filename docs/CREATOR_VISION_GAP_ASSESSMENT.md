@@ -221,6 +221,24 @@ player without losing their accumulated existence."*
   soak tool now prints a funnel heartbeat every 500 ticks so partial
   (timeout-killed) runs still report trend. Longer organic-rate soaks are
   user-directed (free-tier session budget).
+- ✅ Job-claim stall fix (2026-12-12, commit 48bf07c8): the playtest-visible
+  `claim_next_for` slowdown (2–3 ms → 11–23 ms after formalization) was
+  profiled to its source with new instrumentation (`CLAIM_PERF` per-phase
+  worst, `CB_PERF` closure split, `NEURAL_PERF`, `MATRIX_PERF`, `SGR_PERF`,
+  slow-claim ctx/score breakdown in `JobManager`). The stalls were NOT the
+  scoring loop itself but two hidden recompute storms blocking pawn
+  `priority_cb` inside the claim scan: `WorldAI.get_pawn_neural_state`
+  (~10–15 ms per recompute, 80% in the GDScript NN forward — triggered by
+  region-key churn in its signature even though the network inputs never
+  depend on location) and `HeelKawnianManager` matrix decisions (per-tick
+  recompute, ~2.5–4 ms). Fixes: neural signature slimmed to need-bucket
+  (/25) + scar count; matrix cache given a 90-tick TTL with the existing
+  5-unit need-drift exception kept; zero-skip + lazy-label micro-opts in
+  `PawnNeuralNetwork.forward_propagate` (bit-identical); generation-keyed
+  `sum_ground_resources` cache. Claim worst 8.4 ms → 4.5–6.2 ms at 600t,
+  matrix recomputes halved, determinism preserved (no RNG changes). Verified:
+  boot smoke OK, a8 resident checklist 9/9, family pipeline checklist 12/12
+  (marriage, birth, and care behaviors intact).
 The success criterion is watching HeelKawnians do something **neither creator nor developer
 instructed** ("would it still matter if nobody were watching?"):
 - Define the measurable proof-of-concept test from Contemplations §6.9: agent notices a real

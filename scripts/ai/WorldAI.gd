@@ -253,33 +253,32 @@ func _nc_print() -> void:
 	_nc_rule_eval_us = 0
 	_nc_output_nudge_us = 0
 	_nc_result_cache_write_us = 0
+## Shared need-bucket for the neural state signature. Buckets of 25 (was 12.5)
+## so ordinary need drift re-uses the cached 8-channel forward output ~2x
+## longer; the outputs only feed ±~10 job-priority nudges, so the added
+## staleness is negligible while the ~10ms GDScript forward stall is halved.
+## Multipliers 1/5/25/125 keep the four 0..4 buckets collision-free.
+func _pawn_neural_need_bucket(pd: HeelKawnianData) -> int:
+	return int(pd.hunger / 25.0) + int(pd.thirst / 25.0) * 5 \
+			+ int(pd.mood / 25.0) * 25 + int(pd.rest / 25.0) * 125
+
+
 func _pawn_neural_state_sig(pd: HeelKawnianData) -> Dictionary:
-	var rk: int = -1
-	if WorldMemory != null:
-		rk = WorldMemory._region_key(int(pd.tile_pos.x), int(pd.tile_pos.y))
-	var center: int = -1
-	if SettlementMemory != null:
-		center = int(SettlementMemory.get_center_region_for_region(rk))
+	# Region/settlement intentionally NOT part of the sig: the cached 8-channel
+	# outputs are computed from need/personality inputs only, so wandering
+	# across region borders forced full ~10ms forward recomputes that produced
+	# bit-identical outputs. Staleness stays bounded by the 128-tick TTL and
+	# need-bucket flips below.
 	return {
-		"region_key": rk,
-		"settlement_center": center,
-		"need_bucket": int(pd.hunger / 12.5) + int(pd.thirst / 12.5) * 13 + int(pd.mood / 12.5) * 169 + int(pd.rest / 12.5) * 2197,
+		"need_bucket": _pawn_neural_need_bucket(pd),
 		"scar_count": pd.physical_scars.size(),
 	}
+
+
 func _pawn_neural_state_sig_matches(pd: HeelKawnianData, sig: Dictionary) -> bool:
 	if int(sig.get("scar_count", -1)) != pd.physical_scars.size():
 		return false
-	var rk: int = -1
-	if WorldMemory != null:
-		rk = WorldMemory._region_key(int(pd.tile_pos.x), int(pd.tile_pos.y))
-	if int(sig.get("region_key", -2)) != rk:
-		return false
-	var center: int = -1
-	if SettlementMemory != null:
-		center = int(SettlementMemory.get_center_region_for_region(rk))
-	if int(sig.get("settlement_center", -3)) != center:
-		return false
-	var bucket: int = int(pd.hunger / 12.5) + int(pd.thirst / 12.5) * 13 + int(pd.mood / 12.5) * 169 + int(pd.rest / 12.5) * 2197
+	var bucket: int = _pawn_neural_need_bucket(pd)
 	return int(sig.get("need_bucket", -4)) == bucket
 var _squad_coordinator: Node = null
 
@@ -3444,6 +3443,8 @@ func _pawn_decision_rule_matrix() -> RefCounted:
 
 
 func get_pawn_neural_state(pawn_id: int) -> Dictionary:
+	var _gns_t0: int = Time.get_ticks_usec() if OS.is_debug_build() else 0
+	var _gns_was_hit: bool = false
 	var sp: PawnSpawner = _resolve_pawn_spawner_for_world_ai()
 	if sp == null:
 		return {}
@@ -3459,6 +3460,8 @@ func get_pawn_neural_state(pawn_id: int) -> Dictionary:
 		if tick_now - int(entry.get("resolve_tick", -1)) < NEURAL_STATE_CACHE_TTL_TICKS and _pawn_neural_state_sig_matches(pd, entry.get("sig", {})):
 			if nc_on:
 				_nc_hits += 1
+			_gns_was_hit = true
+			_gns_dbg_track(_gns_t0, _gns_was_hit)
 			return entry.get("state", {})
 		if nc_on:
 			if tick_now - int(entry.get("resolve_tick", -1)) >= NEURAL_STATE_CACHE_TTL_TICKS:
@@ -3526,7 +3529,24 @@ func get_pawn_neural_state(pawn_id: int) -> Dictionary:
 		_nc_compute_count += 1
 		if nc_start > 0:
 			_nc_compute_us += Time.get_ticks_usec() - nc_start
+	_gns_dbg_track(_gns_t0, _gns_was_hit)
 	return result
+
+
+## Debug-only claim-perf counters (printed + reset in JobManager's JOB_DIAG window).
+var _gns_dbg_calls: int = 0
+var _gns_dbg_miss: int = 0
+var _gns_dbg_us: int = 0
+var _gns_dbg_worst_us: int = 0
+func _gns_dbg_track(t0: int, was_hit: bool) -> void:
+	if not OS.is_debug_build():
+		return
+	var dt: int = Time.get_ticks_usec() - t0
+	_gns_dbg_calls += 1
+	if not was_hit:
+		_gns_dbg_miss += 1
+	_gns_dbg_us += dt
+	_gns_dbg_worst_us = maxi(_gns_dbg_worst_us, dt)
 
 
 func _estimate_self_preservation_bias(outs: Array) -> float:

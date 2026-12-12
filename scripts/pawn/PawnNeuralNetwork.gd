@@ -119,7 +119,9 @@ func forward_propagate(input_data: Array[float]) -> Array[float]:
 	var current_values: Array[float] = []
 	current_values.resize(input_size)
 	for i in range(input_size):
-		current_values[i] = _sanitize_float(input_data[i] if i < input_data.size() else 0.0, "input[%d]" % i)
+		# Lazy label: no String built on the finite path.
+		var in_v: float = input_data[i] if i < input_data.size() else 0.0
+		current_values[i] = _sanitize_float_fmt(in_v, "input[%d]", i, "")
 	
 	# Input layer: copy values into neuron state and seed current_values.
 	var input_layer: Dictionary = layers[0]
@@ -146,11 +148,18 @@ func forward_propagate(input_data: Array[float]) -> Array[float]:
 			var neuron_value: float = 0.0
 			var mrow: Array[float] = matrix[neuron_idx]
 			for source_idx in range(mrow.size()):
-				neuron_value += current_values[source_idx] * mrow[source_idx]
+				# Zero-input skip: ~19 of 32 input slots are always 0.0 and relu
+				# zeros many hidden activations, so a large share of products are
+				# x*0.0. Skipping them is bit-identical for finite floats (adding
+				# a zero product never changes the sum) and cuts ~25% of mults.
+				var cv: float = current_values[source_idx]
+				if cv != 0.0:
+					neuron_value += cv * mrow[source_idx]
 			neuron.activation = _apply_activation(neuron_value, layer_idx)
 			neuron.value = neuron_value
-			next_values[neuron_idx] = _sanitize_float(neuron.activation, "activation_%s" % str(neuron.get("id", "")))
-		
+			# Lazy label: no String is built on the finite (overwhelmingly common) path.
+			next_values[neuron_idx] = _sanitize_float_fmt(neuron.activation, "activation_%s", neuron.get("id", ""), "")
+
 		current_values = next_values
 	
 	# Store internal state (obfuscated)

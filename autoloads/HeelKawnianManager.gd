@@ -391,16 +391,22 @@ static func get_profiles_for_pawns(pawns: Array, max_items: int = 16) -> Array[D
 	return out
 
 
+## Matrix-decision cache lifetime in ticks. Was strictly per-tick: every new
+## tick's first fetch recomputed the full profile stack (~2.5-4ms), which
+## surfaced as claim-path stalls. Needs that move fast still recompute via the
+## drift exception below, so urgent states stay fresh.
+const MATRIX_DECISION_CACHE_TTL_TICKS: int = 90
+
 static func get_matrix_decision_for_pawn(pawn: Variant) -> Dictionary:
 	var data: HeelKawnianData = _pawn_data(pawn)
 	if data == null:
 		return {}
 	var current_tick: int = _tick()
 	var pawn_id: int = int(data.id)
-	# CACHE: check per-pawn, per-tick cache first
+	# CACHE: per-pawn short-TTL cache with a need-drift exception
 	var cache_key: int = pawn_id
 	var cached: Dictionary = _matrix_decision_cache.get(cache_key, {})
-	if cached.has("tick") and int(cached["tick"]) == current_tick:
+	if cached.has("tick") and current_tick - int(cached["tick"]) < MATRIX_DECISION_CACHE_TTL_TICKS:
 		# Exception: if hunger, rest, or health changed by more than 5 since cached,
 		# skip cache and recompute (urgent needs must be fresh)
 		if abs(float(cached.get("hunger", 0.0)) - data.hunger) <= 5.0 \
@@ -408,7 +414,13 @@ static func get_matrix_decision_for_pawn(pawn: Variant) -> Dictionary:
 			and abs(float(cached.get("health", 0.0)) - data.health) <= 5.0:
 			return cached.get("decision", {})
 	# Not cached or stale — compute fresh
+	var _cmd_t0: int = Time.get_ticks_usec() if OS.is_debug_build() else 0
 	var result: Dictionary = _compute_matrix_decision(pawn, data, current_tick)
+	if OS.is_debug_build():
+		var _cmd_dt: int = Time.get_ticks_usec() - _cmd_t0
+		_cmd_dbg_calls += 1
+		_cmd_dbg_us += _cmd_dt
+		_cmd_dbg_worst_us = maxi(_cmd_dbg_worst_us, _cmd_dt)
 	_matrix_decision_cache[cache_key] = {
 		"tick": current_tick,
 		"hunger": data.hunger,
@@ -417,6 +429,12 @@ static func get_matrix_decision_for_pawn(pawn: Variant) -> Dictionary:
 		"decision": result,
 	}
 	return result
+
+
+## Debug-only claim-perf counters (printed + reset in JobManager's JOB_DIAG window).
+static var _cmd_dbg_calls: int = 0
+static var _cmd_dbg_us: int = 0
+static var _cmd_dbg_worst_us: int = 0
 
 
 ## Internal: the actual matrix decision computation (extracted from get_matrix_decision_for_pawn).

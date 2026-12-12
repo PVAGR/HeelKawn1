@@ -30,6 +30,18 @@ var _bed_occupants: Dictionary = {}
 
 ## Loose item stacks on the ground: tile -> { Item.Type -> qty }. Not persisted in WorldData (v1).
 var _ground_items: Dictionary = {}
+## Bumped on every ground-items mutation so sum_ground_resources() can cache
+## per center_region until the next change (its result is otherwise recomputed
+## from a whole-map walk on every pawn job decision).
+var _ground_items_generation: int = 0
+## sum_ground_resources memo: center_region -> {"wood": int, "food": int},
+## valid only while _ground_items_generation is unchanged.
+var _sgr_cache: Dictionary = {}
+var _sgr_cache_gen: int = -1
+## Debug-only claim-perf counters for the JOB_DIAG window (reset there).
+var _sgr_dbg_calls: int = 0
+var _sgr_dbg_us: int = 0
+var _sgr_dbg_worst_us: int = 0
 
 ## Cached base image + texture so we can patch individual tiles in-place
 ## (e.g. when a feature is harvested) without re-rendering the whole world.
@@ -93,6 +105,8 @@ func load_world_data(new_data: WorldData) -> void:
 	_bed_tiles.clear()
 	_bed_occupants.clear()
 	_ground_items.clear()
+	_sgr_cache.clear()
+	_sgr_cache_gen = -1
 	resync_beds_from_map()
 
 
@@ -111,6 +125,8 @@ func generate(world_seed: int) -> void:
 	_bed_tiles.clear()
 	_bed_occupants.clear()
 	_ground_items.clear()
+	_sgr_cache.clear()
+	_sgr_cache_gen = -1
 	var dt: int = Time.get_ticks_msec() - t0
 	if OS.is_debug_build() and GameManager.verbose_logs():
 		print(
@@ -1031,6 +1047,7 @@ func add_ground_item(tile: Vector2i, item_type: int, qty: int) -> void:
 		_ground_items[tile] = {}
 	var inv: Dictionary = _ground_items[tile]
 	inv[item_type] = int(inv.get(item_type, 0)) + qty
+	_ground_items_generation += 1
 
 
 ## Remove up to `qty` of `item_type` at `tile`. Returns amount actually removed.
@@ -1049,6 +1066,7 @@ func take_ground_items(tile: Vector2i, item_type: int, qty: int) -> int:
 		inv.erase(item_type)
 	if inv.is_empty():
 		_ground_items.erase(tile)
+	_ground_items_generation += 1
 	return taken
 
 
@@ -1071,6 +1089,9 @@ func has_any_ground_item_at(tile: Vector2i) -> bool:
 
 ## Sum loose wood/food on the ground. [param center_region] < 0 = entire map.
 func sum_ground_resources(center_region: int = -1) -> Dictionary:
+	if _sgr_cache_gen == _ground_items_generation and _sgr_cache.has(center_region):
+		return _sgr_cache[center_region]
+	var t0_us: int = Time.get_ticks_usec() if OS.is_debug_build() else 0
 	var wood: int = 0
 	var food: int = 0
 	for tile_v in _ground_items.keys():
@@ -1091,7 +1112,17 @@ func sum_ground_resources(center_region: int = -1) -> Dictionary:
 				wood += qty
 			elif Item.is_food(item_type):
 				food += qty
-	return {"wood": wood, "food": food}
+	var out: Dictionary = {"wood": wood, "food": food}
+	if _sgr_cache_gen != _ground_items_generation:
+		_sgr_cache.clear()
+		_sgr_cache_gen = _ground_items_generation
+	_sgr_cache[center_region] = out
+	if OS.is_debug_build():
+		var dt_us: int = Time.get_ticks_usec() - t0_us
+		_sgr_dbg_calls += 1
+		_sgr_dbg_us += dt_us
+		_sgr_dbg_worst_us = maxi(_sgr_dbg_worst_us, dt_us)
+	return out
 
 
 ## After loading a world from save (or any bulk feature change), rescan the

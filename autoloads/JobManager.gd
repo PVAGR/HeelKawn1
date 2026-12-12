@@ -1052,6 +1052,14 @@ var _claim_diag_chosen_type: int = -1
 var _claim_perf: Dictionary = {}
 var _claim_perf_worst_us: int = 0
 var _claim_perf_candidates_total: int = 0
+## Debug-only split of score_loop cost between pawn-supplied closures
+## (filter vs priority_bonus), printed + reset in the JOB_DIAG window.
+var _filter_dbg_calls: int = 0
+var _filter_dbg_us: int = 0
+var _filter_dbg_worst_us: int = 0
+var _bonus_dbg_calls: int = 0
+var _bonus_dbg_us: int = 0
+var _bonus_dbg_worst_us: int = 0
 
 
 ## Read-only claim-perf snapshot for the [CLAIM_PERF] marker + F10 WORK.
@@ -1063,7 +1071,7 @@ func get_claim_perf_snapshot() -> Dictionary:
 		var total_us: int = int(acc[0])
 		var samples: int = int(acc[1])
 		n = maxi(n, samples)
-		out[phase] = {"total_us": total_us, "samples": samples, "avg_us": total_us / maxi(1, samples)}
+		out[phase] = {"total_us": total_us, "samples": samples, "avg_us": total_us / maxi(1, samples), "worst_us": int(acc[2])}
 	out["samples"] = n
 	out["worst_us"] = _claim_perf_worst_us
 	out["avg_candidates"] = float(_claim_perf_candidates_total) / float(maxi(1, n))
@@ -1072,10 +1080,11 @@ func get_claim_perf_snapshot() -> Dictionary:
 
 func _claim_perf_add(phase: String, us: int, candidates: int = 0) -> void:
 	if not _claim_perf.has(phase):
-		_claim_perf[phase] = [0, 0]
+		_claim_perf[phase] = [0, 0, 0]
 	var acc: Array = _claim_perf[phase]
 	acc[0] = int(acc[0]) + us
 	acc[1] = int(acc[1]) + 1
+	acc[2] = maxi(int(acc[2]), us)
 	_claim_perf[phase] = acc
 
 
@@ -1186,8 +1195,16 @@ func claim_next_for(
 	for i in range(walk_jobs.size()):
 		var j: Job = walk_jobs[i]
 		# Enforce filter if provided
-		if use_filter and not filter.call(j):
-			continue
+		if use_filter:
+			var _ft0: int = Time.get_ticks_usec() if OS.is_debug_build() else 0
+			var _fp: bool = filter.call(j)
+			if OS.is_debug_build():
+				var _fdt: int = Time.get_ticks_usec() - _ft0
+				_filter_dbg_calls += 1
+				_filter_dbg_us += _fdt
+				_filter_dbg_worst_us = maxi(_filter_dbg_worst_us, _fdt)
+			if not _fp:
+				continue
 		# Authority / visibility guard: skip jobs not visible to this pawn under social rules
 		var _vis = _claim_vis_cache.get(j, null)
 		if _vis == null:
@@ -1198,7 +1215,13 @@ func claim_next_for(
 		var jt: int = j.type
 		var bonus: int = 0
 		if use_bonus:
+			var _bt0: int = Time.get_ticks_usec() if OS.is_debug_build() else 0
 			bonus = int(priority_bonus.call(j))
+			if OS.is_debug_build():
+				var _bdt: int = Time.get_ticks_usec() - _bt0
+				_bonus_dbg_calls += 1
+				_bonus_dbg_us += _bdt
+				_bonus_dbg_worst_us = maxi(_bonus_dbg_worst_us, _bdt)
 		if not _type_bonus_cache.has(jt):
 			var _tb: int = 0
 			var job_cat: String = pd.call("job_category_for_type", jt) if pd.has_method("job_category_for_type") else ""
@@ -1241,8 +1264,9 @@ func claim_next_for(
 			var pawn_id: int = -1
 			if pd != null and pd.has_method("get"):
 				pawn_id = int(pd.get("id"))
-			print("[JOB_DIAG] claim_next_for pawn=%d elapsed=%dus open_jobs=%d" % [
-				pawn_id, _claim_elapsed, _open.size()
+			print("[JOB_DIAG] claim_next_for pawn=%d elapsed=%dus open_jobs=%d vis=%d cands=%d ctx=%dus score=%dus [NULL]" % [
+				pawn_id, _claim_elapsed, _open.size(), _claim_visible_list.size(),
+				walk_jobs.size(), _ploop_t0 - _claim_t0, _score_loop_us
 			])
 		return null
 	var job: Job = walk_jobs[best_idx]
@@ -1278,8 +1302,10 @@ func claim_next_for(
 		var pawn_id: int = -1
 		if pd != null:
 			pawn_id = int(pd.get("id")) if pd.has_method("get") else -1
-		print("[JOB_DIAG] claim_next_for pawn=%d elapsed=%dus open_jobs=%d" % [
-			pawn_id, _claim_elapsed, _open.size()
+		print("[JOB_DIAG] claim_next_for pawn=%d elapsed=%dus open_jobs=%d vis=%d cands=%d ctx=%dus score=%dus mutate=%dus" % [
+			pawn_id, _claim_elapsed, _open.size(), _claim_visible_list.size(),
+			walk_jobs.size(), _ploop_t0 - _claim_t0, _score_loop_us,
+			maxi(0, _claim_elapsed - (_ploop_t0 - _claim_t0) - _score_loop_us)
 		])
 	return job
 
@@ -2024,10 +2050,67 @@ func _on_game_tick_diag(tick: int) -> void:
 		for phase in ["ctx_vis", "ctx_vis_cached", "score_loop", "mutate"]:
 			if perf.has(phase):
 				var pd: Dictionary = perf[phase]
-				parts.append("%s avg=%dus n=%d" % [phase, int(pd.get("avg_us", 0)), int(pd.get("samples", 0))])
+				parts.append("%s avg=%dus worst=%dus n=%d" % [phase, int(pd.get("avg_us", 0)), int(pd.get("worst_us", 0)), int(pd.get("samples", 0))])
 		print("[CLAIM_PERF] samples=%d worst=%dus avg_candidates=%.1f %s" % [
 			int(perf.get("samples", 0)), int(perf.get("worst_us", 0)),
 			float(perf.get("avg_candidates", 0.0)), " ".join(parts)])
+	# Heavy-primitive counters (debug builds): whole-map ground scan cost seen
+	# by pawn job decisions this window.
+	var world_node: Node = get_tree().root.get_node_or_null("Main/WorldViewport/World")
+	if world_node != null and "_sgr_dbg_calls" in world_node:
+		if int(world_node.get("_sgr_dbg_calls")) > 0:
+			var calls: int = int(world_node.get("_sgr_dbg_calls"))
+			var total_us: int = int(world_node.get("_sgr_dbg_us"))
+			print("[SGR_PERF] calls=%d total=%dus avg=%dus worst=%dus tiles=%d" % [
+				calls, total_us, total_us / calls,
+				int(world_node.get("_sgr_dbg_worst_us")),
+				int(world_node.get("_ground_items").size())
+			])
+		world_node.set("_sgr_dbg_calls", 0)
+		world_node.set("_sgr_dbg_us", 0)
+		world_node.set("_sgr_dbg_worst_us", 0)
+	if _filter_dbg_calls > 0 or _bonus_dbg_calls > 0:
+		var fpart: String = "filter calls=%d avg=%dus worst=%dus" % [
+			_filter_dbg_calls, _filter_dbg_us / maxi(1, _filter_dbg_calls), _filter_dbg_worst_us
+		] if _filter_dbg_calls > 0 else "filter calls=0"
+		var bpart: String = "bonus calls=%d avg=%dus worst=%dus" % [
+			_bonus_dbg_calls, _bonus_dbg_us / maxi(1, _bonus_dbg_calls), _bonus_dbg_worst_us
+		] if _bonus_dbg_calls > 0 else "bonus calls=0"
+		print("[CB_PERF] %s %s" % [fpart, bpart])
+	_filter_dbg_calls = 0
+	_filter_dbg_us = 0
+	_filter_dbg_worst_us = 0
+	_bonus_dbg_calls = 0
+	_bonus_dbg_us = 0
+	_bonus_dbg_worst_us = 0
+	# Neural-state and matrix-decision recompute stacks (the two known
+	# millisecond-scale refreshes reachable from priority_cb).
+	var wai: Node = get_tree().root.get_node_or_null("WorldAI")
+	if wai != null and "_gns_dbg_calls" in wai:
+		var gcalls: int = int(wai.get("_gns_dbg_calls"))
+		if gcalls > 0:
+			print("[NEURAL_PERF] calls=%d miss=%d total=%dus avg=%dus worst=%dus" % [
+				gcalls, int(wai.get("_gns_dbg_miss")), int(wai.get("_gns_dbg_us")),
+				int(wai.get("_gns_dbg_us")) / gcalls, int(wai.get("_gns_dbg_worst_us"))
+			])
+		wai.set("_gns_dbg_calls", 0)
+		wai.set("_gns_dbg_miss", 0)
+		wai.set("_gns_dbg_us", 0)
+		wai.set("_gns_dbg_worst_us", 0)
+		# Optional deep split (only when --profile-pawn-dispatch was passed).
+		if wai.has_method("_nc_print"):
+			wai.call("_nc_print")
+	if HeelKawnianManager != null:
+		var mcalls: int = HeelKawnianManager._cmd_dbg_calls
+		if mcalls > 0:
+			print("[MATRIX_PERF] computes=%d total=%dus avg=%dus worst=%dus" % [
+				mcalls, HeelKawnianManager._cmd_dbg_us,
+				HeelKawnianManager._cmd_dbg_us / mcalls,
+				HeelKawnianManager._cmd_dbg_worst_us
+			])
+		HeelKawnianManager._cmd_dbg_calls = 0
+		HeelKawnianManager._cmd_dbg_us = 0
+		HeelKawnianManager._cmd_dbg_worst_us = 0
 	_claim_perf_reset()
 	# Reset window counters
 	reset_job_health_window()

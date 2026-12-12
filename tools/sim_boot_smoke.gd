@@ -7,7 +7,7 @@ extends SceneTree
 var _smoke_done: bool = false
 
 
-func _ready() -> void:
+func _initialize() -> void:
 	## Quiet CI: debug builds default [member GameManager.trace_game_tick_dispatch] on — turn off before any ticks.
 	# [member root] is the scene tree root; autoloads are direct children (path "GameManager", not "/root/GameManager").
 	var gm_trace: Node = root.get_node_or_null("GameManager")

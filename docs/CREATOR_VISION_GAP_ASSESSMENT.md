@@ -247,6 +247,18 @@ player without losing their accumulated existence."*
   worst 8.5 ms, matrix 45, neural 81 misses, SGR 10 µs) — the recompute-storm
   fixes are now protected against future regressions by the repo's standard
   headless-gate pattern.
+- ✅ First-decision spike fix (2026-12-12, commit 4dcd210f): a 3k-tick organic
+  soak (0 errors, marriages=2 under the cap, funnel opened=3 acted=1,
+  teaching_success=90) showed the remaining claim tail was dominated by
+  30–56 ms worst neural resolves — the lazy forward-matrix build (3 layers ×
+  ~6000 connection lookups) landing inside a pawn's FIRST job decision.
+  Matrices now warm eagerly at network init and after save/load; same math,
+  same order, no RNG consumed, so seed determinism is untouched. Neural
+  resolve worst 54.5 ms → 11.8 ms, claim worst 8.5 → 6.9 ms. The residual
+  slow claims (~63 per 3k ticks) are single-candidate scans that coincide
+  with a need-driven neural recompute (~10–12 ms each, now bounded) —
+  micro-stutter territory, not the 22–26 ms repeated-stall regime the
+  creator's playtest reported.
 The success criterion is watching HeelKawnians do something **neither creator nor developer
 instructed** ("would it still matter if nobody were watching?"):
 - Define the measurable proof-of-concept test from Contemplations §6.9: agent notices a real

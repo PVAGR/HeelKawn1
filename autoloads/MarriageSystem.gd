@@ -86,8 +86,12 @@ func _on_game_tick(tick: int) -> void:
 		return
 	_last_check_tick = tick
 	_tick_cache = tick
+	# NOTE: autonomous matchmaking is intentionally disabled —
+	# DynastyFamilySystem is the single canonical marriage driver (its own
+	# game_tick subscription, kin-aware eligibility, consent tracking). This
+	# system's arrange_marriage() API stays available for explicit callers;
+	# health/remarriage passes below no-op on its (now empty) records.
 	_process_marriage_health(tick)
-	_process_matchmaking(tick)
 	_process_widow_remarriage(tick)
 	_prune_stale_history(tick)
 

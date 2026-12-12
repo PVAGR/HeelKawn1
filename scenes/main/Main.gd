@@ -3206,13 +3206,10 @@ func _on_game_tick(tick: int) -> void:
 		NationBorderSystem._recompute_borders(tick)
 	if NationBorderSystem != null and _is_main_lane_tick(tick, 5000, 71):
 		NationBorderSystem._check_nation_state_changes(tick)
-	# Dynasty/Family: process marriages, births, dynasty formation
-	if DynastyFamilySystem != null and _is_main_lane_tick(tick, 3000, 59):
-		DynastyFamilySystem._process_marriages(tick)
-	if DynastyFamilySystem != null and _is_main_lane_tick(tick, 5000, 83):
-		DynastyFamilySystem._process_births(tick)
-	if DynastyFamilySystem != null and _is_main_lane_tick(tick, 10000, 97):
-		DynastyFamilySystem._update_dynasties(tick)
+	# Dynasty/Family: driven by DynastyFamilySystem's own game_tick
+	# subscription (canonical pattern); Main lanes here duplicated the same
+	# calls at the same ticks, defeating the per-pass marriage cap and
+	# doubling conception checks.
 	# Daily Routines: update pawn activities and schedules
 	if DailyRoutineSystem != null and _is_main_lane_tick(tick, 60, 11):
 		DailyRoutineSystem._update_current_activities(tick)

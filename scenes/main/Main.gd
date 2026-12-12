@@ -2335,6 +2335,10 @@ func _on_incarnation_entry_confirmed(pawn_id: int) -> void:
 		_incarnation_picker.call("close_picker")
 	if IncarnationManager != null:
 		IncarnationManager.on_player_incarnated("player", pawn_id)
+	# A8 resident loop: hand the body to the incarnation system (buffs, camera
+	# follow, cooldowns, death release). Consciousness logging stays above.
+	if PlayerIncarnationSystem != null and not PlayerIncarnationSystem.is_incarnated():
+		PlayerIncarnationSystem.incarnate(pawn_id)
 
 
 func _on_incarnation_picker_closed() -> void:
@@ -2463,6 +2467,8 @@ func request_spectator_return(note: String = "manual_return", payload: Dictionar
 		_incarnation_picker.call("close_picker")
 	if _player_mode == PlayerMode.INCARNATED and IncarnationManager != null:
 		IncarnationManager.on_player_returned("player")
+	if PlayerIncarnationSystem != null and PlayerIncarnationSystem.is_incarnated():
+		PlayerIncarnationSystem.release()
 	_set_selected_pawn(null)
 	if _player_pawn == null or not is_instance_valid(_player_pawn) or _player_pawn.data == null:
 		_player_pawn = _first_live_pawn()

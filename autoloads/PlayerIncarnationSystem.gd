@@ -550,7 +550,7 @@ func _append_history_end(pawn_id: int, pawn_name: String, duration: int, reason:
 
 func _find_pawn(pawn_id: int):
 	var ps := get_node_or_null(PAWN_SPAWNER_PATH)
-	if ps == null or not ps.has_method("pawns"):
+	if ps == null or not ("pawns" in ps):
 		return null
 	for p in ps.pawns:
 		if p != null and is_instance_valid(p) and p.data != null and int(p.data.id) == pawn_id:

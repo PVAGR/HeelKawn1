@@ -1,6 +1,8 @@
 class_name Stockpile
 extends Node2D
 
+signal inventory_changed(stockpile: Stockpile)
+
 ## A rectangular stockpile zone with an item filter. Pawns haul accepted
 ## items here and eat from zones whose filter admits food. The colony can
 ## have many zones simultaneously -- StockpileManager knows about all of
@@ -67,6 +69,9 @@ var rect: Rect2i = Rect2i(0, 0, 1, 1)
 ## What this zone accepts. Drives pawn hauling and the zone tint.
 var filter: int = Filter.ALL
 
+## Settlement this stockpile belongs to (-1 = global/any settlement can use it)
+var settlement_id: int = -1
+
 ## item Type -> int quantity. Aggregated across the whole zone (we don't
 ## track per-tile placement yet -- that's a visual polish step for later).
 var inventory: Dictionary = {}
@@ -93,6 +98,7 @@ func add_item(type: int, qty: int = 1) -> void:
 	if type == Item.Type.NONE or qty <= 0:
 		return
 	inventory[type] = inventory.get(type, 0) + qty
+	inventory_changed.emit(self)
 	queue_redraw()
 
 
@@ -106,6 +112,7 @@ func take_item(type: int, qty: int = 1) -> int:
 	inventory[type] = have - taken
 	if inventory[type] <= 0:
 		inventory.erase(type)
+	inventory_changed.emit(self)
 	queue_redraw()
 	return taken
 
@@ -154,6 +161,17 @@ func pick_food() -> int:
 	return best_type
 
 
+## Remove one food item from inventory and return its type. Returns NONE if no food.
+func take_any_food() -> int:
+	var food_type: int = pick_food()
+	if food_type == Item.Type.NONE:
+		return Item.Type.NONE
+	inventory[food_type] = int(inventory[food_type]) - 1
+	if inventory[food_type] <= 0:
+		inventory.erase(food_type)
+	return food_type
+
+
 # ---------- zone geometry ----------
 
 ## Does this zone's filter allow the given item to be deposited? Fed in from
@@ -188,6 +206,31 @@ func nearest_tile_to(from_tile: Vector2i) -> Vector2i:
 	var x: int = clamp(from_tile.x, rect.position.x, rect.position.x + rect.size.x - 1)
 	var y: int = clamp(from_tile.y, rect.position.y, rect.position.y + rect.size.y - 1)
 	return Vector2i(x, y)
+
+
+## Find the nearest tile in this zone that's in the same pathfinder component
+## as `from_tile`. Falls back to nearest_tile_to if no pathfinder given.
+func nearest_reachable_tile_to(from_tile: Vector2i, pathfinder) -> Vector2i:
+	if pathfinder == null:
+		return nearest_tile_to(from_tile)
+	var my_comp: int = pathfinder.component_of(from_tile)
+	# Check the nearest tile first — fast path
+	var near: Vector2i = nearest_tile_to(from_tile)
+	if pathfinder.component_of(near) == my_comp:
+		return near
+	# Scan all tiles in the zone for a reachable one
+	var best: Vector2i = near
+	var best_d: int = 0x7FFFFFFF
+	for tx in range(rect.position.x, rect.position.x + rect.size.x):
+		for ty in range(rect.position.y, rect.position.y + rect.size.y):
+			var t: Vector2i = Vector2i(tx, ty)
+			if pathfinder.component_of(t) != my_comp:
+				continue
+			var d: int = max(abs(t.x - from_tile.x), abs(t.y - from_tile.y))
+			if d < best_d:
+				best_d = d
+				best = t
+	return best
 
 
 ## Square tile distance (Chebyshev) from this zone's nearest edge tile to

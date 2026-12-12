@@ -7,12 +7,20 @@ extends Node
 ## - Cooking job validation (requires fire pit nearby)
 ## - Famine detection and emergency food measures
 ## - Seed planting and crop growth tracking
+## - Preservation bonuses (cellar doubles shelf life, drying/smoking)
 
 const SPOILAGE_CHECK_INTERVAL: int = 100  # Check spoilage every N ticks
 const FAMINE_FOOD_THRESHOLD: int = 5      # Total food units below this = famine
+const EARLY_PROTECTION_DAYS: int = 35
+const FIRST_YEAR_HARMFUL_SLOWDOWN: int = 300
 
 var _crop_tiles: Dictionary = {}  # tile_key -> {planted_tick, growth_ticks, type}
 const CROP_GROWTH_TICKS: int = 5000  # Ticks for crops to mature
+
+# Per-zone spoilage tracking: "zone_key" -> {"type": accumulated_ticks, ...}
+var _zone_spoilage: Dictionary = {}
+# Smoking/drying racks: tile_key -> tick_started
+var _drying_racks: Dictionary = {}
 
 
 func _ready() -> void:
@@ -23,7 +31,8 @@ func _ready() -> void:
 func _on_game_tick(_tick: int) -> void:
 	# Periodic spoilage check
 	if GameManager.tick_count % SPOILAGE_CHECK_INTERVAL == 0:
-		_check_stockpile_spoilage()
+		if not _early_protection_active():
+			_check_stockpile_spoilage()
 	
 	# Periodic crop growth check
 	if GameManager.tick_count % 50 == 0:
@@ -31,7 +40,8 @@ func _on_game_tick(_tick: int) -> void:
 	
 	# Periodic famine check
 	if GameManager.tick_count % 500 == 0:
-		_check_famine_conditions()
+		if not _early_protection_active():
+			_check_famine_conditions()
 
 
 ## Check all stockpiles for spoiled food and remove it.
@@ -48,38 +58,63 @@ func _spoilage_check_zone(zone: Stockpile) -> void:
 	if zone == null:
 		return
 	
+	var zone_key: String = _zone_key(zone)
+	var is_cellar: bool = _is_near_feature(zone.tile, TileFeature.Type.CELLAR, 3) if zone != null else false
+	
+	# Ensure zone tracking data exists
+	if not _zone_spoilage.has(zone_key):
+		_zone_spoilage[zone_key] = {}
+	
+	var zone_data: Dictionary = _zone_spoilage[zone_key]
+	
 	# Check each perishable item type
-	for item_type in [Item.Type.MEAT, Item.Type.BERRY, Item.Type.COOKED_MEAT, Item.Type.COOKED_BERRIES, Item.Type.DRIED_MEAT]:
+	for item_type in [Item.Type.MEAT, Item.Type.BERRY, Item.Type.FISH,
+			Item.Type.COOKED_MEAT, Item.Type.COOKED_FISH,
+			Item.Type.COOKED_BERRIES, Item.Type.DRIED_MEAT]:
 		var count: int = zone.count_of(item_type)
 		if count <= 0:
+			zone_data.erase(item_type)
 			continue
 		
 		var spoilage_ticks: int = Item.food_spoilage_ticks(item_type)
 		if spoilage_ticks <= 0:
 			continue  # Never spoils
 		
-		# Simplified spoilage: each checked item rolls from a named WorldRNG stream.
-		# In a full system, we'd track per-item age; this keeps decay replay-safe.
-		var spoil_chance: float = float(SPOILAGE_CHECK_INTERVAL) / float(spoilage_ticks)
-		var spoil_count: int = 0
+		# Accumulate ticks for this food type in this zone
+		var accumulated: int = zone_data.get(item_type, 0)
+		accumulated += SPOILAGE_CHECK_INTERVAL
 		
-		for i in range(count):
-			var salt: int = _spoilage_roll_salt(zone, item_type, i)
-			if WorldRNG.chance_for(&"food_chain:stockpile_spoilage", spoil_chance, salt):
-				spoil_count += 1
+		# Apply preservation bonuses
+		var effective_ticks: int = spoilage_ticks
+		if is_cellar:
+			effective_ticks *= 2  # Cellar doubles shelf life
+		if item_type == Item.Type.DRIED_MEAT:
+			effective_ticks = int(float(effective_ticks) * 1.5)  # Dried lasts longer
+		if GameManager != null and GameManager.tick_count < SimTime.TICKS_PER_SIM_YEAR:
+			effective_ticks *= FIRST_YEAR_HARMFUL_SLOWDOWN
+		
+		# Deterministic spoilage: spoil 1 item per threshold crossed
+		var spoil_count: int = 0
+		while accumulated >= effective_ticks and count > 0:
+			spoil_count += 1
+			accumulated -= effective_ticks
+			count -= 1
+		
+		zone_data[item_type] = accumulated % effective_ticks
 		
 		if spoil_count > 0:
 			zone.take_item(item_type, spoil_count)
 			WorldMemory.record_event({
 				"type": "food_spoiled",
+				"k": WorldMemory.Kind.STARVATION_EVENT,
 				"item_type": item_type,
 				"item_name": Item.name_for(item_type),
 				"qty": spoil_count,
 				"tick": GameManager.tick_count,
-				"zone": {"x": zone.position.x, "y": zone.position.y},
+				"zone": {"x": zone.tile.x, "y": zone.tile.y},
 			})
 			if GameManager.verbose_logs():
-				print("[FoodChain] %d %s spoiled in stockpile" % [spoil_count, Item.name_for(item_type)])
+				print("[FoodChain] %d %s spoiled in stockpile (cellar=%s)" % [spoil_count, Item.name_for(item_type), is_cellar])
 
 
 ## Check if a fire pit exists near the given tile (for cooking jobs).
@@ -120,6 +155,7 @@ func plant_seeds(tile: Vector2i, seed_type: int = Item.Type.SEEDS) -> bool:
 	
 	WorldMemory.record_event({
 		"type": "seeds_planted",
+		"k": WorldMemory.Kind.FOOD_EVENT,
 		"tile": {"x": tile.x, "y": tile.y},
 		"tick": GameManager.tick_count,
 	})
@@ -160,6 +196,7 @@ func harvest_crop(tile: Vector2i) -> int:
 	
 	WorldMemory.record_event({
 		"type": "crop_harvested",
+		"k": WorldMemory.Kind.FOOD_EVENT,
 		"tile": {"x": tile.x, "y": tile.y},
 		"tick": GameManager.tick_count,
 	})
@@ -178,18 +215,34 @@ func _tick_crop_growth() -> void:
 func _check_famine_conditions() -> void:
 	if StockpileManager == null:
 		return
-	
+	if _early_protection_active():
+		return
+
 	var total_food: int = StockpileManager.total_food()
-	
+
 	if total_food <= FAMINE_FOOD_THRESHOLD:
+		# Derive region from first stockpile zone; fall back to first settlement center
+		var region_key: int = 0
+		var zones: Array = StockpileManager.zones()
+		if zones.size() > 0 and zones[0] != null and is_instance_valid(zones[0]):
+			var z_pos: Vector2i = zones[0].tile_pos if zones[0].get("tile_pos") != null else Vector2i.ZERO
+			region_key = WorldMemory._region_key(z_pos.x, z_pos.y)
+		elif SettlementMemory != null and SettlementMemory.get_formal_settlements().size() > 0:
+			var s: Dictionary = SettlementMemory.get_formal_settlements()[0] as Dictionary
+			var cv: Variant = s.get("center_tile")
+			if cv is Dictionary:
+				region_key = WorldMemory._region_key(int(cv.get("x", 0)), int(cv.get("y", 0)))
+
 		WorldMemory.record_event({
 			"type": "famine_warning",
+			"k": WorldMemory.Kind.STARVATION_EVENT,
+			"r": region_key,
 			"total_food": total_food,
 			"tick": GameManager.tick_count,
 		})
-		
+
 		if GameManager.verbose_logs():
-			print("[FoodChain] FAMINE WARNING: only %d food units remaining" % total_food)
+			print("[FoodChain] FAMINE WARNING: only %d food units remaining (region=%d)" % [total_food, region_key])
 
 
 ## Returns the total food value of all stockpiles (weighted by nutrition).
@@ -199,7 +252,9 @@ func get_total_nutrition() -> float:
 	
 	var total: float = 0.0
 	for zone in StockpileManager.zones():
-		for item_type in [Item.Type.BERRY, Item.Type.MEAT, Item.Type.COOKED_MEAT, Item.Type.DRIED_MEAT, Item.Type.COOKED_BERRIES]:
+		for item_type in [Item.Type.BERRY, Item.Type.MEAT, Item.Type.FISH,
+				Item.Type.COOKED_MEAT, Item.Type.COOKED_FISH,
+				Item.Type.DRIED_MEAT, Item.Type.COOKED_BERRIES]:
 			var count: int = zone.count_of(item_type)
 			total += float(count) * Item.hunger_restore(item_type)
 	
@@ -217,3 +272,28 @@ func _spoilage_roll_salt(zone: Stockpile, item_type: int, item_index: int) -> in
 	var tick: int = GameManager.tick_count if GameManager != null else 0
 	var anchor: Vector2i = zone.tile if zone != null else Vector2i.ZERO
 	return tick * 1000003 + anchor.x * 73856093 + anchor.y * 19349663 + item_type * 83492791 + item_index
+
+
+func _zone_key(zone: Stockpile) -> String:
+	return "%d,%d-%d,%d" % [zone.rect.position.x, zone.rect.position.y, zone.rect.size.x, zone.rect.size.y]
+
+
+## Check if a specific tile feature exists within radius of a tile
+func _is_near_feature(tile: Vector2i, feature_type: int, radius: int) -> bool:
+	var world: World = _get_world()
+	if world == null or world.data == null:
+		return false
+	for dx in range(-radius, radius + 1):
+		for dy in range(-radius, radius + 1):
+			var check: Vector2i = tile + Vector2i(dx, dy)
+			if not world.data.in_bounds(check.x, check.y):
+				continue
+			if world.data.get_feature(check.x, check.y) == feature_type:
+				return true
+	return false
+
+
+func _early_protection_active() -> bool:
+	if GameManager == null:
+		return false
+	return GameManager.tick_count < EARLY_PROTECTION_DAYS * SimTime.TICKS_PER_VISUAL_DAY

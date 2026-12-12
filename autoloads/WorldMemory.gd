@@ -1,4 +1,6 @@
 extends Node
+## Emitted when a new event is appended to the world fact log.
+signal event_appended(event: Dictionary)
 ## Deterministic append-only world fact log (Phase 2.1). No RNG; no UI.
 ## Events are plain Dictionaries for trivial save/load via Main snapshot.
 ## Connected to HeelKawn Universe Neural Network Matrix
@@ -25,24 +27,72 @@ enum Kind {
 	MIGRATION_STARTED = 10,
 	MIGRATION_COMPLETED = 11,
 	TEACHING_EVENT = 12,
+	FOOD_EVENT = 13,
+	WORK_EVENT = 14,
+	SETTLEMENT_EVENT = 15,
+	CRAFT_EVENT = 16,
+	AUTHORITY_EVENT = 17,
+	TRADE_EVENT = 18,
+	CONFLICT_EVENT = 19,
+	LEGACY_EVENT = 20,
+	CULTURE_EVENT = 21,
+	INJURY_EVENT = 22,
+	WORLD_EVENT = 23,
+	FESTIVAL = 24,
+	LIFE_EVENT = 25,
+	INJURY = 26,
+	MIGRATION = 27,
+	BUILD_EVENT = 28,
+	DEATH_EVENT = 29,
 }
 
 var _events: Array[Dictionary] = []
 var _dirty: bool = false
+## Set when events are evicted (swap-pop); signals WorldMeaning to full-rebuild.
+var _eviction_occurred: bool = false
 ## event_type -> first tick observed in this session/save timeline.
 var _first_event_tick_by_type: Dictionary = {}
 ## event_type -> total retained events (O(1) counters for large timelines).
 var _event_type_counts: Dictionary = {}
 ## region_key -> latest pawn-death tick (hot-path settlement/rebirth query index).
 var _pawn_death_last_tick_by_region: Dictionary = {}
+## Per-pawn death throttle: pawn_id -> last death record tick. Prevents
+## duplicate death events and caps the recording rate during mass-death events.
+var _pawn_death_last_tick_by_id: Dictionary = {}
+const PAWN_DEATH_THROTTLE_TICKS: int = 30  # Same pawn can't die twice within 30 ticks
 ## Monotonic event id (stable cursor for paging/query surfaces).
 var _next_event_id: int = 1
 var _constitution_text: String = ""
 var _constitution_loaded: bool = false
 
+## Persistence rules configuration
+const PERSISTENCE_RULES: Dictionary = {
+	## Event types to persist across saves (core world history)
+	"core_events": ["pawn_death", "birth", "settlement_founded", "settlement_destroyed", "leadership_change"],
+	## Event types with regional retention (pruned by region)
+	"regional_events": ["pawn_death", "animal_death", "building_constructed", "building_destroyed"],
+	## Event types with time-based retention (older events pruned)
+	"time_based_events": ["social_meeting", "mood_event", "foraging"],
+	## Maximum events to retain per type (0 = unlimited)
+	"max_per_type": {
+		"pawn_death": 50000,
+		"birth": 20000,
+		"leadership_change": 5000,
+		"social_meeting": 10000,
+	},
+	## Time-based retention: ticks before pruning (0 = never)
+	"retention_ticks": {
+		"mood_event": 10000,
+		"foraging": 5000,
+		"social_meeting": 20000,
+	},
+}
+
 
 func _ready() -> void:
 	add_to_group("tickable")
+	if TickManager != null:
+		TickManager.mark_tickable_cache_dirty()
 	_load_constitution_text()
 
 
@@ -250,6 +300,7 @@ func clear() -> void:
 	_first_event_tick_by_type.clear()
 	_event_type_counts.clear()
 	_pawn_death_last_tick_by_region.clear()
+	_pawn_death_last_tick_by_id.clear()
 	_next_event_id = 1
 	_dirty = false
 
@@ -272,11 +323,17 @@ func _append(e: Dictionary) -> void:
 		return
 	_dirty = true
 	if _events.size() >= MAX_EVENTS:
+		# O(1) eviction: swap oldest with last, pop back instead of O(n) shift
 		var dropped: Dictionary = _events[0]
-		_events.remove_at(0)
+		_events[0] = _events[_events.size() - 1]
+		_events.pop_back()
 		_on_event_removed_from_indexes(dropped)
+		_eviction_occurred = true
 	_events.append(e)
 	_on_event_added_to_indexes(e)
+	# Phase 5: Generate grudges from events
+	_on_event_appended(e)
+	event_appended.emit(e)
 
 
 func _load_constitution_text() -> void:
@@ -404,13 +461,168 @@ func _recompute_last_pawn_death_tick_for_region(rk: int) -> void:
 
 
 ## Generic deterministic event appender for non-core typed events (e.g. player input).
+## PHASE 4: Added skill-gated probability to reduce event spam
+## ARCHITECTURE: Also emits through EventBus for decoupled system communication
 func record_event(e: Dictionary) -> void:
+	# PERFORMANCE: Event noise reduction - skip low-significance events
+	if not _event_passes_significance_threshold(e):
+		return
+
 	var payload: Dictionary = _normalize_event_payload(e)
 	_append(payload)
 
+	# DORMANT WORLD: Unlock DiscoveryGate when HeelKawnians trigger key events
+	_check_discovery_gates(payload)
+
+	# ARCHITECTURE: Emit through EventBus for decoupled listeners
+	if EventBus != null:
+		var event_type: String = str(payload.get("type", "unknown"))
+		EventBus.emit(event_type, payload)
+
+
+## PHASE 4: Skill-gated event significance filter
+## Events are only recorded if they represent meaningful thresholds
+## ARCHITECTURE: Stricter filtering to prevent event spam
+## DORMANT WORLD: Unlock DiscoveryGate when HeelKawnians trigger key events
+func _check_discovery_gates(payload: Dictionary) -> void:
+	if DiscoveryGate == null:
+		return
+	var typ: String = str(payload.get("type", "")).to_lower()
+	if typ == "death" or typ == "death_witnessed":
+		DiscoveryGate.unlock("first_death")
+	elif typ == "birth":
+		DiscoveryGate.unlock("first_birth")
+	elif typ == "settlement" or typ == "settlement_founded" or typ == "polity_founded" \
+			or typ == "settlement_formalized" or typ == "guild_candidate":
+		DiscoveryGate.unlock("first_settlement")
+	elif typ == "teaching" or typ == "knowledge_inscribed":
+		DiscoveryGate.unlock("first_teaching")
+		DiscoveryGate.unlock("first_knowledge")
+	elif typ == "trade_route" or typ == "trade_route_started" or typ == "trade_route_completed":
+		DiscoveryGate.unlock("first_trade")
+	elif typ == "injury":
+		var source: String = str(payload.get("source", "")).to_lower()
+		if source == "combat" or source == "war":
+			DiscoveryGate.unlock("first_war")
+
+
+func _event_passes_significance_threshold(e: Dictionary) -> bool:
+	var typ: String = str(e.get("type", "")).to_lower()
+
+	# ALWAYS record these (core kernel events)
+	var core_events: Array = ["pawn_death", "birth", "pawn_birth", "settlement_founded",
+							  "settlement_destroyed", "settlement_revived", "settlement_abandoned",
+							  "knowledge_inscribed", "knowledge_read", "teaching_event", "skill_taught",
+							  "generational_birth", "ai_chronicle_written", "ai_layer_decision",
+							  "heelkawnian_development", "chronicle_summary"]
+	if core_events.has(typ):
+		return true
+
+	# Work events: only record if pawn has skill level >= 5 (mastery threshold)
+	if typ == "work_event" or typ == "job_completed":
+		var pawn_id: int = int(e.get("pawn_id", -1))
+		if pawn_id >= 0:
+			var ps: Node = _get_pawn_spawner()
+			if ps != null and ps.has_method("pawn_data_for_id"):
+				var pawn_data: HeelKawnianData = ps.call("pawn_data_for_id", pawn_id)
+				if pawn_data != null:
+					# Only record work events for skilled pawns (level 5+)
+					var highest_skill: int = pawn_data.get_highest_skill_level()
+					return highest_skill >= 5
+		# If we can't find pawn data, SKIP the event (stricter filtering)
+		return false
+
+	# Building events: always record (visible infrastructure changes)
+	if typ.begins_with("building_"):
+		return true
+
+	# Social events: only record milestone situations (severity >= 3, increased from 2)
+	if typ.begins_with("social_"):
+		var severity: int = int(e.get("severity", 0))
+		return severity >= 3
+
+	# Movement/wander events: SKIP (too spammy)
+	if typ.begins_with("movement_") or typ == "wander_step" or typ == "pathfinding":
+		return false
+
+	# Resource gathering: only record significant quantities
+	if typ == "resource_gathered" or typ == "forage_event":
+		var quantity: int = int(e.get("quantity", 0))
+		return quantity >= 5  # Only record hauls of 5+ items
+
+	# Combat events: always record (significant)
+	if typ.begins_with("combat_") or typ == "enemy_killed" or typ == "pawn_injured":
+		return true
+
+	# Craft events: always record (visible material culture)
+	if typ in ["tool_crafted", "tool_break", "food_cooked", "book_bound", "ink_made",
+			   "paper_made", "leather_tanned", "pen_crafted"]:
+		return true
+
+	# Authority events: always record (governance changes are historical)
+	if typ in ["authority_change", "governance_change", "succession", "abdicate",
+			   "pledge_loyalty", "edict_issued", "law_added", "law_removed", "law_breach", "ruler_decision"]:
+		return true
+
+	# Trade events: always record (economic infrastructure)
+	if typ in ["trade_route_started", "trade_route_completed", "trade_route_opened"]:
+		return true
+
+	# Conflict events: always record (wars and grudges shape the world)
+	if typ in ["war_proposed", "war_battle_spawned", "skirmish_started", "battle_resolved", "grudge_formed", "grudge_inherited",
+			"diplomatic_incident", "profession_mastered", "dynasty_line", "officer_promoted"]:
+		return true
+
+	if typ in ["polity_merged", "polity_founded", "territorial_growth"]:
+		return true
+
+	# Legacy events: always record (lineage and life arcs are core history)
+	if typ in ["legacy_record", "life_path_milestone", "life_path_switch", "bloodline_extinct"]:
+		return true
+
+	# Culture events: always record (rituals and sacred sites are meaning)
+	if typ in ["cultural_exposure", "cultural_building", "ritual_performed", "sacred_site_established"]:
+		return true
+
+	# Injury events: always record (bodily consequence matters)
+	if typ == "injury":
+		return true
+
+	# World events: always record (macro-scale history)
+	if typ in ["macro_festival", "macro_unrest", "region_discovery"]:
+		return true
+
+	# Knowledge events (non-teaching): always record (knowledge loss is critical)
+	if typ in ["knowledge_at_risk", "knowledge_lost", "skill_gain"]:
+		return true
+
+	# Settlement events: always record (civilizational milestones)
+	if typ in ["settlement_collapse", "settlement_revival", "settlement_revival_with_lineage",
+			   "settlement_new_foundation", "settlement_abandoned", "first_hearth_in_polity",
+			   "famine_warning", "food_spoiled"]:
+		return true
+
+	# Building subtypes: always record (infrastructure is visible)
+	if typ in ["hearth_built", "storage_built", "shrine_built", "marker_built",
+			   "structure_built", "cooperative_build"]:
+		return true
+
+	# AI Ecosystem events: always record (world-scale phenomena)
+	if typ in ["ai_migration_wave", "ai_resource_depletion", "ai_climate_shift",
+			   "ai_wildlife_boom", "ai_wildlife_bust", "ai_plague_outbreak",
+			   "ai_natural_disaster"]:
+		return true
+
+	# Default: SKIP unknown event types (stricter than before)
+	return false
+
 
 func _normalize_event_payload(e: Dictionary) -> Dictionary:
-	var payload: Dictionary = e.duplicate(true)
+	# Shallow copy is sufficient — callers pass fresh dict literals,
+	# and we only add top-level keys. Deep copy was defensive but expensive.
+	var payload: Dictionary = {}
+	for k in e:
+		payload[k] = e[k]
 	payload["eid"] = _next_event_id
 	_next_event_id += 1
 	payload["s"] = SCHEMA
@@ -423,11 +635,88 @@ func _normalize_event_payload(e: Dictionary) -> Dictionary:
 	var rr: int = _region_from_event_payload(payload)
 	if rr >= 0:
 		payload["r"] = rr
+	# Bridge: if event lacks "k" (Kind int), infer it from the string "type".
+	# This connects FoodChainManager and other string-typed events to the
+	# WorldMeaning pipeline which requires "k" to process events.
+	if not payload.has("k"):
+		var inferred_k: int = _infer_kind_from_type(typ)
+		if inferred_k >= 0:
+			payload["k"] = inferred_k
 	var first_tick: int = int(payload.get("t", 0))
 	if not _first_event_tick_by_type.has(typ):
 		_first_event_tick_by_type[typ] = first_tick
 		payload["first_of_type"] = true
 	return payload
+
+
+## Map string event types to Kind ints so WorldMeaning can process them.
+## Returns -1 if no mapping exists (event stays invisible to meaning pipeline).
+func _infer_kind_from_type(typ: String) -> int:
+	match typ:
+		"food_spoiled", "famine_warning":
+			return Kind.STARVATION_EVENT
+		"seeds_planted", "crop_harvested":
+			return Kind.FOOD_EVENT
+		"job_completed", "job_claimed":
+			return Kind.WORK_EVENT
+		"pawn_death", "starvation_death":
+			return Kind.PAWN_DEATH
+		"animal_killed":
+			return Kind.ANIMAL_DEATH
+		"enemy_killed":
+			return Kind.ENEMY_DEATH
+		"building_constructed", "bed_built", "wall_built", "door_built":
+			return Kind.BUILDING_CONSTRUCTED
+		"building_destroyed", "fire_destroyed_building":
+			return Kind.BUILDING_DESTROYED
+		"fire_started":
+			return Kind.FIRE_STARTED
+		"fire_extinguished":
+			return Kind.FIRE_EXTINGUISHED
+		"teaching_event", "skill_taught":
+			return Kind.TEACHING_EVENT
+		"migration_started", "pawn_migrated":
+			return Kind.MIGRATION_STARTED
+		"migration_completed":
+			return Kind.MIGRATION_COMPLETED
+		"social_fragment", "schism_event":
+			return Kind.SOCIAL_FRAGMENT
+		"pressure_situation", "generational_shift", "diaspora_exile", "diaspora_grief", "knowledge_sealed":
+			return Kind.SETTLEMENT_EVENT
+		"settlement_collapse", "settlement_revival", "settlement_revival_with_lineage", "settlement_new_foundation":
+			return Kind.SETTLEMENT_EVENT
+		"tool_crafted", "tool_break", "food_cooked", "book_bound":
+			return Kind.CRAFT_EVENT
+		"ink_made", "paper_made", "leather_tanned", "pen_crafted":
+			return Kind.CRAFT_EVENT
+		"authority_change", "governance_change", "succession", "abdicate":
+			return Kind.AUTHORITY_EVENT
+		"pledge_loyalty", "edict_issued", "law_added", "law_removed", "law_breach", "ruler_decision":
+			return Kind.AUTHORITY_EVENT
+		"trade_route_started", "trade_route_completed", "trade_route_opened":
+			return Kind.TRADE_EVENT
+		"war_proposed", "war_battle_spawned", "skirmish_started", "battle_resolved", "grudge_formed", "grudge_inherited", "diplomatic_incident", "profession_mastered", "dynasty_line", "officer_promoted":
+			return Kind.CONFLICT_EVENT
+		"first_hearth_in_polity", "settlement_abandoned", "polity_merged", "polity_founded", "territorial_growth":
+			return Kind.SETTLEMENT_EVENT
+		"legacy_record", "life_path_milestone", "life_path_switch", "bloodline_extinct":
+			return Kind.LEGACY_EVENT
+		"cultural_exposure", "cultural_building", "ritual_performed", "sacred_site_established":
+			return Kind.CULTURE_EVENT
+		"injury":
+			return Kind.INJURY_EVENT
+		"macro_festival", "macro_unrest", "region_discovery":
+			return Kind.WORLD_EVENT
+		# Knowledge events (not teaching) map to TEACHING_EVENT category
+		"knowledge_at_risk", "knowledge_lost", "skill_gain":
+			return Kind.TEACHING_EVENT
+		# Building subtypes map to BUILDING_CONSTRUCTED
+		"hearth_built", "storage_built", "shrine_built", "marker_built", "structure_built":
+			return Kind.BUILDING_CONSTRUCTED
+		"cooperative_build":
+			return Kind.BUILDING_CONSTRUCTED
+		_:
+			return -1
 
 
 func _canonical_event_type(payload: Dictionary) -> String:
@@ -500,7 +789,97 @@ func _region_from_event_payload(payload: Dictionary) -> int:
 	return -1
 
 
+static func _profession_label(prof: int) -> String:
+	if HeelKawnianData == null:
+		return ""
+	match prof:
+		HeelKawnianData.Profession.FARMER:
+			return "Farmer"
+		HeelKawnianData.Profession.BUILDER:
+			return "Builder"
+		HeelKawnianData.Profession.GATHERER:
+			return "Gatherer"
+		HeelKawnianData.Profession.WARRIOR:
+			return "Warrior"
+		HeelKawnianData.Profession.SCHOLAR:
+			return "Scholar"
+		HeelKawnianData.Profession.TRADER:
+			return "Trader"
+		HeelKawnianData.Profession.SMITH:
+			return "Smith"
+		HeelKawnianData.Profession.HEALER:
+			return "Healer"
+		_:
+			return ""
+
+
+static func _killer_from_death_cause(cause: String) -> String:
+	var c: String = cause.strip_edges().to_lower()
+	if c.is_empty():
+		return ""
+	if c.begins_with("killed_by:"):
+		return c.substr(10).strip_edges()
+	if c.contains(" by "):
+		var parts: PackedStringArray = c.split(" by ", false, 1)
+		if parts.size() >= 2:
+			return parts[1].strip_edges()
+	if c in ["combat", "battle", "war", "raid", "enemy"]:
+		return "an enemy"
+	return ""
+
+
+func _pawn_name_for_obituary(pawn_id: int) -> String:
+	if pawn_id < 0:
+		return ""
+	var ps: Node = _get_pawn_spawner()
+	if ps != null and ps.has_method("pawn_data_for_id"):
+		var pd: Variant = ps.call("pawn_data_for_id", pawn_id)
+		if pd is HeelKawnianData:
+			var nm: String = str((pd as HeelKawnianData).display_name).strip_edges()
+			if not nm.is_empty():
+				return nm
+	return last_known_name_from_death_record(pawn_id)
+
+
+## Dwarf Fortress–style deterministic obituary from live pawn facts at death.
+func _compose_pawn_obituary(
+		pawn_data: HeelKawnianData,
+		pawn_name: String,
+		cause: String,
+		settle_nm: String,
+		killer: String,
+) -> String:
+	var prof: String = _profession_label(int(pawn_data.current_profession))
+	var age_y: int = maxi(0, int(pawn_data.age) / 360)
+	var lead: String = pawn_name
+	if not prof.is_empty() and prof != "None":
+		lead = "%s, a %s" % [pawn_name, prof.to_lower()]
+	var where: String = settle_nm if not settle_nm.is_empty() else "the wilds"
+	var cause_p: String = cause.replace("_", " ")
+	var body: String = ""
+	if not killer.is_empty():
+		body = "%s fell in %s at age %d, slain by %s." % [lead, where, age_y, killer]
+	elif cause_p == "hypothermia":
+		body = "%s froze in %s at age %d, far from any hearth." % [lead, where, age_y]
+	elif cause_p == "starvation":
+		body = "%s starved in %s at age %d while the stores ran dry." % [lead, where, age_y]
+	else:
+		body = "%s died in %s at age %d — %s." % [lead, where, age_y, cause_p]
+	var pa_n: String = _pawn_name_for_obituary(int(pawn_data.parent_a_id))
+	var pb_n: String = _pawn_name_for_obituary(int(pawn_data.parent_b_id))
+	if not pa_n.is_empty() and not pb_n.is_empty():
+		body += " Child of %s and %s." % [pa_n, pb_n]
+	elif not pa_n.is_empty():
+		body += " Child of %s." % pa_n
+	var lw: String = str(pawn_data.last_words).strip_edges()
+	if not lw.is_empty():
+		body += " \"%s\"" % lw
+	return body
+
+
 ## Record after `data` is still valid; use primitive fields only.
+## Record a pawn death event. The [param settlement_id] is the center_region of the settlement
+## where the pawn was born (used for lineage-based cultural memory and revival naming).
 func record_pawn_death(
 		tick: int,
 		tile: Vector2i,
@@ -509,8 +888,18 @@ func record_pawn_death(
 		cause: String,
 		prof_at_death: int = -1,
 		parent_a_snapshot: int = -1,
-		parent_b_snapshot: int = -1
+		parent_b_snapshot: int = -1,
+		settlement_id: int = -1
 	) -> void:
+	# Throttle: skip if this pawn was already recorded dead recently
+	var pid_key: int = pawn_id
+	var is_first_death: bool = true
+	if _pawn_death_last_tick_by_id.has(pid_key):
+		if tick - int(_pawn_death_last_tick_by_id[pid_key]) < PAWN_DEATH_THROTTLE_TICKS:
+			return  # Skip duplicate death within throttle window
+		is_first_death = false  # This pawn died before, but outside throttle window
+	_pawn_death_last_tick_by_id[pid_key] = tick
+	
 	var e: Dictionary = {
 		"s": SCHEMA,
 		"k": int(Kind.PAWN_DEATH),
@@ -528,7 +917,79 @@ func record_pawn_death(
 		e["pa"] = parent_a_snapshot
 	if parent_b_snapshot >= 0:
 		e["pb"] = parent_b_snapshot
+	if settlement_id >= 0:
+		e["sid"] = settlement_id
+	var pawn_data: HeelKawnianData = null
+	var ps: Node = _get_pawn_spawner()
+	if ps != null and ps.has_method("pawn_data_for_id"):
+		pawn_data = ps.call("pawn_data_for_id", pawn_id)
+	e["type"] = "pawn_death"
+	e["cause"] = cause
+	e["name"] = pawn_name
+	e["pawn_id"] = pawn_id
+	if pawn_data != null:
+		e["age_years"] = int(int(pawn_data.age) / 360)
+		e["profession"] = _profession_label(int(pawn_data.current_profession))
+	elif prof_at_death >= 0:
+		e["profession"] = _profession_label(prof_at_death)
+	var settle_nm: String = ""
+	if settlement_id >= 0 and SettlementMemory != null:
+		for s_any in SettlementMemory.settlements:
+			if s_any is Dictionary and int((s_any as Dictionary).get("center_region", -1)) == settlement_id:
+				settle_nm = str((s_any as Dictionary).get("polity_display_name", (s_any as Dictionary).get("name", "")))
+				break
+	if settle_nm.is_empty() and SettlementMemory != null:
+		var death_rk: int = WorldMemory._region_key(tile.x, tile.y)
+		for s2_any in SettlementMemory.settlements:
+			if s2_any is not Dictionary:
+				continue
+			var s2: Dictionary = s2_any as Dictionary
+			var regs: Variant = s2.get("regions", PackedInt32Array())
+			if regs is PackedInt32Array and (regs as PackedInt32Array).find(death_rk) >= 0:
+				settle_nm = str(s2.get("polity_display_name", s2.get("name", "")))
+				break
+	if not settle_nm.is_empty():
+		e["settlement_name"] = settle_nm
+	var killer: String = _killer_from_death_cause(cause)
+	if not killer.is_empty():
+		e["killer_name"] = killer
+	if pawn_data != null:
+		if not str(pawn_data.last_words).strip_edges().is_empty():
+			e["last_words"] = str(pawn_data.last_words)
+		e["obituary_narrative"] = _compose_pawn_obituary(pawn_data, pawn_name, cause, settle_nm, killer)
 	_append(e)
+
+	if EventBus != null:
+		EventBus.emit(EventBus.EVENT_PAWN_DIED, {
+			"pawn_id": pawn_id,
+			"pawn_name": pawn_name,
+			"cause": cause,
+			"tile": tile,
+			"region_key": WorldMemory._region_key(tile.x, tile.y),
+			"tick": tick,
+		})
+
+	# PHASE 7: Record legacy for this pawn
+
+	var legacy_sys: Node = get_node_or_null("/root/LegacySystem")
+	if legacy_sys != null and legacy_sys.has_method("record_legacy"):
+		legacy_sys.call("record_legacy", pawn_id, pawn_data, cause)
+
+	# TEXT-RICH: Show death notification
+	var event_overlay: Node = get_node_or_null("/root/EventNotificationOverlay")
+	if event_overlay != null and event_overlay.has_method("notify_death"):
+		var age_years: float = 0.0
+		if pawn_data != null:
+			age_years = pawn_data.age / 360.0
+		event_overlay.call("notify_death", pawn_name, age_years, cause, pawn_id)
+
+	# TEXT-RICH: Generate and show full pawn biography (ONLY ON FIRST DEATH, DEBUG ONLY)
+	# Disabled by default to prevent console spam during normal play
+	if OS.is_debug_build() and GameManager != null and GameManager.verbose_logs() and pawn_data != null and is_first_death:
+		var biography: String = _generate_pawn_biography(pawn_data, cause)
+		print("\n[color=#FFD166][b]━━━ BIOGRAPHY: %s ━━━[/b][/color]" % pawn_name)
+		print(biography)
+		print("[color=#666666]━━━ END BIOGRAPHY ━━━[/color]\n")
 
 
 func record_animal_death(
@@ -779,6 +1240,13 @@ func to_save_dict() -> Dictionary:
 		"schema": SCHEMA,
 		"events": _events.duplicate(true),
 	}
+
+
+## Return the live event array (read-only reference, no copy).
+## Use this instead of to_save_dict()["events"] for iteration — avoids
+## deep-copying the entire 50K event array on every call.
+func get_events() -> Array[Dictionary]:
+	return _events
 
 
 func from_save_dict(d: Variant) -> void:
@@ -1397,8 +1865,15 @@ func _get_settlement_snapshot() -> Array:
 	return []
 
 
+func _get_pawn_spawner() -> Node:
+	var _main: Node = get_tree().get_root().get_node_or_null("Main")
+	if _main == null:
+		return null
+	return _main.get_node_or_null("WorldViewport/PawnSpawner")
+
+
 func _get_total_pawns() -> int:
-	var spawner = get_node_or_null("/root/PawnSpawner")
+	var spawner = _get_pawn_spawner()
 	if spawner and "pawns" in spawner:
 		return spawner.pawns.size()
 	return 0
@@ -1425,3 +1900,472 @@ func _get_recent_events(max_items: int = 10) -> Array[Dictionary]:
 		if evt is Dictionary:
 			out.append(evt.duplicate(true))
 	return out
+
+func record_settlement_state_transition(center_id: int, old_state: String, new_state: String, score: int, scar: int, peace_ticks: int) -> void:
+	if not is_instance_valid(GameManager):
+		return
+	var e: Dictionary = {
+		"s": SCHEMA,
+		"k": -1,  # reserved for future Kind.SETTLEMENT_STATE_CHANGE
+		"type": "settlement_state_change",
+		"t": GameManager.tick_count,
+		"center_id": center_id,
+		"old_state": old_state,
+		"new_state": new_state,
+		"revival_score": score,
+		"scar_max": scar,
+		"peace_ticks": peace_ticks,
+	}
+	_append(e)
+	if new_state == "abandoned" or new_state == "permanently_abandoned":
+		var settle_nm: String = ""
+		if SettlementMemory != null:
+			for s_any in SettlementMemory.settlements:
+				if s_any is Dictionary and int((s_any as Dictionary).get("center_region", -1)) == center_id:
+					var st: Dictionary = s_any as Dictionary
+					settle_nm = str(st.get("polity_display_name", st.get("name", "")))
+					break
+		record_event({
+			"type": "settlement_abandoned",
+			"k": Kind.SETTLEMENT_EVENT,
+			"r": center_id,
+			"t": GameManager.tick_count,
+			"settlement_name": settle_nm if not settle_nm.is_empty() else "settlement %d" % center_id,
+			"reason": new_state,
+			"revival_score": score,
+		})
+
+
+# === Grudge Generation (Phase 5: Emergent Life) ===
+
+## Generate grudges from recorded events
+## Called automatically when events are appended to the log
+func _generate_grudges_from_event(e: Dictionary) -> void:
+	var GrudgeMgr: Node = get_node_or_null("/root/GrudgeManager")
+	if GrudgeMgr == null:
+		return
+	
+	var tick: int = int(e.get("t", GameManager.tick_count))
+	var event_type: String = e.get("type", "")
+	
+	# HeelKawnian death -> grudges against killer (if recorded)
+	if event_type == "pawn_death":
+		var victim_id: int = int(e.get("pid", -1))
+		var killer_id: int = int(e.get("killer_id", -1))
+		var cause: String = e.get("c", "")
+		
+		if victim_id >= 0 and killer_id >= 0 and killer_id != victim_id:
+			# Determine grudge type based on cause
+			var grudge_type: String = "kin_death"
+			if cause.find("combat") >= 0 or cause.find("attack") >= 0:
+				grudge_type = "kin_death"
+			elif cause.find("betrayal") >= 0:
+				grudge_type = "betrayal"
+			
+			# Generate grudge for victim's kin
+			_generate_grudges_for_victim_kin(victim_id, killer_id, grudge_type, int(e.get("eid", 0)), event_type, tick, GrudgeMgr)
+	
+	# HeelKawnian harmed -> direct grudge
+	elif event_type == "pawn_harmed":
+		var victim_id: int = int(e.get("victim_id", -1))
+		var aggressor_id: int = int(e.get("aggressor_id", -1))
+		var harm_type: String = e.get("harm_type", "minor_harm")
+		
+		if victim_id >= 0 and aggressor_id >= 0 and aggressor_id != victim_id:
+			GrudgeMgr.record_grudge(victim_id, aggressor_id, harm_type, int(e.get("eid", 0)), event_type, tick)
+	
+	# Theft event -> grudge against thief
+	elif event_type == "theft":
+		var victim_id: int = int(e.get("victim_id", -1))
+		var thief_id: int = int(e.get("thief_id", -1))
+		
+		if victim_id >= 0 and thief_id >= 0 and thief_id != victim_id:
+			GrudgeMgr.record_grudge(victim_id, thief_id, "theft", int(e.get("eid", 0)), event_type, tick)
+	
+	# Betrayal event -> grudge
+	elif event_type == "betrayal":
+		var betrayed_id: int = int(e.get("betrayed_id", -1))
+		var betrayer_id: int = int(e.get("betrayer_id", -1))
+		
+		if betrayed_id >= 0 and betrayer_id >= 0 and betrayer_id != betrayed_id:
+			GrudgeMgr.record_grudge(betrayed_id, betrayer_id, "betrayal", int(e.get("eid", 0)), event_type, tick)
+	
+	# Abandonment event -> grudge
+	elif event_type == "abandonment":
+		var abandoned_id: int = int(e.get("abandoned_id", -1))
+		var abandoner_id: int = int(e.get("abandoner_id", -1))
+		
+		if abandoned_id >= 0 and abandoner_id >= 0 and abandoner_id != abandoned_id:
+			GrudgeMgr.record_grudge(abandoned_id, abandoner_id, "abandonment", int(e.get("eid", 0)), event_type, tick)
+	
+	# Conflict start -> mutual grudges
+	elif event_type == "conflict_start":
+		var pawn_a: int = int(e.get("pawn_id_a", -1))
+		var pawn_b: int = int(e.get("pawn_id_b", -1))
+		var conflict_type: String = e.get("conflict_type", "minor_harm")
+		
+		if pawn_a >= 0 and pawn_b >= 0 and pawn_a != pawn_b:
+			GrudgeMgr.record_grudge(pawn_a, pawn_b, conflict_type, int(e.get("eid", 0)), event_type, tick)
+			GrudgeMgr.record_grudge(pawn_b, pawn_a, conflict_type, int(e.get("eid", 0)), event_type, tick)
+
+
+## Generate grudges for victim's kin when a pawn dies
+func _generate_grudges_for_victim_kin(
+	victim_id: int, killer_id: int, grudge_type: String, event_id: int, event_type: String, tick: int, GrudgeMgr: Node
+) -> void:
+	var Kinship: Node = get_node_or_null("/root/KinshipSystem")
+	if Kinship == null:
+		return
+	
+	# Get victim's immediate family
+	var parents: Array = Kinship.get_parents(victim_id) if Kinship.has_method("get_parents") else []
+	var children: Array = Kinship.get_children(victim_id) if Kinship.has_method("get_children") else []
+	var spouse: Array = Kinship.get_spouses(victim_id) if Kinship.has_method("get_spouses") else []
+	
+	# Parents grudge for child's death
+	for parent_id in parents:
+		if int(parent_id) >= 0 and int(parent_id) != killer_id:
+			GrudgeMgr.record_grudge(int(parent_id), killer_id, grudge_type, event_id, event_type, tick)
+	
+	# Children grudge for parent's death
+	for child_id in children:
+		if int(child_id) >= 0 and int(child_id) != killer_id:
+			GrudgeMgr.record_grudge(int(child_id), killer_id, grudge_type, event_id, event_type, tick)
+	
+	# Spouse grudge
+	for spouse_id in spouse:
+		if int(spouse_id) >= 0 and int(spouse_id) != killer_id:
+			GrudgeMgr.record_grudge(int(spouse_id), killer_id, grudge_type, event_id, event_type, tick)
+
+
+# ==================== TEXT-RICH: HeelKawnian Biography Generator ====================
+
+## Generate a complete life biography for a pawn.
+func _generate_pawn_biography(d: HeelKawnianData, death_cause: String) -> String:
+	var text: String = ""
+	
+	# Header
+	text += "[color=#888888]Born: Year %d, Day %d[/color]\n" % [int(d.birth_tick / 360) + 1, int((d.birth_tick % 360) / 10) + 1]
+	text += "[color=#888888]Died: Year %d, Day %d (%.1f years old)[/color]\n\n" % [int(GameManager.tick_count / 360) + 1, int((GameManager.tick_count % 360) / 10) + 1, d.age / 360.0]
+	
+	# Identity
+	text += "[color=#FFD166][b]IDENTITY[/b][/color]\n"
+	text += "  Profession: %s\n" % d.profession_name()
+	text += "  Level: %d | Legacy Score: %d\n" % [d.level, _get_pawn_legacy_score(d.id)]
+	text += "  Traits: %s\n\n" % d.traits_display()
+	
+	# Family
+	text += "[color=#FF9F6B][b]FAMILY[/b][/color]\n"
+	if d.parent_a_id >= 0 or d.parent_b_id >= 0:
+		var parents: Array[String] = []
+		if d.parent_a_id >= 0:
+			var pa = d._get_parent_data(d.parent_a_id)
+			if pa != null:
+				parents.append(pa.display_name)
+		if d.parent_b_id >= 0:
+			var pb = d._get_parent_data(d.parent_b_id)
+			if pb != null:
+				parents.append(pb.display_name)
+		if not parents.is_empty():
+			text += "  Parents: %s\n" % " & ".join(parents)
+	if d.spouse_id >= 0:
+		var spouse = d._get_parent_data(d.spouse_id)
+		if spouse != null:
+			text += "  Spouse: %s\n" % spouse.display_name
+	if d.children_count > 0:
+		text += "  Children: %d\n" % d.children_count
+	text += "\n"
+	
+	# Skills
+	text += "[color=#B084CC][b]SKILLS & KNOWLEDGE[/b][/color]\n"
+	var skills_text: String = _get_biography_skills(d)
+	text += "  %s\n\n" % skills_text
+	
+	# Life events
+	text += "[color=#B084CC][b]LIFE EVENTS[/b][/color]\n"
+	var events_text: String = _get_biography_events(d.id)
+	if events_text != "":
+		text += events_text
+	else:
+		text += "  [color=#666666]No recorded events[/color]\n"
+	text += "\n"
+	
+	# Legacy
+	text += "[color=#FFD166][b]LEGACY[/b][/color]\n"
+	var legacy_sys: Node = get_node_or_null("/root/LegacySystem")
+	if legacy_sys != null and legacy_sys.has_method("get_legacy_entry"):
+		var legacy: Dictionary = legacy_sys.call("get_legacy_entry", int(d.id))
+		if not legacy.is_empty():
+			text += "  Legacy Score: %d\n" % int(legacy.get("legacy_score", 0))
+			text += "  Children: %d | Grandchildren: %d\n" % [int(legacy.get("children_count", 0)), int(legacy.get("grandchildren_count", 0))]
+			text += "  Knowledge Preserved: %d types\n" % int(legacy.get("knowledge_preserved", []).size())
+			text += "  Students Taught: %d\n" % int(legacy.get("students_taught", 0))
+	else:
+		text += "  [color=#666666]No legacy data available[/color]"
+	
+	return text
+
+
+## Get formatted skills string for biography.
+func _get_biography_skills(d: HeelKawnianData) -> String:
+	var lines: Array[String] = []
+	
+	for skill_idx in range(5):
+		var skill_name: String = HeelKawnianData.skill_name(skill_idx)
+		var level: int = d.get_skill_level(skill_idx)
+		if level > 0:
+			lines.append("%s %d" % [skill_name, level])
+	
+	if lines.is_empty():
+		return "[color=#666666]No skills trained[/color]"
+	
+	return ", ".join(lines)
+
+
+## Get life events for biography.
+func _get_biography_events(pawn_id: int) -> String:
+	var events: Array[Dictionary] = _get_pawn_events_limited(pawn_id, 10)
+	if events.is_empty():
+		return ""
+	
+	var text: String = ""
+	for ev in events:
+		var event_type: String = str(ev.get("type", "unknown"))
+		var tick: int = int(ev.get("t", 0))
+		var year: int = tick / 360
+		var day: int = (tick % 360) / 10
+		
+		var event_text: String = _format_biography_event(event_type, ev)
+		if event_text != "":
+			text += "  [color=#888888]Y%d D%d:[/color] %s\n" % [year + 1, day + 1, event_text]
+	
+	return text
+
+
+## Format a single event for biography.
+func _format_biography_event(event_type: String, ev: Dictionary) -> String:
+	match event_type:
+		"work_event":
+			var job_type: String = str(ev.get("job_type", "work"))
+			return "Completed %s" % job_type
+		"teaching_event":
+			var skill: String = str(ev.get("skill", "skill"))
+			return "Taught %s" % skill
+		"social_meeting":
+			return "Formed friendship"
+		"social_bond_milestone":
+			var milestone: int = int(ev.get("milestone", 0))
+			return "Friendship milestone (%d)" % milestone
+		"knowledge_acquisition":
+			var knowledge: String = str(ev.get("knowledge_type", "knowledge"))
+			return "Learned %s" % knowledge
+		"knowledge_inscribed":
+			return "Inscribed knowledge on stone"
+		"knowledge_read":
+			var gained: int = int(ev.get("gained_knowledge", []).size())
+			return "Read ancient stone (+%d knowledge)" % gained
+		"building_constructed":
+			var building: String = str(ev.get("building_type", "structure"))
+			return "Built %s" % building
+		_:
+			return event_type.capitalize()
+	
+	return ""
+
+
+## Get recent events for a pawn (limited count).
+func _get_pawn_events_limited(pawn_id: int, count: int) -> Array[Dictionary]:
+	var all_events: Array[Dictionary] = get_events()
+	var pawn_events: Array[Dictionary] = []
+	
+	for i in range(all_events.size() - 1, -1, -1):
+		if pawn_events.size() >= count:
+			break
+		
+		var ev: Dictionary = all_events[i]
+		var ev_pawn_id: int = int(ev.get("pawn_id", ev.get("pid", -1)))
+		
+		if ev_pawn_id == pawn_id:
+			pawn_events.append(ev)
+	
+	pawn_events.reverse()
+	return pawn_events
+
+
+## Get pawn legacy score.
+func _get_pawn_legacy_score(pawn_id: int) -> int:
+	var legacy_sys: Node = get_node_or_null("/root/LegacySystem")
+	if legacy_sys == null:
+		return 0
+	
+	if legacy_sys.has_method("get_legacy_entry"):
+		var legacy: Dictionary = legacy_sys.call("get_legacy_entry", pawn_id)
+		if not legacy.is_empty():
+			return int(legacy.get("legacy_score", 0))
+	
+	return 0
+
+
+## Hook into event appending to generate grudges and memorials
+func _on_event_appended(e: Dictionary) -> void:
+	_generate_grudges_from_event(e)
+	
+	# MEMORIAL SYSTEM: Auto-create memorials for significant events
+	_create_memorials_from_event(e)
+
+
+## MEMORIAL SYSTEM: Create memorials from world events
+func _create_memorials_from_event(e: Dictionary) -> void:
+	var ms: Node = get_node_or_null("/root/MemorialSystem")
+	if ms == null:
+		return
+	
+	var typ: String = str(e.get("type", "")).to_lower()
+	
+	match typ:
+		"pawn_death":
+			var pawn_id: int = int(e.get("pawn_id", e.get("pid", -1)))
+			# Reconstruct tile from x,y keys (death events store x/y, not "tile")
+			var death_tile: Vector2i = Vector2i(int(e.get("x", 0)), int(e.get("y", 0)))
+			var violent: bool = e.get("violent", false) or e.get("cause", "") in ["killed", "battle", "murder"]
+			
+			if pawn_id >= 0:
+				# Pass pawn_id directly — pawn_data_for_id returns null for dead pawns
+				ms.call("create_death_memorial", pawn_id, death_tile, violent)
+		
+		"battle", "war_battle", "conflict_event":
+			var casualties: int = int(e.get("casualties", 0))
+			var battle_tile: Vector2i = Vector2i(int(e.get("x", 0)), int(e.get("y", 0)))
+			var participants: Array = e.get("participants", [])
+			
+			# Create mass memorial for battles with 3+ casualties
+			if casualties >= 3:
+				var ps: Node = _get_pawn_spawner()
+				var deceased_pawns: Array = []
+				
+				# Find deceased pawns from battle
+				for participant_id in participants:
+					if ps != null and ps.has_method("pawn_data_for_id"):
+						var pawn_data = ps.call("pawn_data_for_id", int(participant_id))
+						if pawn_data != null and pawn_data.health <= 0.0:
+							deceased_pawns.append(pawn_data)
+				
+				if deceased_pawns.size() > 0:
+					var event_name: String = e.get("name", "Battle")
+					var event_desc: String = e.get("description", "Here %d fell in battle" % casualties)
+					ms.call("create_mass_memorial", battle_tile, deceased_pawns, event_name, event_desc)
+		
+		"settlement_founded":
+			var found_tile: Vector2i = Vector2i(int(e.get("x", 0)), int(e.get("y", 0)))
+			var settlement_name: String = e.get("settlement_name", "Unknown Settlement")
+			
+			ms.call("create_memorial", {
+				"tile": found_tile,
+				"type": "founding_stone",
+				"inscription": "Here %s was founded\nYear %d" % [settlement_name, int(e.get("tick", 0)) / 3600],
+				"built_by": "auto"
+			})
+		
+		"disaster_event", "fire_started", "flood_event":
+			var disaster_tile: Vector2i = Vector2i(int(e.get("x", 0)), int(e.get("y", 0)))
+			var casualties: int = int(e.get("casualties", 0))
+			
+			if casualties > 0:
+				var disaster_name: String = e.get("name", "Disaster")
+				var disaster_desc: String = e.get("description", "Here %d perished" % casualties)
+				ms.call("create_memorial", {
+					"tile": disaster_tile,
+					"type": "ruin_marker",
+					"inscription": "%s\n%d perished here" % [disaster_name, casualties],
+					"built_by": "auto"
+				})
+
+
+# === Quality of Life Tracking ===
+# Lifespan and literacy metrics for civilization stage calculation.
+
+## Calculate average lifespan from recorded death events (in ticks).
+func get_average_lifespan(settlement_id: int = -1) -> int:
+	var total_age: int = 0
+	var count: int = 0
+	for event in _events:
+		if not (event is Dictionary):
+			continue
+		var typ: String = str(event.get("type", ""))
+		if typ != "pawn_death":
+			continue
+		# Filter by settlement if specified
+		if settlement_id >= 0:
+			var region: int = int(event.get("region", -1))
+			if region != settlement_id:
+				continue
+		var birth_tick: int = int(event.get("birth_tick", -1))
+		var death_tick: int = int(event.get("tick", -1))
+		if birth_tick >= 0 and death_tick >= 0 and death_tick > birth_tick:
+			total_age += (death_tick - birth_tick)
+			count += 1
+	if count <= 0:
+		return 0
+	return total_age / count
+
+
+## Calculate literacy rate for a settlement.
+func get_literacy_rate(settlement_id: int = -1) -> float:
+	var ks: Node = get_node_or_null("/root/KnowledgeSystem")
+	if ks == null or not ks.has_method("has_knowledge"):
+		return 0.0
+	var total: int = 0
+	var literate: int = 0
+	# Get pawns for settlement
+	var spawner: Node = null
+	var main_node: Node = get_tree().get_root().get_node_or_null("Main") if get_tree() != null else null
+	if main_node != null:
+		spawner = main_node.get_node_or_null("WorldViewport/PawnSpawner")
+	if spawner == null:
+		return 0.0
+	var pawns_v: Variant = spawner.get("pawns")
+	if not (pawns_v is Array):
+		return 0.0
+	var pawns: Array = pawns_v as Array
+	for pawn in pawns:
+		if pawn == null or not is_instance_valid(pawn) or pawn.data == null:
+			continue
+		# Filter by settlement
+		if settlement_id >= 0:
+			var pawn_sid: int = int(pawn.data.settlement_id)
+			if pawn_sid != settlement_id:
+				continue
+		total += 1
+		if bool(ks.call("has_knowledge", int(pawn.data.id), 24)):  # WRITING = 24
+			literate += 1
+	if total <= 0:
+		return 0.0
+	return float(literate) / float(total)
+
+
+## Get average health for a settlement.
+func get_average_health(settlement_id: int = -1) -> float:
+	var total_health: float = 0.0
+	var count: int = 0
+	var main_node: Node = get_tree().get_root().get_node_or_null("Main") if get_tree() != null else null
+	if main_node == null:
+		return 0.0
+	var spawner: Node = main_node.get_node_or_null("WorldViewport/PawnSpawner")
+	if spawner == null:
+		return 0.0
+	var pawns_v: Variant = spawner.get("pawns")
+	if not (pawns_v is Array):
+		return 0.0
+	var pawns: Array = pawns_v as Array
+	for pawn in pawns:
+		if pawn == null or not is_instance_valid(pawn) or pawn.data == null:
+			continue
+		if settlement_id >= 0:
+			var pawn_sid: int = int(pawn.data.settlement_id)
+			if pawn_sid != settlement_id:
+				continue
+		total_health += float(pawn.data.health)
+		count += 1
+	if count <= 0:
+		return 0.0
+	return total_health / float(count)

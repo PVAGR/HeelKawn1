@@ -89,7 +89,7 @@ func mark_permanent_collapse_from_center_rk(center_rk: int) -> void:
 	var rx0: int = int(center_rk) & 0xFFFF
 	var ry0: int = (int(center_rk) >> 16) & 0xFFFF
 	var center_tile: Vector2i = Vector2i(rx0 * 16 + 8, ry0 * 16 + 8)
-	var mst: int = MythMemory.get_region_myth_state(center_rk)
+	var mst: int = MemoryManager.get_region_myth_state(center_rk)
 	var norm: float = 0.5
 	if mst == 1:
 		norm = 1.0
@@ -104,7 +104,7 @@ func mark_permanent_collapse_from_center_rk(center_rk: int) -> void:
 
 ## After [SettlementMemory] + [MythMemory] recompute, ensure permanent collapse centers read as sacred.
 func sync_permanent_ruins_from_settlements() -> void:
-	for s_any in SettlementMemory.get_settlements():
+	for s_any in SettlementMemory.get_formal_settlements():
 		if not (s_any is Dictionary):
 			continue
 		var sd: Dictionary = s_any
@@ -116,7 +116,7 @@ func sync_permanent_ruins_from_settlements() -> void:
 		var rx: int = int(ckr) & 0xFFFF
 		var ry: int = (int(ckr) >> 16) & 0xFFFF
 		var center_tile: Vector2i = Vector2i(rx * 16 + 8, ry * 16 + 8)
-		var mst: int = MythMemory.get_region_myth_state(ckr)
+		var mst: int = MemoryManager.get_region_myth_state(ckr)
 		var norm: float = 0.5
 		if mst == 1:
 			norm = 1.0

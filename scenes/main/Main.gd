@@ -9,8 +9,10 @@ const STOCKPILE_SCENE: PackedScene = preload("res://scenes/stockpile/Stockpile.t
 const INCARNATION_PICKER_SCRIPT: Script = preload("res://scripts/ui/IncarnationPicker.gd")
 ## Static `_region_key` helper lives on the script; reuse instead of per-call preload in hot paths.
 const _WM = preload("res://autoloads/WorldMemory.gd")
+const _AUTHORITY_JOB_BOARD = preload("res://autoloads/AuthorityJobBoard.gd")
 const TRAIT_SHOP_PATH: String = "res://scripts/ui/TraitShop.gd"
 const DEBUG_PANEL_PATH: String = "res://scripts/ui/DebugControlPanel.gd"
+const UI_ADJUST_MANAGER_SCRIPT: Script = preload("res://scripts/ui/UIAdjustManager.gd")
 
 ## Tuning for initial job generation.
 const FORAGE_WORK_TICKS: int = 20
@@ -27,7 +29,7 @@ const BUILD_DOOR_WORK_TICKS: int = 25  # quick, slots between two walls
 # MINE above the rest and it caused pawns to ignore food entirely -- they
 # starved while mining stone. Don't do that again.)
 # Food balance is enforced separately by the food-emergency override in
-# Pawn._tick_idle, which forces idle pawns onto FORAGE jobs when the
+# HeelKawnian._tick_idle, which forces idle pawns onto FORAGE jobs when the
 # stockpile is almost out.
 const FORAGE_PRIORITY: int = 3
 const MINE_PRIORITY: int = 3
@@ -39,13 +41,25 @@ const MINE_WALL_PRIORITY: int = 2
 ## > doors just because walls usually frame what comes next. The materials
 ## filter prevents pawns from claiming a build with no wood in stockpile, so
 ## these don't actually starve out harvest work.
-const BUILD_BED_PRIORITY: int = 4
-const BUILD_WALL_PRIORITY: int = 5
-const BUILD_DOOR_PRIORITY: int = 4
+const BUILD_BED_PRIORITY: int = 6
+const BUILD_WALL_PRIORITY: int = 6
+const BUILD_DOOR_PRIORITY: int = 6
 
 ## When player presses B, designate this many beds in a tight ring around the
 ## stockpile (or as many as fit before we run out of slots / scan radius).
 const BEDS_PER_DESIGNATION: int = 5
+
+## ORGANIC CIVILIZATION GROWTH:
+## When true, the world begins dormant with no pre-placed stockpiles,
+## supplies, fire pits, or beds. Civilization emerges organically when:
+## 1. Pawns repeatedly try to drop items with no stockpile nearby
+## 2. HearthMemory tracks this pile pressure (like roads track movement)
+## 3. When pressure reaches threshold, an organic pile forms at that location
+## 4. This creates a feedback loop: piles attract more activity → more pressure
+##
+## When false, use the legacy seeded bootstrap (seed stockpile at world center,
+## starting supplies, 5 fire pits, 10 beds) for guaranteed settlement formation.
+const ORGANIC_CIVILIZATION_ENABLED: bool = true
 ## Search radius around the stockpile for bed sites. 6 -> 13x13 area.
 const BED_SCAN_RADIUS: int = 6
 const MAX_FORAGE_JOBS: int = 80
@@ -63,6 +77,10 @@ const MAX_HUNT_JOBS: int = 50
 const MAX_DYNAMIC_HUNT_JOBS_PER_PASS: int = 4
 const HUNT_JOB_PER_ANIMALS_DIVISOR: int = 6
 const HUNT_MEAT_STOCKPILE_SOFT_CAP: int = 18
+const FISH_PRIORITY: int = 3
+const FISH_WORK_TICKS: int = 30
+const MAX_FISH_JOBS: int = 30
+const FISH_COOLDOWN_TICKS: int = 300  # fish-specific respawn delay between catches
 ## Preserve a baseline wildlife population so hunting never hard-collapses fauna.
 const MIN_RABBIT_RESERVE: int = 16
 const MIN_DEER_RESERVE: int = 8
@@ -107,11 +125,18 @@ const SOCIAL_RAPPORT_MILESTONES: Array[int] = [56, 140, 280, 560]
 ## Cap chronicle writes per rapport pass. Co-located crowds (night at one stockpile)
 ## are O(n²) pairs; unconstrained WorldMemory spam tanks frames and inflates event counts.
 const SOCIAL_WM_RECORD_BUDGET_PER_PASS: int = 48
+## Social simulation work budgets. Keep interaction quality high while avoiding
+## worst-case O(n²) spikes when many pawns cluster in one area.
+const SOCIAL_MAX_CELLS_PER_PASS: int = 14
+const SOCIAL_MAX_PAIRS_PER_PASS: int = 220
+const SOCIAL_MAX_NEARBY_PER_CELL: int = 56
+const SOCIAL_CONSCIOUSNESS_RECORDS_PER_PASS: int = 8
+const SOCIAL_FRICTION_COOLDOWN_TICKS: int = 300
 const INFLUENCE_UPDATE_INTERVAL_TICKS: int = 500
 const OBSERVER_HUD_REFRESH_TICKS: int = 30
 const FOCUS_INSPECTOR_REFRESH_TICKS: int = 15
 ## Deterministic rebirth cadence (tick-gated, no frame-time).
-const REBIRTH_CHECK_INTERVAL_TICKS: int = 2000
+const REBIRTH_CHECK_INTERVAL_TICKS: int = 4000  # OPTIMIZATION: Increased from 2000 to reduce hitch frequency
 const SETTLEMENT_ARCHITECT_INTERVAL_TICKS: int = 5000
 const SETTLEMENT_ARCHITECT_PHASE_OFFSET_TICKS: int = 347
 const AGE_MEMORY_INTERVAL_TICKS: int = 10000
@@ -119,15 +144,27 @@ const AGE_MEMORY_PHASE_OFFSET_TICKS: int = 719
 ## Offset [method AnimalSpawner.update_population_dynamics] so it does not land on the same tick as [member REBIRTH_CHECK_INTERVAL_TICKS] (both were multiples of 1000; spike [code]animal_population[/code]+[code]rebirth_recompute[/code]).
 const ANIMAL_POPULATION_PHASE_TICKS: int = 500
 ## Ecosystems (hunt) stay inert until this tick (world gen / reroll / load).
-const WORLD_STABILIZATION_TICKS: int = 500
+const WORLD_STABILIZATION_TICKS: int = 50
 ## Player does not architect the colony: no manual walls/beds/doors/stockpile zones.
-## Construction remains `SettlementPlanner` + pawn job claims (NPC-equivalent sim path).
-const PLAYER_CAN_PLACE_STRUCTURES_AND_ZONES: bool = false
+## Construction remains `SettlementManager` + pawn job claims (NPC-equivalent sim path).
+## Now dynamic: Observer mode enables placement; other modes disable it.
+const PLAYER_CAN_PLACE_STRUCTURES_AND_ZONES: bool = false  # Legacy — use _can_player_place() instead
+const TOUCH_TAP_THRESHOLD_PX: float = 18.0
+const TOUCH_TAP_THRESHOLD_MOBILE_PX: float = 28.0
+
+func _can_player_place() -> bool:
+	return _player_mode == PlayerMode.OBSERVER
+
+
+func _touch_tap_threshold_px() -> float:
+	if OS.has_feature("mobile") or DisplayServer.is_touchscreen_available():
+		return TOUCH_TAP_THRESHOLD_MOBILE_PX
+	return TOUCH_TAP_THRESHOLD_PX
 ## Toolbar + keys 1–7 match GameManager.SPEED_STEPS (F10 creator menu still steals digit keys while open).
 const ALLOW_SPEED_NUMBER_HOTKEYS: bool = true
 ## Keep load-in sessions predictable; speed only changes via explicit user action.
 const RESTORE_SPEED_FROM_SAVE: bool = false
-## World-level only; Pawn/Animal read via [code]Main._world_stabilization_until_tick[/code].
+## World-level only; HeelKawnian/Animal read via [code]Main._world_stabilization_until_tick[/code].
 ## -1 = not initialized yet (hunt/tick guards treat as: allow hunt once bootstrapped sets a non-negative window).
 static var _world_stabilization_until_tick: int = -1
 
@@ -139,42 +176,112 @@ static var _world_stabilization_until_tick: int = -1
 @onready var _hud: ColonyHUD = $UI_Viewport/ColonyHUD
 @onready var _observer_hud: ObserverHUD = $UI_Viewport/ObserverHUD
 @onready var _chronicle_ledger: ChronicleLedger = $UI_Viewport/ChronicleLedger
+@onready var _chronicle_book: Node = $UI_Viewport/ChronicleBook
+@onready var _seed_gallery: Node = $UI_Viewport/SeedGallery
 @onready var _pawn_ai_inspector = $UI_Viewport/PawnAIInspector
 @onready var _focus_inspector: FocusInspector = $UI_Viewport/FocusInspector
 @onready var _region_inspector: RegionInspector = $UI_Viewport/RegionInspector
 @onready var _timeline_controls: TimelineControls = $UI_Viewport/TimelineControls
 @onready var _incarnation_picker: Control = null  # IncarnationPicker instance (created on demand)
+@onready var _tutorial_hints: Node = null  # TutorialHints instance (created on demand)
+@onready var _trade_overview: CanvasLayer = null  # TradeOverviewPanel instance (created on first open)
+@onready var _first_launch_welcome: Node = null  # FirstLaunchWelcome instance (created on demand)
 @onready var _map_mode_overlay: Node = $MapModeOverlay
 @onready var _creator_debug_menu: CreatorDebugMenu = $CreatorDebugMenu
+@onready var _settings_panel: CanvasLayer = $UI_Viewport/SettingsPanel
 @onready var _toolbar: BuildToolbar = $UI_Viewport/BuildToolbar
 @onready var _info_panel: PawnInfoPanel = $UI_Viewport/PawnInfoPanel
+@onready var _minimap = $UI_Viewport/Minimap
+@onready var _urgent_alert = $UI_Viewport/UrgentAlert
+@onready var _audio_controller = $UI_Viewport/AudioController
+@onready var _save_load_menu = $UI_Viewport/SaveLoadMenu
+@onready var _main_menu = $UI_Viewport/MainMenu
+@onready var _tile_tooltip = $UI_Viewport/TileTooltip
+@onready var _inventory_ui: Node = get_node_or_null("UI_Viewport/PlayerInventory")
+@onready var _survival_hud: Node = $UI_Viewport/SurvivalHUD
+@onready var _camera_bookmarks = $CameraBookmarks
+@onready var _event_particles = $EventParticles
+@onready var _weather_overlay = $WeatherOverlay
+@onready var _world_overlay = $WorldViewport/World/WorldOverlay
+@onready var _fire_glow = $WorldViewport/World/FireGlow
+@onready var _sun_moon = $WorldViewport/World/SunMoon
+@onready var _ambient_biome_particles = $WorldViewport/World/AmbientBiomeParticles
+@onready var _bloom_glow = $WorldViewport/World/BloomGlow
+@onready var _command_mode = $CommandMode
+@onready var _command_indicator = $WorldViewport/CommandIndicator
+@onready var _pawn_name_labels = $WorldViewport/PawnNameLabels
+@onready var _pawn_chatter = $WorldViewport/PawnChatter
+@onready var _settlement_banner = $WorldViewport/SettlementBanner
+@onready var _territory_overlay = $WorldViewport/TerritoryOverlay
+@onready var _ambient_audio = $AmbientAudio
 @onready var _trait_shop: Control = null
 @onready var _debug_panel: Control = null
+@onready var _ui_adjust_manager: Node = null
 @onready var _day_night: DayNightCycle = $DayNight
 @onready var _camera: Camera2D = $WorldViewport/Camera
+
+# -------------------- runtime diagnostics --------------------
+var _kernel_diagnostic: KernelDiagnostic = null
+var _phase8_proof_overlay_layer: CanvasLayer = null
+var _phase8_proof_overlay_text: RichTextLabel = null
+var _spatial_profile_overlay_text: RichTextLabel = null
+var _performance_monitor: PerformanceMonitorUI = null
+var _research_particle_texture: Texture2D = null
+var _structure_renderer: Node = null
+var _construction_visualizer: Node = null
+var _territory_renderer: Node = null
+var _realm_view_panel: Control = null
+const SELECT_PICK_RADIUS_PX: float = 16.0
+var _kill_count: int = 0
+var _resource_balance_audit_last_sig: String = ""
+## Playtest no-save. When set, this process must not write any production world
+## save (autosave, F5 manual save, slot saves, ironman auto-save). Derived once
+## from the command line; normal launches leave it false. Diagnostic F10 file
+## writes (snapshot/bundle/diagnostics) are NOT world saves and remain allowed.
+var _save_writes_disabled_for_playtest: bool = false
 
 # -------------------- selection --------------------
 ## Currently selected pawn (right-side info panel). null = nothing selected.
 ## Click a pawn to select; click empty ground or press Esc to deselect.
 var _selected_pawn = null
+## Runtime truth tracking for click selection
+var last_click_screen_position: Vector2 = Vector2.ZERO
+var last_click_world_position: Vector2 = Vector2.ZERO
+var last_click_method: String = "none"
+var last_click_candidates_count: int = 0
+var last_selected_pawn_id: int = -1
+var last_selected_pawn_path: String = "none"
+var last_selection_success: bool = false
+var last_selection_failure_reason: String = "no_click_yet"
+var selection_manual_click_proven: bool = false
 ## HUD + bottom toolbar + pawn sheet visibility (`` ` `` toggles for map-first play).
 var _play_chrome_visible: bool = true
 ## Smooth camera lock on selected pawn (`G`). Cleared by middle-mouse pan.
 var _camera_follow_selected: bool = false
+var _playtest_recorder_ref: Node = null
+var _playtest_last_cam_tick: int = 0
+var _mobile_controls: Node = null
+var _touch_start_positions: Dictionary = {}
 ## Deterministic local-control pawn. Defaults to current selection.
 var _player_pawn = null
 var _hotkeys_enabled: bool = true
 ## Two **shipped** perspectives (CK3-style map cam, first-person, etc. are later layers).
-## - **SPECTATOR** — worldwide / chronicler / “god or developer” flyover: same sim clock, free camera, inspection, time speed, no single-body embodiment (docs/HEELKAWN_STANDALONE_MASTER_PLAN.md: Spectator state).
-## - **INCARNATED** — you are one `Pawn` in the world (same class as NPCs): embodied input, shared needs/jobs; parity target = everything an NPC can do that is implemented (ibid.: Incarnation state).
+## - **SPECTATOR** — worldwide / chronicler / "observer or developer" flyover: same sim clock, free camera, inspection, time speed, no single-body embodiment (docs/HEELKAWN_STANDALONE_MASTER_PLAN.md: Spectator state).
+## - **INCARNATED** — you are one `HeelKawnian` in the world (same class as NPCs): embodied input, shared needs/jobs; parity target = everything an NPC can do that is implemented (ibid.: Incarnation state).
+## - **OBSERVER** — full command authority over all pawns and structures (formerly "God mode").
 enum PlayerMode {
 	SPECTATOR = 0,
 	INCARNATED = 1,
+	OBSERVER = 2,
 }
-var _player_mode: int = PlayerMode.SPECTATOR
+var _player_mode: int = PlayerMode.OBSERVER
 
 ## Incarnated players only "know" pawns / nearby places within this Chebyshev tile radius (spectator: worldwide).
 const INCARNATE_KNOWLEDGE_FOG_RADIUS_TILES: int = 18
+
+
+func _is_player_incarnated() -> bool:
+	return _player_mode == PlayerMode.INCARNATED
 
 
 func _tile_chebyshev_dist(a: Vector2i, b: Vector2i) -> int:
@@ -182,8 +289,8 @@ func _tile_chebyshev_dist(a: Vector2i, b: Vector2i) -> int:
 
 
 ## UI / observer: all pawns in spectator; only local pawns when [method is_player_incarnated].
-func get_visible_pawns() -> Array[Pawn]:
-	var out: Array[Pawn] = []
+func get_visible_pawns() -> Array[HeelKawnian]:
+	var out: Array[HeelKawnian] = []
 	if _pawn_spawner == null:
 		return out
 	if not is_player_incarnated():
@@ -205,11 +312,11 @@ func get_visible_pawns() -> Array[Pawn]:
 
 func get_visible_settlement_count() -> int:
 	if not is_player_incarnated() or _player_pawn == null or not is_instance_valid(_player_pawn) or _player_pawn.data == null:
-		return SettlementMemory.settlements.size()
+		return SettlementMemory.get_formal_settlement_count()
 	var pt: Vector2i = _player_pawn.data.tile_pos
 	var r: int = INCARNATE_KNOWLEDGE_FOG_RADIUS_TILES
 	var n: int = 0
-	for st_any in SettlementMemory.settlements:
+	for st_any in SettlementMemory.get_formal_settlements():
 		if not (st_any is Dictionary):
 			continue
 		var ckr: int = int((st_any as Dictionary).get("center_region", -1))
@@ -221,55 +328,23 @@ func get_visible_settlement_count() -> int:
 	return n
 var _player_input: PlayerInputBuffer = null
 var _player_action_state: String = "idle"
+var _fragmentation_manager: Node = null
+var _chronicle_feed = null  # ChronicleFeed instance
 ## Observer routing from [PlayerIntentQueue] (one dispatch step per sim tick).
 var _player_intent_pin_zone_id: String = ""
 var _player_intent_focus_center_region: int = -1
 var _avatar_panel: Node = null
-var _kernel_diagnostic: KernelDiagnostic = null
-## Player authority: pawn-local intents (WASD+E), cosmetic edit, draft/edicts when ruler,
-## selection, pause/speed, camera. Structures/zones: planner + jobs only (no human stamp).
-var _phase8_proof_overlay_layer: CanvasLayer = null
-var _phase8_proof_overlay_text: RichTextLabel = null
-var _spatial_profile_overlay_text: RichTextLabel = null
-var _research_particle_texture: Texture2D = null
-## Content signature for resource-balance console lines (never use snapshot_tick alone — it changes every refresh).
-var _resource_balance_audit_last_sig: String = ""
-## pawn_id -> last claimed job label (debug instrumentation only).
-var _pawn_divergence_last_job_by_pawn_id: Dictionary = {}
-var _pawn_divergence_total_claim_events_seen: int = 0
-var _pawn_divergence_scored_events: int = 0
-var _pawn_divergence_skip_no_bound_center: int = 0
-var _pawn_divergence_skip_pre_settlement_context: int = 0
-var _pawn_divergence_skip_no_specialization_context: int = 0
-var _pawn_divergence_aligned_total: int = 0
-var _pawn_divergence_divergent_total: int = 0
-var _pawn_divergence_neutral_total: int = 0
-## Bind provenance counters for claim-time center resolution.
-var _pawn_divergence_native_bound_events: int = 0
-var _pawn_divergence_fallback_bound_events: int = 0
-var _pawn_divergence_first_scored_center_region: int = -1
-## center_region -> {"scored": int, "aligned": int, "divergent": int, "neutral": int}
-var _pawn_divergence_by_center: Dictionary = {}
-## center_region -> no_specialization_context skip count
-var _pawn_divergence_no_spec_by_center: Dictionary = {}
-## spec_phase -> no_specialization_context skip count
-var _pawn_divergence_no_spec_by_phase: Dictionary = {}
-## settlement context source -> claim count
-var _pawn_divergence_context_source_counts: Dictionary = {}
-const PAWN_DIVERGENCE_PACKET_SCHEMA_VERSION: int = 1
-var _pawn_divergence_first20_scored_lines: PackedStringArray = PackedStringArray()
-## tick -> true (summary already printed at this checkpoint).
-var _pawn_divergence_summary_emitted_ticks: Dictionary = {}
-var _pawn_divergence_exit_summary_emitted: bool = false
-var _kill_count: int = 0
-## Pixel radius around a pawn that counts as a click hit. Pawns draw at
-## DRAW_RADIUS=3.5; we add a generous slop so moving targets are easy to grab.
-const SELECT_PICK_RADIUS_PX: float = 7.0
+var _consciousness_panel: Node = null
+var _dialogue_panel: Node = null
+var _settlement_mind_panel: Node = null
+## Country UI Mode: when true, clicking on the map opens settlement details panel.
+var _country_view_mode: bool = false
+
 
 # -------------------- draft mode (combat) --------------------
 ## Draft mode: select pawns to fight enemies. Pawns in draft mode stop normal work.
 var _draft_mode_active: bool = false
-var _drafted_pawns: Array[Pawn] = []
+var _drafted_pawns: Array[HeelKawnian] = []
 var _ambient_player: AudioStreamPlayer = null
 var _ambient_playback: AudioStreamGeneratorPlayback = null
 var _ambient_phase: float = 0.0
@@ -277,13 +352,15 @@ var _ambient_freq_current: float = 112.0
 var _trace_redraw_timer: float = 0.0
 var _ambient_freq_target: float = 112.0
 var _ambient_audio_last_update_ms: int = 0
+var _frame_time_samples: int = 0
+var _frame_time_accum: float = 0.0
 const AMBIENT_AUDIO_UPDATE_INTERVAL_MS: int = 200
 const MAX_AMBIENT_AUDIO_FRAMES_PER_UPDATE: int = 64
 ## 0 = dead/empty, 1 = open/living. Drives crossfade; current region at camera.
 var _meaning_ambient_mood: float = 0.5
+var _meaning_cam_bias_timer: float = 0.0
 ## Settlement style expression (derived): open -> positive, defensive -> negative.
 var _meaning_style_bias: float = 0.0
-## Full-screen very low-alpha overlay (read-only mood); created in [_ensure_meaning_vignette].
 var _meaning_vignette_rect: ColorRect = null
 
 ## Due-tick buckets for regrowth: ready_tick -> Array[{tile, feature, ready_tick}].
@@ -311,8 +388,12 @@ const MINING_REACT_MIN_INTERVAL_TICKS: int = 300
 const REGROWTH_SCAN_BUDGET_PER_TICK: int = 32
 const REGROWTH_RESTORE_BUDGET_PER_TICK: int = 4
 const MINING_REACT_SCAN_ROWS_PER_STEP: int = 4
+
+# Mining react step interval at high speed (skip N ticks between steps to reduce per-frame load)
+var _mining_react_step_skip_counter: int = 0
 const MINING_REACT_WORK_BUDGET_PER_TICK: int = 2048
 const INSPECT_SCAN_INTERVAL_TICKS: int = 30
+const CONSTRUCTION_JOB_SEED_INTERVAL_TICKS: int = 30
 var _last_inspect_event_tick_shown: int = -1
 var _inspect_tooltip_node: Control = null
 var _inspect_audio_player: AudioStreamPlayer = null
@@ -329,7 +410,12 @@ var _tunnel_frontier_cache_component: int = -1
 var _tunnel_frontier_cache_built_tick: int = -1
 const TUNNEL_FRONTIER_CACHE_MAX_TARGETS: int = 24
 const TUNNEL_FRONTIER_CACHE_REFRESH_TICKS: int = 720
-## Hunt candidate index: deterministic sorted tile list refreshed periodically.
+### Throttle last tick for per-tick maintenance to avoid frame spikes.
+var _last_blood_stains_tick: int = -100
+var _last_doors_tick: int = -100
+## Cooldown tick for food_crisis_reprieve to prevent job thrashing.
+var _last_food_crisis_reprieve_tick: int = -100
+# Hunt candidate index: deterministic sorted tile list refreshed periodically.
 var _hunt_candidate_tiles: Array[Vector2i] = []
 var _hunt_candidate_cursor: int = 0
 var _hunt_candidate_last_refresh_tick: int = -1
@@ -341,57 +427,80 @@ const HUNT_CANDIDATE_SCAN_LIMIT_MIN: int = 18
 var _social_meeting_last_tick_by_pair: Dictionary = {}
 ## pair key ("low-high") -> highest rapport milestone already logged.
 var _social_rapport_milestone_by_pair: Dictionary = {}
+## Rotating cursor through crowded social cells to spread heavy pair checks.
+var _social_cell_cursor: int = 0
+## pair key ("low-high") -> last tick a social_friction event was logged.
+var _social_friction_last_tick_by_pair: Dictionary = {}
 
-func _is_ultra_speed() -> bool:
-	return GameManager.game_speed >= 12.0
-
+const PAWN_DIVERGENCE_PACKET_SCHEMA_VERSION: int = 1
+var _pawn_divergence_by_center: Dictionary = {}
+var _pawn_divergence_total_claim_events_seen: int = 0
+var _pawn_divergence_skip_no_bound_center: int = 0
+var _pawn_divergence_skip_pre_settlement_context: int = 0
+var _pawn_divergence_native_bound_events: int = 0
+var _pawn_divergence_fallback_bound_events: int = 0
+var _pawn_divergence_context_source_counts: Dictionary = {}
+var _pawn_divergence_skip_no_specialization_context: int = 0
+var _pawn_divergence_no_spec_by_center: Dictionary = {}
+var _pawn_divergence_no_spec_by_phase: Dictionary = {}
+var _pawn_divergence_last_job_by_pawn_id: Dictionary = {}
+var _pawn_divergence_scored_events: int = 0
+var _pawn_divergence_aligned_total: int = 0
+var _pawn_divergence_divergent_total: int = 0
+var _pawn_divergence_neutral_total: int = 0
+var _pawn_divergence_first_scored_center_region: int = -1
+var _pawn_divergence_first20_scored_lines: Array[String] = []
+var _pawn_divergence_exit_summary_emitted: bool = false
+var _pawn_divergence_summary_emitted_ticks: Dictionary = {}
 
 func _is_simulation_worker_mode() -> bool:
 	if GameManager == null:
 		return false
 	return GameManager.get("simulation_worker_mode") == true
 
-func _high_speed_interval(normal_ticks: int, fast_ticks: int, ultra_ticks: int) -> int:
-	if _is_ultra_speed():
-		return ultra_ticks
-	# Feel target: once the player presses to 3x, we must aggressively reduce
-	# expensive per-tick work to prevent rubber-band / stutter.
-	if GameManager.game_speed >= 3.0:
-		return fast_ticks
+
+func get_pawn_spawner() -> Node:
+	return _pawn_spawner
+
+
+func get_player_pawn_id() -> int:
+	if _player_pawn != null and is_instance_valid(_player_pawn) and _player_pawn.data != null:
+		return int(_player_pawn.data.id)
+	return -1
+
+func _high_speed_interval(normal_ticks: int, fast_ticks: int = -1, ultra_ticks: int = -1) -> int:
+	var s: float = GameManager.game_speed if GameManager != null else 1.0
+	if s >= 200.0:
+		if ultra_ticks > 0: return ultra_ticks * 2
+		if fast_ticks > 0: return fast_ticks * 2
+		return normal_ticks * 4
+	if s >= 100.0:
+		if ultra_ticks > 0: return ultra_ticks
+		if fast_ticks > 0: return fast_ticks * 2
+		return normal_ticks * 2
+	if s >= 26.0:
+		if fast_ticks > 0: return fast_ticks
+		return normal_ticks * 2
 	return normal_ticks
 
 
 func _planner_interval_for_speed() -> int:
-	if GameManager == null:
-		return 90
-	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return 3600
-	if gs >= 50.0:
-		return 1800
-	if gs >= 26.0:
-		return 900
-	if gs >= 12.0:
-		return 300
-	if gs >= 3.0:
-		return 120
+	var s: float = GameManager.game_speed if GameManager != null else 1.0
+	if s >= 200.0: return 5000
+	if s >= 100.0: return 3000
+	if s >= 50.0:  return 1000
+	if s >= 26.0:  return 500
+	if s >= 6.0:   return 180
 	return 90
 
 
 func _heavy_planner_interval_for_speed() -> int:
-	if GameManager == null:
-		return 180
-	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return 3000
-	if gs >= 50.0:
-		return 1800
-	if gs >= 26.0:
-		return 900
-	if gs >= 12.0:
-		return 480
-	if gs >= 3.0:
-		return 240
+	var s: float = GameManager.game_speed if GameManager != null else 1.0
+	if s >= 200.0: return 5000
+	if s >= 100.0: return 3000
+	if s >= 50.0:  return 2000
+	if s >= 26.0:  return 1000
+	if s >= 6.0:   return 360
 	return 180
 
 
@@ -400,14 +509,25 @@ func _pawn_divergence_detail_logs_enabled() -> bool:
 		return false
 	# Per-claim lines (bind/skip/scored) can print hundreds per tick → editor/game hitching.
 	# Enable only when a harness const asks for it, not normal DEBUG playtests.
-	if not (
-			SettlementMemory.VALIDATION_SESSION_ENABLED
-			or SettlementMemory.SPECIALIZATION_VALIDATION_LOG_ENABLED
-	):
+	if not _pawn_divergence_validation_logs_enabled():
 		return false
 	if GameManager.game_speed >= 26.0:
 		return false
 	return true
+
+
+func _pawn_divergence_validation_logs_enabled() -> bool:
+	if not OS.is_debug_build():
+		return false
+	var env_value: String = OS.get_environment("HEELKAWN_VALIDATION_LOGS")
+	if env_value == "1" or env_value.to_lower() == "true":
+		return true
+	if SettlementMemory != null:
+		if bool(SettlementMemory.VALIDATION_SESSION_ENABLED):
+			return true
+		if bool(SettlementMemory.SPECIALIZATION_VALIDATION_LOG_ENABLED):
+			return true
+	return false
 
 
 func _should_post_more_hunt_jobs() -> bool:
@@ -423,16 +543,6 @@ func _dynamic_hunt_job_budget(live_animals: int = -1) -> int:
 				live_animals += 1
 	var budget: int = maxi(1, int(ceil(float(live_animals) / float(HUNT_JOB_PER_ANIMALS_DIVISOR))))
 	budget = mini(budget, MAX_DYNAMIC_HUNT_JOBS_PER_PASS)
-	if GameManager != null:
-		var gs: float = GameManager.game_speed
-		if gs >= 100.0:
-			return 1
-		if gs >= 50.0:
-			return 1
-		if gs >= 26.0:
-			return mini(2, budget)
-		if gs >= 12.0:
-			budget = maxi(1, int(ceil(float(budget) * 0.5)))
 	return budget
 
 func _hunt_reserve_for_species(species: int) -> int:
@@ -462,7 +572,17 @@ func _live_wildlife_counts() -> Dictionary:
 ##
 ## BUILD_BED / BUILD_WALL / BUILD_DOOR post one build job per tile in the rect.
 ## DESIGNATE_ZONE creates a single Stockpile covering the whole rect.
-enum DesignationMode { NONE, BUILD_BED, BUILD_WALL, BUILD_DOOR, DESIGNATE_ZONE }
+enum DesignationMode { 
+	NONE, 
+	BUILD_BED, 
+	BUILD_WALL, 
+	BUILD_DOOR, 
+	BUILD_SHELTER,
+	BUILD_STORAGE_HUT,
+	BUILD_FIRE_PIT,
+	BUILD_WORKSHOP,
+	DESIGNATE_ZONE 
+}
 var _designation_mode: int = DesignationMode.NONE
 ## Currently hovered tile in tile coords, or (-1,-1) if mouse is off-map.
 var _hover_tile: Vector2i = Vector2i(-1, -1)
@@ -514,10 +634,11 @@ func _can_post_job_at(tile: Vector2i) -> bool:
 	var expiry: int = int(_job_post_cooldowns.get(_tile_job_key(tile), 0))
 	return expiry <= now
 
-func _set_job_post_cooldown(tile: Vector2i) -> void:
+func _set_job_post_cooldown(tile: Vector2i, override_ticks: int = -1) -> void:
 	if GameManager == null:
 		return
-	_job_post_cooldowns[_tile_job_key(tile)] = GameManager.tick_count + JOB_POST_COOLDOWN_TICKS
+	var ticks: int = JOB_POST_COOLDOWN_TICKS if override_ticks < 0 else override_ticks
+	_job_post_cooldowns[_tile_job_key(tile)] = GameManager.tick_count + ticks
 
 func _prune_job_post_cooldowns() -> void:
 	if GameManager == null:
@@ -554,9 +675,39 @@ func _cycle_realm_crown_max_settlements() -> void:
 
 func _ready() -> void:
 	CrashTrap.enter_system("Main._ready")
+	_save_writes_disabled_for_playtest = _compute_save_writes_disabled()
+	if _save_writes_disabled_for_playtest:
+		print("[PLAYTEST] SAVE WRITES DISABLED")
+	else:
+		print("[PLAYTEST] SAVE WRITES ENABLED")
 	var simulation_worker: bool = _is_simulation_worker_mode()
 	if not simulation_worker:
 		SettlementMemory.print_validation_smoketest_from_main()
+
+	# CRITICAL: Create and add TickManager if it doesn't exist
+	if TickManager == null:
+		var tick_manager: Node = load("res://autoloads/TickManager.gd").new()
+		tick_manager.name = "TickManager"
+		add_child(tick_manager)
+
+	# Bootstrap de-registered Phase 2 autoloads: FragmentationManager + SacredGeography
+	if _fragmentation_manager == null:
+		_fragmentation_manager = load("res://autoloads/FragmentationManager.gd").new()
+		_fragmentation_manager.name = "FragmentationManager"
+		get_tree().root.add_child.call_deferred(_fragmentation_manager)
+	if get_node_or_null("/root/SacredGeography") == null:
+		var sg: Node = load("res://autoloads/SacredGeography.gd").new()
+		sg.name = "SacredGeography"
+		get_tree().root.add_child.call_deferred(sg)
+	MythAge.init()
+
+	# Connect to PlaytestRecorder for automated playtest logging
+	# (HeelKawnian selection recording is now handled inside _set_selected_pawn)
+	var playtest_recorder: Node = get_node_or_null("/root/PlaytestRecorder")
+	if playtest_recorder != null:
+		# Log camera movement (sample every 10 ticks via _on_world_tick)
+		_playtest_recorder_ref = playtest_recorder
+
 	# Ticks are driven by TickManager fixed-step clock.
 	if TickManager != null and TickManager.has_signal("tick_processed"):
 		TickManager.tick_processed.connect(_on_world_tick)
@@ -571,6 +722,11 @@ func _ready() -> void:
 		_player_input.name = "PlayerInputBuffer"
 		add_child(_player_input)
 		_player_input.set_process_unhandled_input(true)
+		# Chronicle feed — real-time event stream
+		var _cf = load("res://scripts/ui/ChronicleFeed.gd").new()
+		_cf.name = "ChronicleFeed"
+		add_child(_cf)
+		_chronicle_feed = _cf
 		_kernel_diagnostic = KernelDiagnostic.new()
 		_kernel_diagnostic.name = "KernelDiagnostic"
 		add_child(_kernel_diagnostic)
@@ -578,16 +734,105 @@ func _ready() -> void:
 		# Initialize Phase 5 Map Mode overlay
 		if _map_mode_overlay != null and _map_mode_overlay.has_method("initialize"):
 			_map_mode_overlay.call("initialize", _world, _camera)
+		# Initialize new UI systems
+		if _minimap != null and _minimap.has_method("initialize"):
+			_minimap.initialize(_world, _camera, _pawn_spawner)
+		if _urgent_alert != null and _urgent_alert.has_method("initialize"):
+			_urgent_alert.initialize(_world, _camera)
+		# Initialize new UI systems (round 2)
+		if _tile_tooltip != null and _tile_tooltip.has_method("initialize"):
+			_tile_tooltip.initialize(_world, _camera)
+		if _camera_bookmarks != null and _camera_bookmarks.has_method("initialize"):
+			_camera_bookmarks.initialize(_camera)
+		if _event_particles != null and _event_particles.has_method("initialize"):
+			_event_particles.initialize(_world)
+		if _weather_overlay != null and _weather_overlay.has_method("initialize"):
+			_weather_overlay.initialize(_world, _camera)
+		if _world_overlay != null and _world_overlay.has_method("initialize"):
+			_world_overlay.initialize(_world, _camera)
+		if _fire_glow != null and _fire_glow.has_method("initialize"):
+			_fire_glow.initialize(_world, _camera)
+			_sun_moon.initialize(_world)
+			_ambient_biome_particles.initialize(_world, _camera)
+			_bloom_glow.initialize(_world)
+		# Initialize command mode
+		if _command_mode != null and _command_mode.has_method("initialize"):
+			_command_mode.initialize(_world, _camera, _pawn_spawner)
+			_command_mode.command_issued.connect(_on_command_issued)
+			_command_mode.zone_painted.connect(_on_zone_painted)
+			_command_mode.can_command_callback = _can_command_pawn
+		if _command_indicator != null and _command_indicator.has_method("initialize"):
+			_command_indicator.initialize(_world)
+		if _pawn_name_labels != null and _pawn_name_labels.has_method("initialize"):
+			_pawn_name_labels.initialize(_world, _camera)
+		if _pawn_chatter != null and _pawn_chatter.has_method("initialize"):
+			_pawn_chatter.initialize(_world)
+			if _pawn_chatter.has_method("set_llm_client") and _pawn_chatter.get("_llm_client") == null:
+				var orch: Node = get_node_or_null("/root/HeelKawnAIOrchestrator")
+				if orch != null and orch.get("_llm_client") != null:
+					_pawn_chatter.set_llm_client(orch.get("_llm_client"))
+		if _settlement_banner != null and _settlement_banner.has_method("initialize"):
+			_settlement_banner.initialize(_world)
+		if _territory_overlay != null and _territory_overlay.has_method("initialize"):
+			_territory_overlay.initialize(_world, _camera)
+		_ensure_visual_structure_layers()
+		_ensure_visual_territory_layers()
+		if _ambient_audio != null and _ambient_audio.has_method("initialize"):
+			_ambient_audio.initialize(_world, _camera)
+		
+		# Initialize TutorialHints (polish pass)
+		var tutorial_hints_script: Script = load("res://scripts/ui/TutorialHints.gd")
+		_tutorial_hints = tutorial_hints_script.new()
+		_tutorial_hints.name = "TutorialHints"
+		add_child(_tutorial_hints)
+		
+		# Initialize FirstLaunchWelcome (polish pass)
+		var welcome_script: Script = load("res://scripts/ui/FirstLaunchWelcome.gd")
+		_first_launch_welcome = welcome_script.new()
+		_first_launch_welcome.name = "FirstLaunchWelcome"
+		add_child(_first_launch_welcome)
+		
+		# Wire SaveLoadMenu signals
+		if _save_load_menu != null:
+			_save_load_menu.save_requested.connect(_on_save_slot)
+			_save_load_menu.load_requested.connect(_on_load_slot)
+			_save_load_menu.new_game_requested.connect(_on_new_game)
+		# Initialize SurvivalHUD
+		if _survival_hud != null and _survival_hud.has_method("initialize"):
+			_survival_hud.call("initialize", _world, _camera)
+		# Wire MainMenu signals
+		if _main_menu != null:
+			_main_menu.new_game_pressed.connect(_on_new_game)
+			_main_menu.play_pressed.connect(_on_play_mode)
+			_main_menu.observer_mode_pressed.connect(_on_observer_mode_start)
+			_main_menu.load_game_pressed.connect(func(): if _save_load_menu != null: _save_load_menu.toggle())
+			_main_menu.settings_pressed.connect(func(): if _settings_panel != null: _settings_panel.toggle())
+			_main_menu.quit_pressed.connect(func(): get_tree().quit())
+		if _seed_gallery != null and not _seed_gallery.seed_selected.is_connected(_on_seed_gallery_seed_selected):
+			_seed_gallery.seed_selected.connect(_on_seed_gallery_seed_selected)
+			_seed_gallery.closed.connect(_on_seed_gallery_closed)
+		if _chronicle_ledger != null:
+			_chronicle_ledger.bind(_pawn_spawner)
+		if _chronicle_book != null:
+			_chronicle_book.bind(_pawn_spawner)
+		MemoryManager.footpath_bind_context(_world, _pawn_spawner)
+		if BuildingUsageTracker != null and BuildingUsageTracker.has_method("bind_context"):
+			BuildingUsageTracker.bind_context(_world, _pawn_spawner)
+		# SnowAccumulation and TimeLapseRecorder removed during autoload consolidation
+		
+		# Wire BuildToolbar signals
+		if _toolbar != null:
+			_toolbar.structure_type_requested.connect(_on_structure_type_requested)
+			
 		if TechnologySystem != null:
-			if TechnologySystem.has_signal("research_started") and not TechnologySystem.research_started.is_connected(_on_research_started):
+			# Connect to technology signals safely
+			if TechnologySystem.has_signal("research_started"):
 				TechnologySystem.research_started.connect(_on_research_started)
 			# Backward/forward compatibility: some branches expose `research_progress`,
 			# others expose `research_progressed`.
-			if TechnologySystem.has_signal("research_progress") and not TechnologySystem.research_progress.is_connected(_on_research_progressed):
-				TechnologySystem.research_progress.connect(_on_research_progressed)
-			if TechnologySystem.has_signal("research_progressed") and not TechnologySystem.research_progressed.is_connected(_on_research_progressed):
+			if TechnologySystem.has_signal("research_progressed"):
 				TechnologySystem.research_progressed.connect(_on_research_progressed)
-			if TechnologySystem.has_signal("research_completed") and not TechnologySystem.research_completed.is_connected(_on_research_completed):
+			if TechnologySystem.has_signal("research_completed"):
 				TechnologySystem.research_completed.connect(_on_research_completed)
 		# React to mining progress: when a wall comes down or an ore is cleared,
 		# new ores can become reachable and we may want to queue the next tunnel.
@@ -600,28 +845,156 @@ func _ready() -> void:
 			_toolbar.save_requested.connect(_colony_save)
 			_toolbar.load_requested.connect(_colony_load)
 			_toolbar.appearance_edit_requested.connect(_toggle_avatar_panel)
+			if _toolbar.has_signal("ui_layout_edit_toggled"):
+				_toolbar.ui_layout_edit_toggled.connect(_on_ui_layout_edit_toggled)
+			if _toolbar.has_signal("structure_type_requested"):
+				_toolbar.structure_type_requested.connect(_on_structure_type_selected)
+		_setup_adjustable_ui()
 		call_deferred("_ensure_avatar_panel")
 	if OS.is_debug_build():
 		print("[Main] Scene ready. Tick interval: %.2fs" % GameManager.TICK_INTERVAL_SECONDS)
 	# Start every session at 1x, unpaused. Player can change only through explicit controls.
 	GameManager.set_speed_index(0)
+	if OS.get_cmdline_args().has("--test-fast-mode"):
+		var _tm: Node = get_node_or_null("/root/TickManager")
+		if _tm != null and _tm.has_method("set_speed_index"):
+			_tm.set_speed_index(5)
+		elif GameManager.has_method("set_speed_index"):
+			GameManager.set_speed_index(5)
 	_bootstrap_colony()
+	_refresh_visual_structure_layers()
+	_refresh_visual_territory_layers()
 	if not simulation_worker:
 		if _hud != null:
 			_hud.set_player_control_refs(_player_input, _player_pawn)
+			_update_hud_mode_badge()
 		if _observer_hud != null:
 			_observer_hud.set_visible_state(false)
 		if _focus_inspector != null:
 			_focus_inspector.set_visible_state(false)
 		_init_phase8_proof_overlay()
+		_init_performance_monitor()
 		_refresh_spatial_profile_overlay()
-		_ensure_meaning_vignette()
+		# Vignette disabled: was causing dark shadow haze
 		# Debug panel is loaded lazily via F12 to keep startup path minimal.
 	else:
 		_disconnect_worker_ui_signal_receivers()
 		_configure_simulation_worker_mode()
+	_ensure_mobile_controls()
 	call_deferred("_log_validation_harness_observability_once")
 	CrashTrap.exit_system("Main._ready")
+
+
+func _setup_adjustable_ui() -> void:
+	if _ui_adjust_manager != null and is_instance_valid(_ui_adjust_manager):
+		return
+	if UI_ADJUST_MANAGER_SCRIPT == null:
+		return
+	_ui_adjust_manager = UI_ADJUST_MANAGER_SCRIPT.new()
+	_ui_adjust_manager.name = "UIAdjustManager"
+	add_child(_ui_adjust_manager)
+	var ui_vp: Node = get_node_or_null("UI_Viewport")
+	if ui_vp != null:
+		for child in ui_vp.get_children():
+			_register_adjustable_node(child)
+		if not ui_vp.child_entered_tree.is_connected(_on_ui_viewport_child_entered):
+			ui_vp.child_entered_tree.connect(_on_ui_viewport_child_entered)
+	_register_adjustable_node(_creator_debug_menu)
+
+
+func _ensure_visual_structure_layers() -> void:
+	var viewport: Node = get_node_or_null("WorldViewport")
+	if viewport == null:
+		return
+	if _structure_renderer == null:
+		var structure_renderer_script: Script = load("res://scripts/visual/StructureRenderer.gd")
+		if structure_renderer_script != null:
+			_structure_renderer = structure_renderer_script.new()
+			_structure_renderer.name = "StructureRenderer"
+			viewport.add_child(_structure_renderer)
+	if _construction_visualizer == null:
+		var construction_visualizer_script: Script = load("res://scripts/visual/ConstructionVisualizer.gd")
+		if construction_visualizer_script != null:
+			_construction_visualizer = construction_visualizer_script.new()
+			_construction_visualizer.name = "ConstructionVisualizer"
+			viewport.add_child(_construction_visualizer)
+	if _structure_renderer != null and _structure_renderer.has_method("initialize"):
+		_structure_renderer.initialize(_world, _camera)
+	if _construction_visualizer != null and _construction_visualizer.has_method("initialize"):
+		_construction_visualizer.initialize(_world, _camera, _structure_renderer)
+
+
+func _refresh_visual_structure_layers() -> void:
+	if _structure_renderer != null and _structure_renderer.has_method("sync_from_world"):
+		_structure_renderer.sync_from_world()
+	if _construction_visualizer != null and _construction_visualizer.has_method("_sync_renderer_from_world"):
+		_construction_visualizer.call("_sync_renderer_from_world")
+
+
+func _ensure_visual_territory_layers() -> void:
+	var viewport: Node = get_node_or_null("WorldViewport")
+	var ui_viewport: Node = get_node_or_null("UI_Viewport")
+	if _realm_view_panel == null and ui_viewport != null:
+		var realm_panel_script: Script = load("res://scripts/visual/RealmViewPanel.gd")
+		if realm_panel_script != null:
+			_realm_view_panel = realm_panel_script.new()
+			_realm_view_panel.name = "RealmViewPanel"
+			ui_viewport.add_child(_realm_view_panel)
+			if _realm_view_panel is Control:
+				(_realm_view_panel as Control).set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
+	if _territory_renderer == null and viewport != null:
+		var territory_renderer_script: Script = load("res://scripts/visual/TerritoryRenderer.gd")
+		if territory_renderer_script != null:
+			_territory_renderer = territory_renderer_script.new()
+			_territory_renderer.name = "TerritoryRenderer"
+			viewport.add_child(_territory_renderer)
+	if _territory_renderer != null and _territory_renderer.has_method("initialize"):
+		_territory_renderer.initialize(_world, _camera, _territory_overlay, _realm_view_panel)
+
+
+func _refresh_visual_territory_layers() -> void:
+	if _territory_renderer != null and _territory_renderer.has_method("sync_from_world"):
+		_territory_renderer.sync_from_world()
+	elif _territory_overlay != null and _territory_overlay.has_method("invalidate_territories"):
+		_territory_overlay.invalidate_territories()
+
+
+func _ensure_mobile_controls() -> void:
+	if _mobile_controls != null and is_instance_valid(_mobile_controls):
+		return
+	if not (OS.has_feature("mobile") or DisplayServer.is_touchscreen_available()):
+		return
+	var script: Script = load("res://scripts/ui/MobileControls.gd")
+	if script == null:
+		return
+	_mobile_controls = script.new()
+	_mobile_controls.name = "MobileControls"
+	add_child(_mobile_controls)
+	if _mobile_controls.has_method("bind"):
+		_mobile_controls.call("bind", self)
+
+
+func _on_ui_layout_edit_toggled(enabled: bool) -> void:
+	if _ui_adjust_manager == null or not is_instance_valid(_ui_adjust_manager):
+		return
+	_ui_adjust_manager.call("set_edit_mode", enabled)
+
+
+func _on_ui_viewport_child_entered(node: Node) -> void:
+	_register_adjustable_node(node)
+
+
+func _register_adjustable_node(node: Node) -> void:
+	if _ui_adjust_manager == null or not is_instance_valid(_ui_adjust_manager):
+		return
+	if node == null or not is_instance_valid(node):
+		return
+	if node is Control:
+		_ui_adjust_manager.call("register_container", node)
+	elif node is CanvasLayer:
+		for c in node.get_children():
+			if c is Control:
+				_ui_adjust_manager.call("register_container", c)
 
 
 func _ensure_debug_panel() -> void:
@@ -648,7 +1021,7 @@ func _configure_simulation_worker_mode() -> void:
 	if not _is_simulation_worker_mode():
 		return
 	_play_chrome_visible = false
-	var muted_nodes: Array[Node] = [_hud, _observer_hud, _focus_inspector, _toolbar, _info_panel, _map_mode_overlay, _creator_debug_menu]
+	var muted_nodes: Array[Node] = [_hud, _observer_hud, _focus_inspector, _toolbar, _info_panel, _map_mode_overlay, _creator_debug_menu, _settings_panel]
 	for node in muted_nodes:
 		if node != null and is_instance_valid(node):
 			node.process_mode = Node.PROCESS_MODE_DISABLED
@@ -744,7 +1117,7 @@ func _job_channel_for_divergence_log(job_type: int) -> String:
 			return "wood"
 		Job.Type.MINE, Job.Type.MINE_WALL:
 			return "stone"
-		Job.Type.FORAGE, Job.Type.HUNT:
+		Job.Type.FORAGE, Job.Type.HUNT, Job.Type.FISH:
 			return "food"
 		Job.Type.TRADE_HAUL:
 			return "trade"
@@ -848,7 +1221,7 @@ func _claim_center_fallback_from_zone_context(
 	return int(st.get("center_region", -1))
 
 
-func _on_job_claimed(job: Job, pawn: Pawn) -> void:
+func _on_job_claimed(job: Job, pawn: HeelKawnian) -> void:
 	# CLAIM-TIME BINDING VALIDATION TARGET
 	# PASS:
 	# - at least one claim resolves center_region >= 0
@@ -1075,9 +1448,7 @@ func _on_job_claimed(job: Job, pawn: Pawn) -> void:
 
 
 func _emit_pawn_divergence_summary_if_needed(tick: int, force_exit: bool = false) -> void:
-	if not OS.is_debug_build():
-		return
-	if not SettlementMemory.VALIDATION_SESSION_ENABLED and not force_exit:
+	if not _pawn_divergence_validation_logs_enabled():
 		return
 	if force_exit:
 		if _pawn_divergence_exit_summary_emitted:
@@ -1516,6 +1887,23 @@ func _process(delta: float) -> void:
 	if _is_simulation_worker_mode():
 		return
 	_update_watch_camera_keyboard_pan(delta)
+	# Frame-time monitor: log every 5 seconds if FPS drops below 50
+	_frame_time_samples += 1
+	_frame_time_accum += delta
+	if _frame_time_accum >= 5.0:
+		var avg_fps: float = float(_frame_time_samples) / _frame_time_accum
+		if avg_fps < 50.0 and OS.is_debug_build():
+			var tick_batch_ms: float = float(TickManager.debug_last_tick_batch_usec) / 1000.0
+			var job_count: int = JobManager.open_count() if JobManager != null else 0
+			print("[PERF] avg_fps=%.0f over %.1fs | tick_batch=%.1fms | pawns=%d jobs=%d settlements=%d proto_sites=%d" % [
+				avg_fps, _frame_time_accum, tick_batch_ms,
+				_pawn_spawner.pawns.size() if _pawn_spawner != null else 0,
+				job_count,
+				SettlementMemory.get_formal_settlement_count() if SettlementMemory != null else 0,
+				SettlementMemory.get_proto_sites().size() if SettlementMemory != null else 0
+			])
+		_frame_time_samples = 0
+		_frame_time_accum = 0.0
 	_meaning_ambient_mood = lerpf(
 		_meaning_ambient_mood, _get_meaning_ambient_mood_target(), minf(1.0, delta * MEANING_AMBIENT_SMOOTH)
 	)
@@ -1545,12 +1933,21 @@ func _process(delta: float) -> void:
 	if now_ms - _ambient_audio_last_update_ms >= AMBIENT_AUDIO_UPDATE_INTERVAL_MS:
 		_ambient_audio_last_update_ms = now_ms
 		_update_ambient_audio(delta)
-	_update_meaning_vignette()
+	# Vignette update disabled
 	_trace_redraw_timer += delta
 	if _trace_redraw_timer >= TRACE_REDRAW_INTERVAL_SEC:
 		_trace_redraw_timer = 0.0
-		if has_node("WorldTrace"):
-			$WorldTrace.queue_redraw()
+		var wt = get_node_or_null("WorldTrace")
+		# Only redraw trace overlay when there are traces visible and the node is in-tree
+		if wt != null and wt is Node:
+			if wt.has_method("traces"):
+				# some engines may not expose property access via has_method; fall back to direct check
+				if wt.traces.size() > 0 and wt.is_visible_in_tree():
+					wt.queue_redraw()
+			else:
+				# conservative fallback: queue redraw only if visible
+				if wt.is_visible_in_tree():
+					wt.queue_redraw()
 
 
 func _watch_pan_axis(negative_key: Key, positive_key: Key) -> float:
@@ -1622,7 +2019,7 @@ func _toggle_avatar_panel() -> void:
 	if _avatar_panel.visible:
 		_avatar_panel.close_panel()
 		return
-	var target: Pawn = _player_pawn
+	var target: HeelKawnian = _player_pawn
 	if target == null or not is_instance_valid(target):
 		target = _selected_pawn
 	if target != null and is_instance_valid(target) and target.data != null:
@@ -1630,6 +2027,155 @@ func _toggle_avatar_panel() -> void:
 	elif OS.is_debug_build():
 		print("[Main] Sprite panel: select a pawn first (click on map)")
 
+
+func _toggle_consciousness_panel() -> void:
+	_ensure_consciousness_panel()
+	if _consciousness_panel == null:
+		return
+	if _consciousness_panel.visible:
+		_consciousness_panel.close_panel()
+		return
+	_consciousness_panel.open_for_player("player")
+
+
+func _ensure_consciousness_panel() -> void:
+	if _consciousness_panel != null and is_instance_valid(_consciousness_panel):
+		return
+	var ui_vp: Node = get_node_or_null("UI_Viewport")
+	var scr = load("res://scripts/ui/PlayerConsciousnessPanel.gd")
+	_consciousness_panel = scr.new() as Node
+	_consciousness_panel.name = "PlayerConsciousnessPanel"
+	if ui_vp != null:
+		ui_vp.add_child(_consciousness_panel)
+	else:
+		add_child(_consciousness_panel)
+
+
+func _toggle_dialogue_panel() -> void:
+	if _selected_pawn == null or not is_instance_valid(_selected_pawn):
+		return
+	_ensure_dialogue_panel()
+	if _dialogue_panel == null:
+		return
+	if _dialogue_panel.visible:
+		_dialogue_panel.close_panel()
+		return
+	var pawn_id: int = int(_selected_pawn.data.id) if _selected_pawn.data != null else -1
+	var pawn_name: String = _selected_pawn.data.display_name if _selected_pawn.data != null and _selected_pawn.data.has("display_name") else "Pawn"
+	_dialogue_panel.open_for_pawn(pawn_id, pawn_name)
+
+func _ensure_dialogue_panel() -> void:
+	if _dialogue_panel != null and is_instance_valid(_dialogue_panel):
+		return
+	var ui_vp: Node = get_node_or_null("UI_Viewport")
+	var scr = load("res://scripts/ui/PawnDialoguePanel.gd")
+	_dialogue_panel = scr.new() as Node
+	_dialogue_panel.name = "PawnDialoguePanel"
+	if ui_vp != null:
+		ui_vp.add_child(_dialogue_panel)
+	else:
+		add_child(_dialogue_panel)
+
+func _toggle_settlement_mind_panel() -> void:
+	if _selected_pawn == null or not is_instance_valid(_selected_pawn):
+		return
+	var d = _selected_pawn.data
+	if d == null:
+		return
+	_ensure_settlement_mind_panel()
+	if _settlement_mind_panel == null:
+		return
+	if _settlement_mind_panel.visible:
+		_settlement_mind_panel.close_panel()
+		return
+	var sm: Node = get_node_or_null("/root/SettlementMemory")
+	if sm == null:
+		return
+	var st_rk: int = WorldMemory._region_key(d.tile_pos.x, d.tile_pos.y) if WorldMemory != null else -1
+	var st_center: int = sm.get_center_region_for_region(st_rk) if sm.has_method("get_center_region_for_region") else -1
+	if st_center < 0:
+		return
+	var st_v: Variant = sm.get_formal_settlement_at_region(st_rk)
+	if st_v == null or not (st_v is Dictionary):
+		return
+	var st_dict: Dictionary = st_v as Dictionary
+	var center_tile: Vector2i = _settlement_center_tile_for_dict(st_dict)
+	if sm.has_method("describe_infrastructure_formal_gate"):
+		var gate: Dictionary = sm.describe_infrastructure_formal_gate(st_dict, center_tile)
+		if not bool(gate.get("allowed", false)):
+			return
+	_settlement_mind_panel.open_for_settlement(st_center)
+
+func _toggle_country_view_mode() -> void:
+	_country_view_mode = not _country_view_mode
+	if _country_view_mode:
+		print("[Main] Country View Mode: ON - Click on map to view settlement details")
+	else:
+		print("[Main] Country View Mode: OFF")
+		if _settlement_mind_panel != null and is_instance_valid(_settlement_mind_panel):
+			_settlement_mind_panel.close_panel()
+
+func _handle_country_view_click(tile: Vector2i) -> void:
+	if not _country_view_mode:
+		return
+	if SettlementMemory == null:
+		return
+	var rk: int = WorldMemory._region_key(tile.x, tile.y) if WorldMemory != null else -1
+	if rk < 0:
+		return
+	# Try formal settlements first, then proto sites
+	var st: Variant = SettlementMemory.get_formal_settlement_at_region(rk)
+	if st == null:
+		st = SettlementMemory.get_settlement_at_region(rk)
+	if st == null or not (st is Dictionary):
+		# Check if this region belongs to any settlement's regions array
+		for s in SettlementMemory.settlements:
+			if s is Dictionary:
+				var regions: Variant = (s as Dictionary).get("regions", null)
+				if regions is PackedInt32Array:
+					for i in range((regions as PackedInt32Array).size()):
+						if (regions as PackedInt32Array)[i] == rk:
+							st = s
+							break
+				if st != null:
+					break
+	if st == null or not (st is Dictionary):
+		return
+	var st_dict: Dictionary = st as Dictionary
+	if not bool(st_dict.get("is_formal_settlement", false)):
+		return
+	var center_tile: Vector2i = _settlement_center_tile_for_dict(st_dict)
+	if SettlementMemory.has_method("describe_infrastructure_formal_gate"):
+		var gate: Dictionary = SettlementMemory.describe_infrastructure_formal_gate(st_dict, center_tile)
+		if not bool(gate.get("allowed", false)):
+			return
+	var center_rk: int = int(st_dict.get("center_region", -1))
+	if center_rk < 0:
+		return
+	_ensure_settlement_mind_panel()
+	if _settlement_mind_panel != null and is_instance_valid(_settlement_mind_panel):
+		_settlement_mind_panel.open_for_settlement(center_rk)
+
+func _settlement_center_tile_for_dict(st: Dictionary) -> Vector2i:
+	var center_rk: int = int(st.get("center_region", -1))
+	if center_rk < 0:
+		return Vector2i(-1, -1)
+	var rx: int = center_rk & 0xFFFF
+	var ry: int = (center_rk >> 16) & 0xFFFF
+	return Vector2i(rx * 16 + 8, ry * 16 + 8)
+
+
+func _ensure_settlement_mind_panel() -> void:
+	if _settlement_mind_panel != null and is_instance_valid(_settlement_mind_panel):
+		return
+	var ui_vp: Node = get_node_or_null("UI_Viewport")
+	var scr = load("res://scripts/ui/SettlementMindPanel.gd")
+	_settlement_mind_panel = scr.new() as Node
+	_settlement_mind_panel.name = "SettlementMindPanel"
+	if ui_vp != null:
+		ui_vp.add_child(_settlement_mind_panel)
+	else:
+		add_child(_settlement_mind_panel)
 
 func _ensure_incarnation_picker() -> void:
 	if _incarnation_picker != null and is_instance_valid(_incarnation_picker):
@@ -1671,7 +2217,7 @@ func _incarnation_candidates_snapshot() -> Array:
 	for p in _pawn_spawner.pawns:
 		if p == null or not is_instance_valid(p) or p.data == null:
 			continue
-		var d: PawnData = p.data
+		var d: HeelKawnianData = p.data
 		var rk: int = _WM._region_key(d.tile_pos.x, d.tile_pos.y)
 		var center_region: int = SettlementMemory.get_center_region_for_region(rk)
 		var settlement_state: String = SettlementMemory.get_state_at_region(center_region if center_region >= 0 else rk)
@@ -1719,7 +2265,7 @@ func _incarnation_candidates_snapshot() -> Array:
 	return out
 
 
-func _incarnation_candidate_priority(d: PawnData, life_stage: String, settlement_state: String, region_reputation: int) -> int:
+func _incarnation_candidate_priority(d: HeelKawnianData, life_stage: String, settlement_state: String, region_reputation: int) -> int:
 	var score: int = 0
 	match life_stage:
 		"elder":
@@ -1746,7 +2292,7 @@ func _incarnation_candidate_priority(d: PawnData, life_stage: String, settlement
 		_:
 			score += 0
 	score += clampi(region_reputation, -3, 3) * 8
-	if int(d.current_profession) != PawnData.Profession.NONE:
+	if int(d.current_profession) != HeelKawnianData.Profession.NONE:
 		score += 6
 	if int(d.children_count) > 0:
 		score += 6
@@ -1762,7 +2308,7 @@ func _incarnation_candidate_reason(life_stage: String, settlement_state: String,
 		parts.append(settlement_state)
 	var rep: String = "rep %+d" % region_reputation
 	parts.append(rep)
-	if profession != PawnData.Profession.NONE:
+	if profession != HeelKawnianData.Profession.NONE:
 		parts.append("profession-tied")
 	if children_count > 0:
 		parts.append("has-children")
@@ -1775,7 +2321,7 @@ func _on_incarnation_entry_confirmed(pawn_id: int) -> void:
 	if pawn_id < 0:
 		request_spectator_return("picker_cancel")
 		return
-	var pawn: Pawn = _find_pawn_by_id(pawn_id)
+	var pawn: HeelKawnian = _find_pawn_by_id(pawn_id)
 	if pawn == null:
 		if OS.is_debug_build():
 			print("[Main] Incarnation picker: pawn %d not found" % pawn_id)
@@ -1787,6 +2333,8 @@ func _on_incarnation_entry_confirmed(pawn_id: int) -> void:
 	PlayerIntentQueue.request_incarnation_entry("picker_confirm", {"pawn_id": pawn_id})
 	if _incarnation_picker != null and is_instance_valid(_incarnation_picker):
 		_incarnation_picker.call("close_picker")
+	if IncarnationManager != null:
+		IncarnationManager.on_player_incarnated("player", pawn_id)
 
 
 func _on_incarnation_picker_closed() -> void:
@@ -1798,11 +2346,19 @@ func _sync_player_context_ui() -> void:
 		_info_panel.call("set_player_context", get_player_mode_label(), get_player_pawn_id(), _incarnation_picker != null and is_instance_valid(_incarnation_picker) and _incarnation_picker.visible)
 
 
+func _update_hud_mode_badge() -> void:
+	if _hud != null and is_instance_valid(_hud) and _hud.has_method("set_player_mode_badge"):
+		var rank: String = _get_player_authority_rank() if _player_mode == PlayerMode.INCARNATED else ""
+		_hud.set_player_mode_badge(get_player_mode_label(), rank)
+
+
 func _set_player_mode(mode: int) -> void:
 	if _player_mode == mode:
 		return
 	_player_mode = mode
 	_sync_player_context_ui()
+	_update_hud_mode_badge()
+	_update_ui_for_player_mode()
 	if OS.is_debug_build():
 		print("[Main] Player mode: %s" % get_player_mode_label())
 
@@ -1811,12 +2367,56 @@ func get_player_mode_label() -> String:
 	match _player_mode:
 		PlayerMode.INCARNATED:
 			return "INCARNATED"
+		PlayerMode.OBSERVER:
+			return "OBSERVER"
 		_:
-			return "SPECTATOR"
+			return "WATCH"
 
 
 func is_player_incarnated() -> bool:
 	return _player_mode == PlayerMode.INCARNATED
+
+
+func is_player_observer() -> bool:
+	return _player_mode == PlayerMode.OBSERVER
+
+
+func _is_watch_mode() -> bool:
+	return _player_mode == PlayerMode.SPECTATOR
+
+
+## Ctrl+G: toggle between SPECTATOR and OBSERVER mode.
+func _toggle_observer_mode() -> void:
+	if _player_mode == PlayerMode.OBSERVER:
+		_set_player_mode(PlayerMode.SPECTATOR)
+		_player_pawn = null
+		_set_selected_pawn(null)
+		if OS.is_debug_build():
+			print("[Main] Observer mode OFF — returning to spectator")
+	else:
+		if _player_mode == PlayerMode.INCARNATED:
+			if IncarnationManager != null:
+				IncarnationManager.on_player_returned("player")
+			_player_pawn = null
+			_set_selected_pawn(null)
+		_set_player_mode(PlayerMode.OBSERVER)
+		_player_pawn = null
+		if OS.is_debug_build():
+			print("[Main] Observer mode ON — full command authority")
+
+
+## Ctrl+T: toggle between SPECTATOR and INCARNATED mode.
+func _toggle_incarnation_mode() -> void:
+	if _player_mode == PlayerMode.INCARNATED:
+		if IncarnationManager != null:
+			IncarnationManager.on_player_returned("player")
+		_set_player_mode(PlayerMode.SPECTATOR)
+		_player_pawn = null
+		_set_selected_pawn(null)
+		if OS.is_debug_build():
+			print("[Main] Incarnation released — returning to spectator")
+	else:
+		_open_incarnation_picker()
 
 
 func request_incarnation_entry(note: String = "manual_entry", payload: Dictionary = {}) -> bool:
@@ -1824,15 +2424,84 @@ func request_incarnation_entry(note: String = "manual_entry", payload: Dictionar
 	return _incarnation_picker != null and is_instance_valid(_incarnation_picker) and bool(_incarnation_picker.visible)
 
 
+## Can the player command a specific pawn?
+## Observer mode = yes. Watch/Sprite modes = no.
+func _can_command_pawn(target: HeelKawnian) -> bool:
+	if target == null or not is_instance_valid(target) or target.data == null:
+		return false
+	return _player_mode == PlayerMode.OBSERVER
+
+
+## Get the player's authority rank label for HUD display.
+func _get_player_authority_rank() -> String:
+	if _player_mode != PlayerMode.INCARNATED:
+		return ""
+	if _player_pawn == null or not is_instance_valid(_player_pawn) or _player_pawn.data == null:
+		return ""
+	if FactionManager == null or not is_instance_valid(FactionManager):
+		return "HeelKawnian"
+	var pid: int = _player_pawn.data.id
+	var mil: float = FactionManager.get_authority_level(pid, FactionManager.AuthorityContext.MILITARY)
+	var civ: float = FactionManager.get_authority_level(pid, FactionManager.AuthorityContext.CIVIL)
+	var high_contexts: int = 0
+	if mil >= 0.5:
+		high_contexts += 1
+	if civ >= 0.5:
+		high_contexts += 1
+	if high_contexts >= 2:
+		return "Ruler"
+	if mil >= 0.3:
+		return "Captain"
+	if civ >= 0.3:
+		return "Elder"
+	return "HeelKawnian"
+
+
 func request_spectator_return(note: String = "manual_return", payload: Dictionary = {}) -> bool:
 	var ok: bool = PlayerIntentQueue.request_spectator_return(note, payload)
 	if _incarnation_picker != null and is_instance_valid(_incarnation_picker):
 		_incarnation_picker.call("close_picker")
+	if _player_mode == PlayerMode.INCARNATED and IncarnationManager != null:
+		IncarnationManager.on_player_returned("player")
 	_set_selected_pawn(null)
 	if _player_pawn == null or not is_instance_valid(_player_pawn) or _player_pawn.data == null:
 		_player_pawn = _first_live_pawn()
 	_set_player_mode(PlayerMode.SPECTATOR)
+	_update_ui_for_player_mode()
 	return ok
+
+
+func _update_ui_for_player_mode() -> void:
+	# Show survival UI only when incarnated (playing as a pawn)
+	# Hide in spectator and observer modes (watching/commanding from above)
+	var is_incarnated: bool = _player_mode == PlayerMode.INCARNATED
+
+	# Hide/show main HUD elements based on mode
+	if _hud != null:
+		_hud.visible = not is_incarnated
+
+	if _observer_hud != null:
+		_observer_hud.visible = not is_incarnated
+
+	if _minimap != null:
+		_minimap.visible = not is_incarnated
+
+	# Hide/show survival UI (SurvivalHUD, PlayerInventory) based on mode
+	var survival_hud: Node = get_node_or_null("UI_Viewport/SurvivalHUD")
+	if survival_hud != null:
+		survival_hud.visible = is_incarnated
+
+	var inventory_ui: Node = get_node_or_null("UI_Viewport/PlayerInventory")
+	if inventory_ui != null:
+		inventory_ui.visible = is_incarnated
+
+	# Show minimal incarnated UI
+	if is_incarnated:
+		print("[Main] Incarnated mode: Survival UI visible. You experience needs, hunger, thirst through your pawn.")
+	elif _player_mode == PlayerMode.OBSERVER:
+		print("[Main] Observer mode: Full command UI. You command all pawns from above.")
+	else:
+		print("[Main] Watch mode: world runs fully autonomous; you observe without commanding.")
 
 
 func _reset_player_intent_observer_routing() -> void:
@@ -1894,8 +2563,30 @@ func _bootstrap_colony() -> void:
 		return
 	WorldMeaning.recompute()
 	WorldPersistence.recompute()
-	_place_stockpile(main_component)
+	# Initialize ecology system for the world
+	if EcologySystem != null and _world != null:
+		EcologySystem.initialize_for_world(_world)
+	# SEEDED WORLD: Pre-placed stockpile, supplies, fire pits, and beds
+	# bootstrap settlement formation. Without these, the formalization gate
+	# (3+ guild pawns + 300 ticks stability + hearth OR infrastructure)
+	# fails because no construction jobs ever complete.
+	# DIRECT_FORAGING handles food — pawns eat berries on the spot.
+	# DiscoveryGate as static utility (no longer an autoload)
+	DiscoveryGate.init()
+	# Place stockpile + supplies so settlement formation is unblocked
+	# ORGANIC_CIVILIZATION: skip seeded bootstrap; let piles form from repeated pawn activity
+	if not ORGANIC_CIVILIZATION_ENABLED:
+		_place_stockpile(main_component)
+		_seed_starting_supplies()
+		_seed_initial_fire_pits(main_component)
+	# Wizard gives them some resilience at boot
 	_pawn_spawner.spawn_starters(_world, main_component)
+	# Apply starting state effects after pawns are spawned
+	_apply_start_state_effects()
+	# FogOfDiscovery: pawns discover tiles naturally as they walk.
+	# No pre-discovered area — the world is truly dormant at boot.
+	if FogOfDiscovery != null:
+		FogOfDiscovery.set_world(_world)
 	_player_pawn = _first_live_pawn()
 	_set_selected_pawn(null)
 	_set_player_mode(PlayerMode.SPECTATOR)
@@ -1905,36 +2596,105 @@ func _bootstrap_colony() -> void:
 		CulturalMemory.recompute(_world)
 		SettlementMemory.recompute(_world)
 		_ensure_validation_session_seed_stockpile_overlaps_settlement()
-		MythMemory.recompute(_world)
-		SacredMemory.sync_permanent_ruins_from_settlements()
-		FactionRegistry.sync_from_settlements()
+		MemoryManager.get_myth_memory().recompute(_world)
+		MemoryManager.get_sacred_memory().sync_permanent_ruins_from_settlements()
+		if FactionManager != null and is_instance_valid(FactionManager):
+			FactionManager.get_faction_registry().sync_from_settlements()
 		_run_heavy_refresh_once_per_tick(func() -> void:
 			if is_instance_valid(_world):
 				_world.refresh_pawn_historic_path_weights()
 		)
-		SettlementPlanner.plan(_world, self, true)
-		TradePlanner.plan(_world, self, true)
-		RoadMemory.flush_dirty_tiles(_world)
+		SettlementManager.plan(_world, self, true)
+		EconomyManager.plan_trade_routes(_world, self, true)
+		MemoryManager.flush_dirty_tiles(_world)
 		_sync_pawn_inherited_cultural_reputation()
 	# Spawn animals and register spawner with world for breeding
 	_animal_spawner.spawn_initial(_world)
 	_world.set_meta("animal_spawner", _animal_spawner)
 	Main._world_stabilization_until_tick = GameManager.tick_count + WORLD_STABILIZATION_TICKS
-	_seed_jobs_from_world()
+	# DORMANT WORLD: No pre-discovered area, so no harvest jobs at boot.
+	# Pawns discover tiles as they walk. Harvest jobs are posted periodically
+	# for newly discovered tiles via _seed_jobs_for_discovered_area in the tick loop.
+	_seed_construction_jobs()
 	# Seed initial tunneling toward sealed ore before the first logical tick.
-	_react_to_mining_progress()
+	# Guard: only run if mining-related jobs exist or ore is discoverable.
+	if JobManager != null and JobManager.has_method("open_count") and JobManager.open_count() > 0:
+		_react_to_mining_progress()
 	if _hud != null:
 		_hud.bind(_world, _pawn_spawner)
 	if _chronicle_ledger != null:
 		_chronicle_ledger.bind(_pawn_spawner)
+	if _chronicle_book != null:
+		_chronicle_book.bind(_pawn_spawner)
+	MemoryManager.footpath_bind_context(_world, _pawn_spawner)
+	if BuildingUsageTracker != null and BuildingUsageTracker.has_method("bind_context"):
+		BuildingUsageTracker.bind_context(_world, _pawn_spawner)
+	# SnowAccumulation and TimeLapseRecorder removed during autoload consolidation
 	_last_generation_tick = GameManager.tick_count
-	RemnantMemory.clear()
-	AgeMemory.clear()
+	MemoryManager.get_remnant_memory().clear()
+	MemoryManager.get_age_memory().clear()
+	if DiscoveryGate != null:
+		DiscoveryGate.clear()
+	if FogOfDiscovery != null:
+		FogOfDiscovery.clear()
 	if is_instance_valid(_world):
-		RemnantMemory.seed_births_from_current_world(_world)
-		IntentMemory.recompute(_world)
+		MemoryManager.seed_births_from_current_world(_world)
+		MemoryManager.recompute_intent(_world)
 	# Defer only visual refresh; causal job setup stays before the first tick.
 	call_deferred("_bootstrap_heavy_phase2")
+
+
+## Apply starting state effects to pawns and world.
+func _apply_start_state_effects() -> void:
+	if GameManager == null:
+		return
+	var state: int = GameManager.get_start_state()
+	var pawns: Array = PawnAccess.find_alive_pawns()
+	match state:
+		GameManager.StartState.NAKED:
+			# Single pawn, no tools, no food, no shelter. Pure survival.
+			# Remove excess pawns, keep only one
+			for i in range(1, pawns.size()):
+				var p = pawns[i]
+				if p != null and is_instance_valid(p):
+					p.queue_free()
+			if pawns.size() > 0 and pawns[0] != null and pawns[0].data != null:
+				pawns[0].data.carrying = -1
+				pawns[0].data.carrying_qty = 0
+				pawns[0].data.health = 80.0  # Start injured
+				pawns[0].data.hunger = 30.0  # Start hungry
+				pawns[0].data.thirst = 50.0
+			# Also clear stockpile
+			_tear_down_all_zones()
+			if WorldMemory != null:
+				WorldMemory.record_event({
+					"kind": WorldMemory.Kind.LIFE_EVENT,
+					"tick": GameManager.tick_count,
+					"start_state": "naked",
+				})
+		GameManager.StartState.PIONEER:
+			# 3-5 pawns, basic tools, some food. Standard start.
+			WorldMemory.record_event({
+				"kind": WorldMemory.Kind.LIFE_EVENT,
+				"tick": GameManager.tick_count,
+				"start_state": "pioneer",
+			})
+		GameManager.StartState.ESTABLISHED:
+			# Larger group, tools, shelter, stockpile already placed.
+			# Also give each pawn extra starting skills
+			for p in pawns:
+				if p != null and is_instance_valid(p) and p.data != null:
+					p.data.max_health = 120.0
+					p.data.health = 120.0
+					p.data.hunger = 80.0
+			WorldMemory.record_event({
+				"kind": WorldMemory.Kind.LIFE_EVENT,
+				"tick": GameManager.tick_count,
+				"start_state": "established",
+			})
+		GameManager.StartState.LEGACY:
+			# Already loaded from save, nothing to do
+			pass
 
 
 ## Heavy bootstrap phase 2: visual-only terrain tint refresh.
@@ -1962,13 +2722,17 @@ func _place_stockpile(main_component: int) -> void:
 	var center := Vector2i(int(WorldData.WIDTH / 2.0), int(WorldData.HEIGHT / 2.0))
 	var tile: Vector2i = _world.pathfinder.find_tile_in_component_near(main_component, center)
 	if tile.x < 0:
-		push_error("[Main] Could not find a tile on the main component to place the stockpile.")
+		push_warning("[Main] Could not find tile near center for stockpile - searching entire component...")
+		tile = _find_any_tile_in_component(main_component)
+	if tile.x < 0:
+		push_error("[Main] Could not find ANY tile on the main component to place the stockpile.")
 		return
 	var seed_rect: Rect2i = _fit_seed_stockpile_rect(tile, main_component, 3, 3)
 	var sp: Stockpile = STOCKPILE_SCENE.instantiate()
 	sp.set_filter(Stockpile.Filter.ALL)
 	sp.set_rect_tiles(seed_rect)
 	sp.position = _world.tile_to_world(seed_rect.position)
+	sp.settlement_id = 0  # Belongs to the first settlement
 	add_child(sp)
 	_world.stockpile = sp
 	StockpileManager.register(sp)
@@ -1977,6 +2741,93 @@ func _place_stockpile(main_component: int) -> void:
 				"[Main] Seed stockpile placed at %s (%dx%d, ALL)" %
 				[seed_rect.position, seed_rect.size.x, seed_rect.size.y]
 		)
+
+
+func _find_any_tile_in_component(comp_id: int) -> Vector2i:
+	# Fallback: find any passable tile in the given pathfinder component
+	if _world == null or _world.pathfinder == null:
+		return Vector2i(-1, -1)
+	var pf = _world.pathfinder
+	for tx in range(WorldData.WIDTH):
+		for ty in range(WorldData.HEIGHT):
+			var t = Vector2i(tx, ty)
+			if pf.component_of(t) == comp_id and Biome.is_passable(t):
+				return t
+	return Vector2i(-1, -1)
+
+
+## Seed the stockpile with starting supplies so pawns don't starve or freeze
+## on day 1. Gives them enough food, wood, and stone to survive and build.
+func _seed_starting_supplies() -> void:
+	if _world == null or _world.stockpile == null:
+		return
+	var sp: Stockpile = _world.stockpile
+	# Starting supplies: enough for 20 pawns to survive the first days
+	# Food: berries + meat for ~500 ticks of 20 pawns
+	sp.add_item(Item.Type.BERRY, 40)
+	sp.add_item(Item.Type.MEAT, 20)
+	# Building materials: enough for initial shelters
+	sp.add_item(Item.Type.WOOD, 30)
+	sp.add_item(Item.Type.STONE, 20)
+	# Basic tools
+	sp.add_item(Item.Type.FLINT, 10)
+	sp.add_item(Item.Type.STICK, 15)
+
+
+## Place fire pits near the stockpile so pawns have warmth from tick 1.
+## Also place beds so pawns have shelter from the start.
+func _seed_initial_fire_pits(main_component: int) -> void:
+	if _world == null or _world.data == null or _world.pathfinder == null:
+		return
+	if _world.stockpile == null:
+		return
+	var center: Vector2i = _world.stockpile.rect.position
+	# Place 5 fire pits near the stockpile so all pioneers have warmth
+	var placed: int = 0
+	for r in range(1, 10):
+		for dx in range(-r, r + 1):
+			for dy in range(-r, r + 1):
+				if abs(dx) != r and abs(dy) != r:
+					continue
+				if placed >= 5:
+					break
+				var t: Vector2i = center + Vector2i(dx, dy)
+				if not _world.data.in_bounds(t.x, t.y):
+					continue
+				if not _world.pathfinder.is_passable(t):
+					continue
+				var feat: int = int(_world.data.get_feature(t.x, t.y))
+				if feat != TileFeature.Type.NONE and feat != TileFeature.Type.TREE:
+					continue
+				_world.data.features[_world.data.index(t.x, t.y)] = TileFeature.Type.FIRE_PIT
+				placed += 1
+			if placed >= 5:
+				break
+		if placed >= 5:
+			break
+	# Place 10 beds near the stockpile so pawns have shelter
+	placed = 0
+	for r in range(1, 8):
+		for dx in range(-r, r + 1):
+			for dy in range(-r, r + 1):
+				if abs(dx) != r and abs(dy) != r:
+					continue
+				if placed >= 10:
+					break
+				var t: Vector2i = center + Vector2i(dx, dy)
+				if not _world.data.in_bounds(t.x, t.y):
+					continue
+				if not _world.pathfinder.is_passable(t):
+					continue
+				var feat: int = int(_world.data.get_feature(t.x, t.y))
+				if feat != TileFeature.Type.NONE and feat != TileFeature.Type.TREE:
+					continue
+				_world.data.features[_world.data.index(t.x, t.y)] = TileFeature.Type.BED
+				placed += 1
+			if placed >= 10:
+				break
+		if placed >= 10:
+			break
 
 
 ## Clamp a desired-size seed stockpile rectangle so it stays on the main
@@ -2101,21 +2952,111 @@ func _on_world_tick(tick_number: int) -> void:
 	_on_game_tick(tick_number)
 
 
+const MAIN_FAST_MAINT_INTERVAL_TICKS: int = 10
+const MAIN_MEDIUM_MAINT_INTERVAL_TICKS: int = 30
+const MAIN_SLOW_MAINT_INTERVAL_TICKS: int = 120
+const MAIN_DAILY_MAINT_INTERVAL_TICKS: int = 600
+
+
+func _is_main_lane_tick(tick: int, interval: int, salt: int = 0) -> bool:
+	if interval <= 1:
+		return true
+	return posmod(tick + salt, interval) == 0
+
+
+## ---------------------------------------------------------------------------
+## WORLD-TIME CADENCE GATES (HK-SETTLE-P1)
+##
+## Development lanes (settlement planner / heavy planner / construction seed /
+## rebirth recompute) used to be gated by `_is_main_lane_tick(tick, interval,
+## speed_multiplied)`. Each completed compat tick advances LEGACY_CORE committed
+## world-time by exactly one canonical quantum (0.05 s at every speed, batch
+## factor 1; see TickManager.canonical_seconds_per_transaction), so a *tick*
+## gate whose interval grows with speed fires ~50x less often per unit of
+## APPLIED world time at 200x — the "calendar advances, world does not develop"
+## suppression. These gates instead fire on SimulationClock COMMITTED world
+## time, which only advances when a full transaction has causally applied and
+## which self-spaces under CPU load. Phase salts are preserved so lanes keep
+## their staggered cadence.
+## ---------------------------------------------------------------------------
+## key -> next committed world-time (seconds) the lane is due to fire.
+var _wt_cadence_next: Dictionary = {}
+## Last committed world-time observed across lane gates (detect clock reset).
+var _wt_cadence_last_committed: float = -1.0
+
+## Canonical world-time quantum committed per completed compat tick (batch-aware).
+func _world_tick_seconds() -> float:
+	if TickManager != null and TickManager.has_method("canonical_seconds_per_transaction"):
+		return float(TickManager.canonical_seconds_per_transaction())
+	return 0.05
+
+func _committed_world_time_seconds() -> float:
+	if SimulationClock == null:
+		return 0.0
+	if not SimulationClock.has_method("get_committed_world_time_seconds"):
+		return 0.0
+	return float(SimulationClock.get_committed_world_time_seconds())
+
+## World-time lane gate: fires once per `interval_ticks` of APPLIED committed
+## world-time (salt preserved from `_is_main_lane_tick`). Snaps forward past the
+## committed frontier on save-load / large stalls so the lane never bursts (it
+## resumes at the current cadence instead of replaying missed intervals).
+func _world_time_lane_due(lane_key: String, interval_ticks: int, salt_ticks: int = 0) -> bool:
+	if interval_ticks <= 1:
+		return true
+	var committed: float = _committed_world_time_seconds()
+	if committed < _wt_cadence_last_committed:
+		_wt_cadence_next.clear()
+	_wt_cadence_last_committed = committed
+	if not _wt_cadence_next.has(lane_key):
+		var initial_phase_ticks: int = posmod(-salt_ticks, interval_ticks)
+		_wt_cadence_next[lane_key] = float(initial_phase_ticks) * _world_tick_seconds()
+	var next_due: float = float(_wt_cadence_next[lane_key])
+	var interval_world: float = float(interval_ticks) * _world_tick_seconds()
+	if committed < next_due:
+		return false
+	if committed >= next_due + interval_world:
+		_wt_cadence_next[lane_key] = committed + interval_world
+	else:
+		_wt_cadence_next[lane_key] = next_due + interval_world
+	return true
+
+
+func _tick_budget_exceeded(start_usec: int) -> bool:
+	if TickBudgetManager == null:
+		return false
+	return TickBudgetManager.should_yield(start_usec)
+
 func _on_game_tick(tick: int) -> void:
 	if CrashTrap.trace_enabled and tick == 1:
 		CrashTrap.log_tick_event("Main._on_game_tick", "tick=%d" % tick)
 	if _is_simulation_worker_mode() and GameManager != null and GameManager.is_tick_benchmark_enabled():
 		return
+
+	# Playtest: log camera movement every 10 ticks
+	if _playtest_recorder_ref != null and _camera != null and tick - _playtest_last_cam_tick >= 10:
+		_playtest_last_cam_tick = tick
+		_playtest_recorder_ref.call("record_camera_movement", _camera.position, _camera.zoom.x)
+
 	var section_us: Dictionary = {}
 	var t0: int = Time.get_ticks_usec()
+	var tick_budget_start_usec: int = t0
 	_process_player_intent_dispatch_tick()
 	section_us["intent_dispatch"] = Time.get_ticks_usec() - t0
 	# Phase 4: Update meaning ambiance controller for player-readable meaning refinement
 	if is_instance_valid(MeaningAmbianceController):
 		MeaningAmbianceController._tick()
 	if _player_input != null and _player_mode == PlayerMode.INCARNATED:
-		if not is_instance_valid(_player_pawn):
-			_ensure_player_pawn_assigned()
+		var _player_pawn_death_detected: bool = false
+		if is_instance_valid(_player_pawn) and _player_pawn.data != null and bool(_player_pawn.data.is_dead):
+			_player_pawn_death_detected = true
+		if not is_instance_valid(_player_pawn) or _player_pawn_death_detected:
+			if _player_pawn_death_detected and IncarnationManager != null:
+				var _pid: int = int(_player_pawn.data.id)
+				IncarnationManager.on_player_pawn_died(_pid, "combat_or_age")
+			_set_player_mode(PlayerMode.SPECTATOR)
+			_player_pawn = null
+			_set_selected_pawn(null)
 		if is_instance_valid(_player_pawn):
 			_player_input.process_next_tick(_player_pawn)
 			_player_action_state = _player_input.get_last_action_state()
@@ -2123,39 +3064,200 @@ func _on_game_tick(tick: int) -> void:
 			_player_action_state = "no_pawn"
 	elif _player_mode != PlayerMode.INCARNATED:
 		_player_action_state = "spectator"
+	# Refresh HUD mode badge every 200 ticks (authority rank can change)
+	if tick % 200 == 0 and _player_mode == PlayerMode.INCARNATED:
+		_update_hud_mode_badge()
 	# First tick of post-stab window: (re)post HUNT for static wildlife skipped during [member _world_stabilization_until_tick] seed; deterministic order.
 	if Main._world_stabilization_until_tick >= 0 and tick == Main._world_stabilization_until_tick:
 		_post_wildlife_hunt_jobs_after_stabilization()
 	if (
 			_animal_spawner != null
-			and (int(tick) + ANIMAL_POPULATION_PHASE_TICKS) % AnimalSpawner.POPULATION_CHECK_TICKS == 0
+			and _is_main_lane_tick(int(tick), AnimalSpawner.POPULATION_CHECK_TICKS, ANIMAL_POPULATION_PHASE_TICKS)
 	):
 		t0 = Time.get_ticks_usec()
 		_animal_spawner.update_population_dynamics(_world)
 		section_us["animal_population"] = Time.get_ticks_usec() - t0
+	# DORMANT WORLD: FogOfDiscovery posts jobs as pawns discover tiles (no visual refresh needed)
 	# Regrowth + ambient are display/maintenance layers; they should not run
 	# every sim tick in normal mode or high speeds will hitch.
-	var regrowth_interval: int = _high_speed_interval(6, 8, 12)
-	if tick % regrowth_interval == 0:
+	# AGGRESSIVE OPTIMIZATION: Even longer intervals for smooth FPS
+	var regrowth_interval: int = _high_speed_interval(8, 30, 80)  # Was (6, 20, 60) - now 80 ticks at 100x
+	if _is_main_lane_tick(tick, regrowth_interval, 3):
 		t0 = Time.get_ticks_usec()
 		_process_regrowth(tick)
 		section_us["regrowth"] = Time.get_ticks_usec() - t0
-	var ambient_interval: int = _high_speed_interval(2, 4, 8)
-	if tick % ambient_interval == 0:
+	var ambient_interval: int = _high_speed_interval(3, 12, 50)  # Was (2, 8, 40) - now 50 ticks at 100x
+	if _is_main_lane_tick(tick, ambient_interval, 13):
 		t0 = Time.get_ticks_usec()
 		_update_ambient_target()
 		section_us["ambient_target"] = Time.get_ticks_usec() - t0
+	# WorldEventSeedManager lazy-loaded via EventManager (no longer autoloaded)
+	var _event_interval: int = 100
+	var _ev_speed: float = GameManager.game_speed if GameManager != null else 1.0
+	if _ev_speed >= 200.0: _event_interval = 2000
+	elif _ev_speed >= 100.0: _event_interval = 1000
+	elif _ev_speed >= 26.0: _event_interval = 400
+	if tick % _event_interval == 0 and EventManager != null:
+		var sm: Node = EventManager.get_world_event_seed_manager()
+		if sm != null and sm.has_method("advance_all"):
+			var seed_events: Array = sm.advance_all(tick)
+			if not seed_events.is_empty() and WorldEvents != null:
+				for evt in seed_events:
+					if evt is Dictionary:
+						WorldEvents.record_pawn_action(str(evt.get("type", "seed_event")), -1)
 	# Post dynamic hunt jobs less aggressively than harvest loops.
-	var hunt_post_interval: int = _high_speed_interval(30, 60, 120)
+	var hunt_post_interval: int = _high_speed_interval(40, 150, 500)  # Was (30, 120, 400) - now 500 ticks at 100x
 	var hunt_phase_offset: int = maxi(1, hunt_post_interval / 2)
 	if (
-			(tick + hunt_phase_offset) % hunt_post_interval == 0
+			_is_main_lane_tick(tick, hunt_post_interval, hunt_phase_offset)
 			and Main._world_stabilization_until_tick >= 0
 			and tick >= Main._world_stabilization_until_tick
 	):
 		t0 = Time.get_ticks_usec()
 		_post_hunting_jobs_for_animals()
 		section_us["hunt_post"] = Time.get_ticks_usec() - t0
+
+	# Settlement construction seeder: post build/cook/plant jobs based on
+	# what each settlement actually needs (beds, walls, hearths, farms, etc.)
+	if _world_time_lane_due("constr_seed", CONSTRUCTION_JOB_SEED_INTERVAL_TICKS, 11):
+		t0 = Time.get_ticks_usec()
+		_seed_construction_jobs(tick_budget_start_usec)
+		section_us["construction_seed"] = Time.get_ticks_usec() - t0
+		if _tick_budget_exceeded(tick_budget_start_usec):
+			return
+
+	# DORMANT WORLD: Periodically post harvest jobs for newly discovered tiles.
+	# Pawns discover tiles as they walk; this seeds FORAGE/CHOP/MINE/HUNT/FISH
+	# jobs for those tiles so other pawns can claim them.
+	if _is_main_lane_tick(tick, 200, 17):
+		_seed_jobs_for_discovered_area()
+		if JobManager != null and _world != null:
+			JobManager.prune_stale_open_jobs(_world, 200)
+
+	# Migrant arrivals: every 5000 ticks, a new HeelKawnian may arrive from the wilderness.
+	# Population grows from without. Rate depends on existing population.
+	if _is_main_lane_tick(tick, 5000, 31):
+		_maybe_spawn_migrant()
+
+	# Flush deferred pathfinder component computation (batched from sync_tile_from_data)
+	if _world != null and _world.pathfinder != null and _world.data != null:
+		t0 = Time.get_ticks_usec()
+		if _world.pathfinder.flush_component_dirty(_world.data):
+			section_us["pf_components"] = Time.get_ticks_usec() - t0
+
+	# Flood events: rain near rivers deposits flood silt; dry weather fades it.
+	if _is_main_lane_tick(tick, 200, 19):
+		_tick_flood_events(tick)
+	# Ecology: process pending events (wildfires, droughts, floods)
+	if EcologySystem != null and _is_main_lane_tick(tick, 500, 41):
+		var eco_events: Array = EcologySystem.get_pending_events()
+		for evt in eco_events:
+			if evt.get("type") == "wildfire":
+				ChronicleLog.append_entry(
+						tick,
+						"world",
+						"A wildfire rages across the wilderness, %d fires burning." % int(evt.get("total_active", 0)),
+						PackedStringArray(["wildfire"]))
+	# Ecology: settlement pollution tracking
+	if EcologySystem != null and _is_main_lane_tick(tick, 1000, 73):
+		if SettlementMemory != null:
+			for st_v in SettlementMemory.settlements:
+				if st_v is Dictionary:
+					var st: Dictionary = st_v as Dictionary
+					var pop: int = int(st.get("population", 0))
+					var crk: int = int(st.get("center_region", -1))
+					if pop > 0 and crk >= 0:
+						var rx: int = crk & 0xFFFF
+						var ry: int = (crk >> 16) & 0xFFFF
+						var cx: int = rx * 16 + 8
+						var cy: int = ry * 16 + 8
+						EcologySystem.on_settlement_activity(cx, cy, pop)
+	# Erosion: decay abandoned buildings
+	if _is_main_lane_tick(tick, 2000, 29):
+		if _world != null and _world.has_method("_tick_erosion"):
+			_world._tick_erosion(tick)
+	# Blood stains: fade over time (throttled - every 20 ticks, or 200 at 100x)
+	var blood_interval: int = _high_speed_interval(20, 60, 200)
+	if tick - _last_blood_stains_tick >= blood_interval:
+		_last_blood_stains_tick = tick
+		if _world != null and _world.has_method("_tick_blood_stains"):
+			_world._tick_blood_stains(tick)
+	# Doors: close timed-out open doors (throttled - every 10 ticks, or 100 at 100x)
+	var doors_interval: int = _high_speed_interval(10, 30, 100)
+	if tick - _last_doors_tick >= doors_interval:
+		_last_doors_tick = tick
+		if _world != null and _world.has_method("_tick_doors"):
+			_world._tick_doors(tick)
+	# Settlement festivals: milestone-driven celebrations for growing colonies.
+	if SettlementMemory != null and _is_main_lane_tick(tick, 200, 37) and SettlementMemory.has_method("process_festival_milestones"):
+		SettlementMemory.process_festival_milestones(tick)
+	# Periodic settlement merge: collapse ghost settlements (0-pawn) into neighbors
+	if SettlementMemory != null and _is_main_lane_tick(tick, 300, 53) and SettlementMemory.has_method("merge_small_settlements"):
+		SettlementMemory.count_pawns_per_settlement()
+		SettlementMemory.merge_small_settlements()
+	# Nation/Border: recompute territories and check for nation formation
+	if NationBorderSystem != null and _is_main_lane_tick(tick, 2000, 47):
+		NationBorderSystem._recompute_borders(tick)
+	if NationBorderSystem != null and _is_main_lane_tick(tick, 5000, 71):
+		NationBorderSystem._check_nation_state_changes(tick)
+	# Dynasty/Family: process marriages, births, dynasty formation
+	if DynastyFamilySystem != null and _is_main_lane_tick(tick, 3000, 59):
+		DynastyFamilySystem._process_marriages(tick)
+	if DynastyFamilySystem != null and _is_main_lane_tick(tick, 5000, 83):
+		DynastyFamilySystem._process_births(tick)
+	if DynastyFamilySystem != null and _is_main_lane_tick(tick, 10000, 97):
+		DynastyFamilySystem._update_dynasties(tick)
+	# Daily Routines: update pawn activities and schedules
+	if DailyRoutineSystem != null and _is_main_lane_tick(tick, 60, 11):
+		DailyRoutineSystem._update_current_activities(tick)
+	if DailyRoutineSystem != null and _is_main_lane_tick(tick, 2400, 37):
+		DailyRoutineSystem._recompute_all_routines(tick)
+	# Supply Chain: update markets, caravans, trade routes
+	if SupplyChainSystem != null and _is_main_lane_tick(tick, 600, 17):
+		SupplyChainSystem._update_market_prices(tick)
+	if SupplyChainSystem != null and _is_main_lane_tick(tick, 1200, 43):
+		SupplyChainSystem._spawn_caravans(tick)
+	if SupplyChainSystem != null and _is_main_lane_tick(tick, 300, 79):
+		SupplyChainSystem._check_supply_chains(tick)
+	# Officer Rank: check promotions, update influence
+	if OfficerRankSystem != null and _is_main_lane_tick(tick, 500, 23):
+		OfficerRankSystem._check_promotions(tick)
+	if OfficerRankSystem != null and _is_main_lane_tick(tick, 120, 61):
+		OfficerRankSystem._update_officer_influence(tick)
+	# Army Battle: update battles, check encounters
+	if ArmyBattleSystem != null and _is_main_lane_tick(tick, 30, 7):
+		ArmyBattleSystem._update_battles(tick)
+	if ArmyBattleSystem != null and _is_main_lane_tick(tick, 500, 89):
+		ArmyBattleSystem._check_battle_encounters(tick)
+	# Character Progression: check skill atrophy, achievements
+	if CharacterProgressionSystem != null and _is_main_lane_tick(tick, 10000, 97):
+		CharacterProgressionSystem._check_skill_atrophy(tick)
+	if CharacterProgressionSystem != null and _is_main_lane_tick(tick, 2000, 53):
+		CharacterProgressionSystem._check_achievements(tick)
+
+	# Settlement leader direct construction: chiefs post build jobs based on
+	# settlement needs, bypassing the slow worldbox loop.
+	var leader_construction_ok: bool = SettlementMemory != null and SettlementMemory.settlements.size() > 0
+	if DiscoveryGate != null and DiscoveryGate.is_unlocked("first_settlement"):
+		leader_construction_ok = true
+	if SettlementMemory != null and SettlementMemory.get_proto_sites().size() > 0:
+		leader_construction_ok = true
+	if SettlementMemory != null and leader_construction_ok \
+			and _is_main_lane_tick(tick, _high_speed_interval(50, 100, 300), 67):
+		var total_leader_posts: int = 0
+		for st_v in SettlementMemory.settlements:
+			if not (st_v is Dictionary):
+				continue
+			var st: Dictionary = st_v as Dictionary
+			var sid: int = int(st.get("center_region", -1))
+			if sid < 0:
+				continue
+			var local_pop_l: int = int(st.get("population", 0))
+			if local_pop_l < 1:
+				continue
+			total_leader_posts += HeelKawnianManager.leader_direct_construction(sid)
+		if total_leader_posts > 0 and OS.is_debug_build():
+			print("[Main] Leader construction: posted %d build jobs" % total_leader_posts)
 
 	# Periodic maintenance: prune old cooldown entries to bound memory.
 	if GameManager != null:
@@ -2167,129 +3269,361 @@ func _on_game_tick(tick: int) -> void:
 	if GameManager != null and GameManager.verbose_logs():
 		if tick % 1000 == 0:
 			print("[JobCooldown] Suppressed this session: %d" % [_jobs_suppressed_this_session])
-	# Enemy AI and raid spawning
-	t0 = Time.get_ticks_usec()
-	_on_enemy_tick(tick, _enemy_spawner)
-	section_us["enemy_tick"] = Time.get_ticks_usec() - t0
+	# Enemy AI and raid spawning. Skip when no enemies exist.
+	if _enemy_spawner != null and not _enemy_spawner.enemies.is_empty():
+		t0 = Time.get_ticks_usec()
+		_on_enemy_tick(tick, _enemy_spawner)
+		section_us["enemy_tick"] = Time.get_ticks_usec() - t0
 	# Suppress hot-loop tick spam; this is a major source of debug-mode stutter.
 	# Failsafe: pawns that slipped into solid tiles (rare) get nudged; log once per pawn.
-	if tick % 60 == 0 and _pawn_spawner != null:
+	# OPTIMIZATION: Less frequent at 100x
+	var sanity_interval: int = _high_speed_interval(60, 200, 600)  # Was 60 always
+	if _is_main_lane_tick(tick, sanity_interval, 71) and _pawn_spawner != null:
 		for p in _pawn_spawner.pawns:
 			if p != null and is_instance_valid(p):
 				p.sanity_check_impassable_tile()
-	# WorldMemory-derived recompute: defer once so Pawn/Animal (connected after Main) can record first.
+	# WorldMemory-derived recompute: defer once so HeelKawnian/Animal (connected after Main) can record first.
 	if is_instance_valid(_world) and not _world_memory_derivative_flush_queued:
 		# Derivative flush recomputes meaning/persistence/culture; too-frequent calls
 		# will hitch even when tick ordering is correct.
-		var derivative_flush_interval: int = _high_speed_interval(8, 12, 20)
-		if tick % derivative_flush_interval == 0:
+		var derivative_flush_interval: int = _high_speed_interval(8, 40, 150)  # Was (8, 12, 20) - now 150 at 100x
+		if _is_main_lane_tick(tick, derivative_flush_interval, 83):
 			_world_memory_derivative_flush_queued = true
 			call_deferred("_flush_world_memory_derivatives")
 	if is_instance_valid(_world):
 		# Planning every tick at 1x causes severe frame-time spikes in large worlds.
-		# Keep planning frequent, but not per-tick.
-		var planner_interval: int = _planner_interval_for_speed()
-		if tick % planner_interval == 0:
+		# Keep planning frequent, but not per-tick. AGGRESSIVE OPTIMIZATION: Longer intervals
+		# DORMANT WORLD: Skip settlement-dependent systems until first settlement forms
+		var planner_interval: int = 90  # 1x planner cadence, in compat ticks
+		# Budget gate: if last planner pass was too slow, defer this one to spread the load
+		var planner_ok: bool = _last_planner_us < _planner_budget_gate_us
+		if _world_time_lane_due("settl_planner", planner_interval, 97) and DiscoveryGate.is_unlocked("first_settlement") and planner_ok:
 			t0 = Time.get_ticks_usec()
-			SettlementPlanner.plan(_world, self, false)
-			section_us["settlement_planner"] = Time.get_ticks_usec() - t0
+			SettlementManager.plan(_world, self, false)
+			_last_planner_us = Time.get_ticks_usec() - t0
+			section_us["settlement_planner"] = _last_planner_us
+			if _tick_budget_exceeded(tick_budget_start_usec):
+				return
+		# Periodic resource truth refresh — settlements need to know their stockpile state
+		# Truth verification runs must observe ordered, per-tick settlement truth updates.
+		if SettlementMemory != null and SettlementMemory.validation_truth_verify_armed():
+			SettlementMemory.refresh_resource_truth()
+		elif _is_main_lane_tick(tick, 500, 109):
+			SettlementMemory.refresh_resource_truth()
 		# Spread heavy planning across adjacent ticks to reduce one-tick hitch spikes.
-		var trade_offset: int = maxi(1, planner_interval / 3)
-		if (tick + trade_offset) % planner_interval == 0:
+		# DORMANT WORLD: Trade planner only runs after first trade route
+		var trade_ok: bool = DiscoveryGate != null and (
+				DiscoveryGate.is_unlocked("first_trade")
+				or DiscoveryGate.is_unlocked("first_settlement")
+				or (SettlementMemory != null and SettlementMemory.get_proto_sites().size() >= 2))
+		if _world_time_lane_due("settl_trade", planner_interval, maxi(1, planner_interval / 3)) and trade_ok:
 			t0 = Time.get_ticks_usec()
-			TradePlanner.plan(_world, self, false)
+			EconomyManager.plan_trade_routes(_world, self, false)
 			section_us["trade_planner"] = Time.get_ticks_usec() - t0
-		if tick % REBIRTH_CHECK_INTERVAL_TICKS == 0:
+		# Build roads from trade routes every 2000 ticks
+		if _is_main_lane_tick(tick, 2000, 113) and DiscoveryGate.is_unlocked("first_trade"):
+			_build_roads_from_trade_routes()
+		# DORMANT WORLD: Let recompute run periodically so pawn clusters can be detected
+		# AGGRESSIVE OPTIMIZATION: Throttle at high speeds to reduce 40-60ms spikes
+		var _rebirth_interval: int = REBIRTH_CHECK_INTERVAL_TICKS
+		var _cur_speed: float = GameManager.game_speed if GameManager != null else 1.0
+		if _world_time_lane_due("settl_rebirth", _rebirth_interval, 43):
 			t0 = Time.get_ticks_usec()
-			SettlementMemory.recompute(_world)
+			var _recomp_budget: int = -1
+			if _cur_speed >= 200.0: _recomp_budget = 3000
+			elif _cur_speed >= 100.0: _recomp_budget = 5000
+			elif _cur_speed >= 50.0: _recomp_budget = 10000
+			SettlementMemory.recompute(_world, _recomp_budget)
 			section_us["rebirth_recompute"] = Time.get_ticks_usec() - t0
-		# Offset SettlementRebirth.process to the next tick to spread the load
-		if (tick + REBIRTH_CHECK_INTERVAL_TICKS / 2) % REBIRTH_CHECK_INTERVAL_TICKS == 0:
+			if _tick_budget_exceeded(tick_budget_start_usec):
+				return
+		_maybe_record_regional_skirmish(tick)
+		_resolve_pending_skirmishes(tick)
+
+		# Offset SettlementManager.process to a different tick to spread the load
+		if _world_time_lane_due("settl_rebirth_process", _rebirth_interval, _rebirth_interval / 2):
 			t0 = Time.get_ticks_usec()
-			SettlementRebirth.process(_world, self, false)
+			SettlementManager.process(_world, self, false)
 			section_us["rebirth_recompute"] = Time.get_ticks_usec() - t0
+			if _tick_budget_exceeded(tick_budget_start_usec):
+				return
 		# Phase 4 Identity: visual decay for permanently abandoned settlements (infrequent)
-		if GameManager.periodic_phase_due(tick, SETTLEMENT_ARCHITECT_INTERVAL_TICKS, SETTLEMENT_ARCHITECT_PHASE_OFFSET_TICKS):
+		# DORMANT WORLD: Only runs after first settlement
+		if GameManager.periodic_phase_due(tick, SETTLEMENT_ARCHITECT_INTERVAL_TICKS, SETTLEMENT_ARCHITECT_PHASE_OFFSET_TICKS) and DiscoveryGate.is_unlocked("first_settlement"):
 			t0 = Time.get_ticks_usec()
-			SettlementArchitect.process(_world, self)
+			SettlementManager.process_architect(_world, self)
 			section_us["settlement_architect"] = Time.get_ticks_usec() - t0
 	if GameManager.periodic_phase_due(int(tick), AGE_MEMORY_INTERVAL_TICKS, AGE_MEMORY_PHASE_OFFSET_TICKS):
-		AgeMemory.recompute()
+		MemoryManager.recompute_age()
 		if is_instance_valid(_world):
-			IntentMemory.recompute(_world)
+			MemoryManager.recompute_intent(_world)
 	var can_run_mining_react: bool = _mining_react_in_progress or (tick - _last_mining_react_tick) >= MINING_REACT_MIN_INTERVAL_TICKS
 	if _mining_react_pending and can_run_mining_react:
-		t0 = Time.get_ticks_usec()
-		var mining_react_done: bool = _react_to_mining_progress_step()
-		section_us["mining_react"] = Time.get_ticks_usec() - t0
-		_last_mining_react_tick = tick
-		_mining_react_pending = not mining_react_done
+		# At high speed, skip N ticks between mining react steps to reduce per-frame load
+		var step_skip: int = _mining_react_step_skip_for_speed()
+		if step_skip > 0:
+			_mining_react_step_skip_counter += 1
+			if _mining_react_step_skip_counter <= step_skip:
+				section_us["mining_react"] = 0
+			else:
+				_mining_react_step_skip_counter = 0
+				t0 = Time.get_ticks_usec()
+				var mining_react_done: bool = _react_to_mining_progress_step()
+				section_us["mining_react"] = Time.get_ticks_usec() - t0
+				_last_mining_react_tick = tick
+				_mining_react_pending = not mining_react_done
+		else:
+			t0 = Time.get_ticks_usec()
+			var mining_react_done: bool = _react_to_mining_progress_step()
+			section_us["mining_react"] = Time.get_ticks_usec() - t0
+			_last_mining_react_tick = tick
+			_mining_react_pending = not mining_react_done
 	t0 = Time.get_ticks_usec()
 	_maybe_generational_turnover()
 	section_us["generational_turnover"] = Time.get_ticks_usec() - t0
-	if tick % REPRODUCTION_CHECK_INTERVAL_TICKS == 0:
+	if _tick_budget_exceeded(tick_budget_start_usec):
+		return
+	var repro_interval: int = _high_speed_interval(REPRODUCTION_CHECK_INTERVAL_TICKS, REPRODUCTION_CHECK_INTERVAL_TICKS * 2, REPRODUCTION_CHECK_INTERVAL_TICKS * 3)
+	if _is_main_lane_tick(tick, repro_interval, 31):
 		t0 = Time.get_ticks_usec()
 		_process_reproduction_tick()
 		section_us["reproduction"] = Time.get_ticks_usec() - t0
-	if tick % INFLUENCE_UPDATE_INTERVAL_TICKS == 0:
+	var influence_interval: int = _high_speed_interval(INFLUENCE_UPDATE_INTERVAL_TICKS, INFLUENCE_UPDATE_INTERVAL_TICKS * 2, INFLUENCE_UPDATE_INTERVAL_TICKS * 3)
+	if _is_main_lane_tick(tick, influence_interval, 37):
 		t0 = Time.get_ticks_usec()
 		_update_pawn_influence_tick()
 		section_us["influence"] = Time.get_ticks_usec() - t0
 	_update_phase8_proof_bundle_preferred_center()
-	t0 = Time.get_ticks_usec()
-	SettlementMemory.update_settlement_intents(tick)
-	section_us["settlement_intents"] = Time.get_ticks_usec() - t0
+	# Settlement intents: scale with speed like other settlement updates
+	# DORMANT WORLD: Only runs after first settlement
+	var settlement_intent_interval: int = _high_speed_interval(5, 15, 30)
+	if _is_main_lane_tick(tick, settlement_intent_interval, 127) and DiscoveryGate.is_unlocked("first_settlement"):
+		t0 = Time.get_ticks_usec()
+		SettlementMemory.update_settlement_intents(tick)
+		section_us["settlement_intents"] = Time.get_ticks_usec() - t0
 	# Spread settlement updates across ticks to reduce hitch spikes
+	# DORMANT WORLD: Only runs after first settlement
 	var settlement_update_interval: int = _high_speed_interval(30, 45, 60)
-	if tick % settlement_update_interval == 0:
+	if _is_main_lane_tick(tick, settlement_update_interval, 137) and DiscoveryGate.is_unlocked("first_settlement"):
 		t0 = Time.get_ticks_usec()
 		SettlementMemory.update_resource_pressures(tick)
 		section_us["settlement_resource_pressure"] = Time.get_ticks_usec() - t0
 	# Offset work fronts update to spread load
 	var work_fronts_offset: int = maxi(1, settlement_update_interval / 2)
-	if (tick + work_fronts_offset) % settlement_update_interval == 0:
+	if _is_main_lane_tick(tick, settlement_update_interval, work_fronts_offset) and DiscoveryGate.is_unlocked("first_settlement"):
 		t0 = Time.get_ticks_usec()
 		SettlementMemory.update_preferred_work_fronts(tick)
 		section_us["settlement_work_fronts"] = Time.get_ticks_usec() - t0
-	if tick % _social_rapport_interval_for_speed() == 0:
+	# DORMANT WORLD: Social rapport only runs after first settlement
+	var _sr_interval: int = _social_rapport_interval_for_speed()
+	if tick % _sr_interval == (GameManager.get_speed_index() % _sr_interval) and DiscoveryGate.is_unlocked("first_settlement"):
 		t0 = Time.get_ticks_usec()
 		_accumulate_social_rapport()
-		if SquadCoordinator != null:
-			SquadCoordinator.recompute(_pawn_spawner)
+		WorldAI.recompute_squads(_pawn_spawner)
 		section_us["social_rapport"] = Time.get_ticks_usec() - t0
 	_emit_pawn_divergence_summary_if_needed(tick)
+	MythAge.tick()
+	# AI observer state export: write lightweight snapshot for external tools.
+	var ai_export_interval: int = _high_speed_interval(30, 60, 120)
+	if _is_main_lane_tick(tick, ai_export_interval, 157):
+		ObservationAPI.export_ai_state()
+	_emit_coherence_markers(tick)
 	if _is_simulation_worker_mode():
 		_maybe_log_tick_hotspots(tick, section_us)
 		return
+
+
 	# HUD snapshots are CPU-expensive — only when the realm/observer panel is open.
 	var obs_iv: int = _high_speed_interval(60, 45, 90)
 	if (
 			_observer_hud != null
 			and _observer_hud.is_visible_state()
-			and tick % obs_iv == 0
+			and _is_main_lane_tick(tick, obs_iv, 163)
 	):
 		t0 = Time.get_ticks_usec()
 		_observer_hud.apply_snapshot(_build_observer_snapshot(tick))
 		section_us["observer_snapshot"] = Time.get_ticks_usec() - t0
 	# Handle recent player_inspect events for tooltip + audio feedback
-	if tick % _inspect_scan_interval_for_speed() == 0:
+	if _is_main_lane_tick(tick, _inspect_scan_interval_for_speed(), 167):
 		t0 = Time.get_ticks_usec()
 		_scan_recent_inspects_and_handle()
 		section_us["inspect_scan"] = Time.get_ticks_usec() - t0
 	# FocusInspector snapshotting is another large allocation hotspot (see ObservationAPI — programmatic reads must stay on-demand, not per-frame).
 	var focus_iv: int = _high_speed_interval(30, 24, 48)
-	if _focus_inspector != null and _focus_inspector.is_visible_state() and tick % focus_iv == 0:
+	if _focus_inspector != null and _focus_inspector.is_visible_state() and _is_main_lane_tick(tick, focus_iv, 173):
 		t0 = Time.get_ticks_usec()
 		_focus_inspector.apply_snapshot(_build_focus_snapshot(tick))
 		section_us["focus_snapshot"] = Time.get_ticks_usec() - t0
 	if is_instance_valid(_world):
 		var road_flush_interval: int = _high_speed_interval(2, 4, 8)
-		if tick % road_flush_interval == 0 and not _road_flush_deferred_pending:
+		if _is_main_lane_tick(tick, road_flush_interval, 181) and not _road_flush_deferred_pending:
 			_road_flush_deferred_pending = true
 			call_deferred("_flush_road_memory_dirty_tiles")
-	if tick % 10 == 0:
+	if _is_main_lane_tick(tick, MAIN_FAST_MAINT_INTERVAL_TICKS, 191):
 		_refresh_spatial_profile_overlay()
+	
+	# Auto-save every 6000 ticks (~10 in-game days at 1x)
+	if not _save_writes_disabled_for_playtest and tick > 0 and tick % 6000 == 0:
+		var snapshot: Dictionary = _build_save_dict()
+		var err: Error = GameSave.write_file(GameSave.DEFAULT_PATH.trim_suffix(".sav") + "_autosave.sav", snapshot)
+		if err == OK and OS.is_debug_build():
+			print("[Main] Auto-saved at tick %d" % tick)
+		# Ironman auto-save
+		if WorldPersistence != null and WorldPersistence.is_ironman():
+			WorldPersistence.auto_save()
+	
+	# --- NEW SYSTEM TICKS ---
+	# Ritual magic: process active rituals every 100 ticks (handled by its own tick)
+	# Flowing water: process water flow (handled by its own tick)
+	# Currency: track trade volume (passively collected)
+	# Diplomacy: process treaties (handled by its own tick)
+	# Art: passive creation (handled via events)
+	# Language: passive generation (handled via events)
+	# Underground: caves persist (no per-tick work needed)
+	# Terraforming: results are immediate (no per-tick work needed)
+	# Naval: boat movement processed by NavalSystem._on_game_tick
+	# Mount: taming processed by MountSystem._on_game_tick
+	# Multiplayer: connection state (passive)
+	
 	_maybe_log_tick_hotspots(tick, section_us)
+
+
+
+
+## Periodic coherence/health markers for the creator's next run. Every 2000
+## ticks, debug builds only, one line per marker. All data comes from
+## read-only snapshots — this never mutates simulation state.
+func _emit_coherence_markers(tick: int) -> void:
+	if not OS.is_debug_build():
+		return
+	if tick <= 0 or tick % 2000 != 0:
+		return
+	# [PAWN_COHERENCE]: every enumeration path must agree on living pawns.
+	var coh: Dictionary = {}
+	if _pawn_spawner != null and _pawn_spawner.has_method("get_coherence_snapshot"):
+		coh = _pawn_spawner.get_coherence_snapshot()
+	var ai_total: int = 0
+	var ai_bound: int = 0
+	if AIAgentManager != null:
+		if AIAgentManager.has_method("get_agent_count"):
+			ai_total = int(AIAgentManager.get_agent_count())
+		if AIAgentManager.has_method("bound_agent_count"):
+			ai_bound = int(AIAgentManager.bound_agent_count())
+	print("[PAWN_COHERENCE] tick=%d scene=%d registry=%d alive=%d corpses=%d pawn_access=%d dup_ids=%d ai_total=%d ai_bound=%d ai_unbound=%d" % [
+		tick, int(coh.get("scene_children", -1)), int(coh.get("registry_total", -1)),
+		int(coh.get("registry_alive", -1)), int(coh.get("corpses", -1)),
+		int(coh.get("pawn_access", -1)), int(coh.get("stable_id_duplicates", -1)),
+		ai_total, ai_bound, ai_total - ai_bound])
+	# [SETTLEMENT_COHERENCE]: formal truth + attachment integrity.
+	var formal_active: int = 0
+	var historical_formal: int = 0
+	var proto_count: int = 0
+	if SettlementMemory != null:
+		if SettlementMemory.has_method("get_settlement_truth_snapshot"):
+			var truth: Dictionary = SettlementMemory.get_settlement_truth_snapshot()
+			formal_active = int(truth.get("formal_count", 0))
+			historical_formal = int(truth.get("historical_formal_active", 0))
+			proto_count = int(truth.get("proto_count", 0))
+	var attached: int = 0
+	var dangling: int = 0
+	var unaffiliated: int = 0
+	if PawnAccess != null and PawnAccess.has_method("find_alive_pawns") and SettlementMemory != null:
+		for p in PawnAccess.find_alive_pawns():
+			if p == null or not is_instance_valid(p) or p.data == null:
+				continue
+			var sid: int = int(p.data.settlement_id)
+			if sid < 0:
+				unaffiliated += 1
+				continue
+			var resolved: Dictionary = SettlementMemory.resolve_settlement_by_stable_id(sid) if SettlementMemory.has_method("resolve_settlement_by_stable_id") else {}
+			if not resolved.is_empty() or SettlementMemory.is_historical_formal_active(sid):
+				attached += 1
+			else:
+				dangling += 1
+	var sid_provisional_zones: int = 0
+	if StockpileManager != null:
+		for z in StockpileManager.zones():
+			if z != null and is_instance_valid(z) and int(z.settlement_id) < 0:
+				sid_provisional_zones += 1
+	print("[SETTLEMENT_COHERENCE] tick=%d formal_active=%d historical_formal=%d protos=%d attached=%d dangling=%d unaffiliated=%d sid_provisional_zones=%d" % [
+		tick, formal_active, historical_formal, proto_count, attached, dangling, unaffiliated, sid_provisional_zones])
+	# [HOUSEHOLD_HEALTH]: households must exist once founders come of age.
+	# KinshipSystem is NOT an autoload (child of SocialManager, no class_name)
+	# so resolve it explicitly — a bare KinshipSystem reference would not compile.
+	var households: int = 0
+	var hh_assigned: int = 0
+	var homes: int = 0
+	var beds: int = 0
+	var kin_sys: Node = null
+	if SocialManager != null and SocialManager.has_method("get_kinship_system"):
+		kin_sys = SocialManager.get_kinship_system()
+	if kin_sys != null:
+		var hh: Variant = kin_sys.get("_households")
+		if hh is Dictionary:
+			households = (hh as Dictionary).size()
+	if PawnAccess != null and PawnAccess.has_method("find_alive_pawns"):
+		for p in PawnAccess.find_alive_pawns():
+			if p == null or not is_instance_valid(p) or p.data == null:
+				continue
+			if int(p.data.household_id) >= 0:
+				hh_assigned += 1
+			if p.data.homestead_tile != Vector2i(-1, -1):
+				homes += 1
+	if _world != null and _world.has_method("bed_count"):
+		beds = int(_world.bed_count())
+	var housing_press: float = ColonySimServices.get_housing_pressure() if ColonySimServices != null else -1.0
+	print("[HOUSEHOLD_HEALTH] tick=%d households=%d members_assigned=%d unassigned=%d homes=%d beds=%d housing_pressure=%.3f" % [
+		tick, households, hh_assigned, attached + unaffiliated - hh_assigned, homes, beds, housing_press])
+	# [FOOD_HEALTH]: one agreed edible number + need state.
+	var edible: int = StockpileManager.total_food() if StockpileManager != null and StockpileManager.has_method("total_food") else -1
+	var food_press: float = ColonySimServices.get_food_pressure() if ColonySimServices != null else -1.0
+	var hungry: int = 0
+	var starving: int = 0
+	var eating: int = 0
+	if PawnAccess != null and PawnAccess.has_method("find_alive_pawns"):
+		for p in PawnAccess.find_alive_pawns():
+			if p == null or not is_instance_valid(p) or p.data == null:
+				continue
+			if float(p.data.hunger) <= 20.0:
+				starving += 1
+			elif float(p.data.hunger) <= 45.0:
+				hungry += 1
+			if p.has_method("get_state") and int(p.get_state()) == HeelKawnian.State.EATING:
+				eating += 1
+	var food_jobs: int = 0
+	if JobManager != null and JobManager.has_method("count_open_by_type"):
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.FORAGE))
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.HUNT))
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.FISH))
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.COOK_MEAT))
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.COOK_BERRIES))
+		food_jobs += int(JobManager.count_open_by_type(Job.Type.COOK_FISH))
+	print("[FOOD_HEALTH] tick=%d edible_stock=%d food_pressure=%.3f hungry=%d starving=%d eating=%d food_jobs=%d" % [
+		tick, edible, food_press, hungry, starving, eating, food_jobs])
+	# [JOB_HEALTH] + [CLAIM_PERF] + [CONSTRUCTION_PERF]: throughput truth.
+	if JobManager != null and JobManager.has_method("get_job_health_snapshot"):
+		var jh: Dictionary = JobManager.get_job_health_snapshot()
+		var idle_open: int = 0
+		if PawnAccess != null and PawnAccess.has_method("find_alive_pawns"):
+			for p in PawnAccess.find_alive_pawns():
+				if p != null and is_instance_valid(p) and p.has_method("get_state") and int(p.get_state()) == HeelKawnian.State.IDLE and int(jh.get("open", 0)) > 0:
+					idle_open += 1
+		print("[JOB_HEALTH] tick=%d open=%d claimed=%d created_w=%d completed_w=%d cancelled_w=%d idle_with_open=%d top_cancel=%s(%d)" % [
+			tick, int(jh.get("open", 0)), int(jh.get("claimed", 0)),
+			int(jh.get("created_window", 0)), int(jh.get("completed_window", 0)),
+			int(jh.get("cancelled_window", 0)), idle_open,
+			str(jh.get("top_cancel_reason", "none")), int(jh.get("top_cancel_count", 0))])
+	if JobManager != null and JobManager.has_method("get_claim_perf_snapshot"):
+		var cp: Dictionary = JobManager.get_claim_perf_snapshot()
+		print("[CLAIM_PERF] tick=%d samples=%d worst=%dus avg_candidates=%.1f" % [
+			tick, int(cp.get("samples", 0)), int(cp.get("worst_us", 0)), float(cp.get("avg_candidates", 0.0))])
+	var seed: Dictionary = get_construction_seed_snapshot()
+	var planner: Dictionary = SettlementPlanner.get_planner_snapshot() if SettlementPlanner != null and SettlementPlanner.has_method("get_planner_snapshot") else {}
+	print("[CONSTRUCTION_PERF] tick=%d seed_elapsed=%dus seed_budget=%dus seed_over=%s seed_posted=%d seed_zero_post=%d planner_us=%d planner_over=%s" % [
+		tick, int(seed.get("elapsed_usec", 0)), int(seed.get("budget_usec", 0)),
+		str(seed.get("over_budget", false)), int(seed.get("posted", 0)),
+		int(seed.get("zero_post_expensive", 0)), int(planner.get("last_usec", 0)),
+		str(planner.get("over_budget", false))])
 
 
 func _maybe_log_tick_hotspots(tick: int, section_us: Dictionary) -> void:
@@ -2323,58 +3657,42 @@ func _maybe_log_tick_hotspots(tick: int, section_us: Dictionary) -> void:
 		shown += 1
 		if shown >= 4:
 			break
-	print(
+	if TickBudgetManager != null:
+		TickBudgetManager.log_throttled(
+			"Main.tick_hotspot",
 			"[MAIN_TICK_HOTSPOT] tick=%d speed=%.0fx total=%.2fms top=%s"
 			% [tick, GameManager.game_speed, total_ms, ", ".join(parts)]
-	)
+		)
+	else:
+		print(
+			"[MAIN_TICK_HOTSPOT] tick=%d speed=%.0fx total=%.2fms top=%s"
+			% [tick, GameManager.game_speed, total_ms, ", ".join(parts)]
+		)
 
 
 func _inspect_scan_interval_for_speed() -> int:
-	if GameManager == null:
-		return INSPECT_SCAN_INTERVAL_TICKS
-	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return 120
-	if gs >= 50.0:
-		return 90
-	if gs >= 26.0:
-		return 60
 	return INSPECT_SCAN_INTERVAL_TICKS
 
 
-## Co-presence rapport is O(pawns²) in worst case; stretch interval at fast-forward.
 func _social_rapport_interval_for_speed() -> int:
-	if GameManager == null:
-		return SOCIAL_RAPPORT_ACCUM_INTERVAL_TICKS
-	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return 120
-	if gs >= 50.0:
-		return 80
-	if gs >= 26.0:
-		return 60
-	return SOCIAL_RAPPORT_ACCUM_INTERVAL_TICKS
+	var s: float = GameManager.game_speed if GameManager != null else 1.0
+	if s >= 200.0: return 600
+	if s >= 100.0: return 300
+	if s >= 50.0:  return 180
+	if s >= 26.0:  return 120
+	if s >= 12.0:  return 80
+	if s >= 3.0:   return 60
+	return 40
 
 
-## Fewer world rows per mining-react step at ultra speed = smaller per-tick spikes
-## (pass completes over more sim ticks, which is fine under catch-up).
 func _mining_react_scan_rows_for_speed() -> int:
-	if GameManager == null:
-		return MINING_REACT_SCAN_ROWS_PER_STEP
-	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return 1
-	if gs >= 50.0:
-		return 2
-	if gs >= 26.0:
-		return 3
 	return MINING_REACT_SCAN_ROWS_PER_STEP
 
 
 func _flush_road_memory_dirty_tiles() -> void:
 	_road_flush_deferred_pending = false
 	if is_instance_valid(_world):
-		RoadMemory.flush_dirty_tiles(_world)
+		MemoryManager.flush_dirty_tiles(_world)
 
 
 func _scan_recent_inspects_and_handle() -> void:
@@ -2476,48 +3794,86 @@ func _play_inspect_tone() -> void:
 
 func _flush_world_memory_derivatives() -> void:
 	_world_memory_derivative_flush_queued = false
-	if not is_instance_valid(_world) or not WorldMemory.consume_dirty():
+	var has_dirty: bool = is_instance_valid(_world) and WorldMemory.consume_dirty()
+	if not has_dirty:
+		# No new events, but still recompute meaning periodically to capture
+		# state changes that don't generate events (e.g., pawn movement, temperature)
+		if is_instance_valid(_world) and GameManager.tick_count % 50 == 0:
+			WorldMeaning.recompute()
 		return
+	var flush_start: int = Time.get_ticks_usec()
+	const FLUSH_BUDGET_USEC: int = 4_000  # 4ms max for derivative flush
 	WorldMeaning.recompute()
 	WorldPersistence.recompute()
+	if Time.get_ticks_usec() - flush_start > FLUSH_BUDGET_USEC:
+		return
 	CulturalMemory.recompute(_world)
-	MythMemory.recompute(_world)
-	SacredMemory.sync_permanent_ruins_from_settlements()
-	IntentMemory.recompute(_world)
+	MemoryManager.get_myth_memory().recompute(_world)
+	MemoryManager.get_sacred_memory().sync_permanent_ruins_from_settlements()
+	MemoryManager.recompute_intent(_world)
+	if Time.get_ticks_usec() - flush_start > FLUSH_BUDGET_USEC:
+		return
 	_run_heavy_stack_refresh_once_per_tick(func() -> void:
 		if is_instance_valid(_world):
 			_world.refresh_terrain_scar_tint()
 			_world.apply_ruins_from_persistence()
-			_world.refresh_pawn_historic_path_weights()
 	)
-	var heavy_planner_interval: int = _heavy_planner_interval_for_speed()
-	if GameManager.tick_count % heavy_planner_interval == 0:
-		SettlementPlanner.plan(_world, self, true)
-	if (GameManager.tick_count + maxi(1, heavy_planner_interval / 3)) % heavy_planner_interval == 0:
-		TradePlanner.plan(_world, self, true)
-	RoadMemory.flush_dirty_tiles(_world)
+	var heavy_planner_interval: int = 180  # 1x heavy planner cadence, in compat ticks
+	if _world_time_lane_due("settl_heavy_planner", heavy_planner_interval, 0):
+		if Time.get_ticks_usec() - flush_start <= FLUSH_BUDGET_USEC:
+			SettlementManager.plan(_world, self, true)
+	if _world_time_lane_due("settl_heavy_trade", heavy_planner_interval, maxi(1, heavy_planner_interval / 3)):
+		if Time.get_ticks_usec() - flush_start <= FLUSH_BUDGET_USEC:
+			EconomyManager.plan_trade_routes(_world, self, true)
+	MemoryManager.flush_dirty_tiles(_world)
+# OPTIMIZATION: Deferred heavy operations for frame budget management
+func _deferred_settlement_memory_recompute(world: World) -> void:
+	if is_instance_valid(world):
+		SettlementMemory.recompute(world)
 
+
+func _deferred_settlement_rebirth_process(world: World, main: Node) -> void:
+	if is_instance_valid(world) and is_instance_valid(main):
+		SettlementManager.process(world, main, false)
+
+
+# OPTIMIZATION: Deferred planning functions for frame budget management
+func _deferred_settlement_planner_plan(world: World, main: Node, use_cache: bool) -> void:
+	if is_instance_valid(world) and is_instance_valid(main):
+		SettlementManager.plan(world, main, use_cache)
+
+func _deferred_trade_planner_plan(world: World, main: Node, use_cache: bool) -> void:
+	if is_instance_valid(world) and is_instance_valid(main):
+		EconomyManager.plan_trade_routes(world, main, use_cache)
+
+
+func _generational_interval_for_speed() -> int:
+	var s: float = GameManager.game_speed if GameManager != null else 1.0
+	if s >= 200.0: return 60000
+	if s >= 100.0: return 40000
+	if s >= 50.0: return 30000
+	if s >= 26.0: return 25000
+	return GENERATION_TICKS
 
 func _maybe_generational_turnover() -> void:
 	if _pawn_spawner == null or not is_instance_valid(_world) or _world.data == null:
 		return
-	var alive: int = 0
-	for p in _pawn_spawner.pawns:
-		if p != null and is_instance_valid(p):
-			alive += 1
+	var t: int = GameManager.tick_count
+	var gen_interval: int = _generational_interval_for_speed()
+	if t - _last_generation_tick < gen_interval:
+		return
+	# OPTIMIZATION: Use pawn count from spawner instead of iterating
+	var alive: int = _pawn_spawner.pawns.size()
 	if alive == 0:
 		return
-	var t: int = GameManager.tick_count
-	if t - _last_generation_tick < GENERATION_TICKS:
-		return
-	var sp: Vector2i = _find_generational_spawn_tile()
+	var sp: Vector2i = _find_generational_spawn_tile_optimized()
 	_last_generation_tick = t
 	if sp.x < 0:
 		return
 	_pawn_spawner.spawn_generational_pawn(_world, sp, t)
 
 
-func _record_social_pair_events(a: PawnData, b: PawnData, max_events: int) -> int:
+func _record_social_pair_events(a: HeelKawnianData, b: HeelKawnianData, max_events: int) -> int:
 	var used: int = 0
 	if max_events <= 0:
 		return 0
@@ -2581,49 +3937,260 @@ func _social_pair_key(a_id: int, b_id: int) -> String:
 	return "%d-%d" % [lo, hi]
 
 
+func _social_personality_chemistry(a: HeelKawnianData, b: HeelKawnianData) -> float:
+	if a == null or b == null:
+		return 0.0
+	var agree_term: float = 1.0 - absf(float(a.agreeableness) - float(b.agreeableness))
+	var extra_term: float = 1.0 - absf(float(a.extraversion) - float(b.extraversion))
+	var open_term: float = 1.0 - absf(float(a.openness) - float(b.openness))
+	var neuro_term: float = 1.0 - absf(float(a.neuroticism) - float(b.neuroticism))
+	var compatibility_01: float = (
+		agree_term * 0.45
+		+ extra_term * 0.20
+		+ open_term * 0.15
+		+ neuro_term * 0.20
+	)
+	return clampf(compatibility_01 * 2.0 - 1.0, -1.0, 1.0)
+
+
 func _accumulate_social_rapport() -> void:
 	if _pawn_spawner == null or _world == null or _world.pathfinder == null:
 		return
+	var speed: float = GameManager.game_speed if GameManager != null else 1.0
+	var pair_budget: int = 200
+	if speed >= 100.0: pair_budget = 40
+	elif speed >= 50.0: pair_budget = 80
+	elif speed >= 26.0: pair_budget = 120
 	const R2: float = 128.0 * 128.0
-	const GAIN: int = 14
-	const OPINION_GAIN: int = 2
-	var pl: Array[Pawn] = []
+	const CELL_SIZE: float = 160.0  # Grid cell size, slightly larger than proximity radius
+	
+	var pl: Array[HeelKawnian] = []
 	for p in _pawn_spawner.pawns:
 		if p != null and is_instance_valid(p) and p.data != null:
 			pl.append(p)
 	if pl.size() < 2:
 		return
-	pl.sort_custom(func(a: Pawn, b: Pawn) -> bool: return a.data.id < b.data.id)
+	# Spatial grid: only check pairs within the same or adjacent cells
+	var grid: Dictionary = {}
+	for p in pl:
+		var cx: int = int(p.position.x / CELL_SIZE)
+		var cy: int = int(p.position.y / CELL_SIZE)
+		var key: String = "%d,%d" % [cx, cy]
+		if not grid.has(key):
+			grid[key] = []
+		grid[key].append(p)
+	# OPTIMIZATION: Early exit if grid is sparse (no cell has 2+ pawns)
+	var crowded_cells: Array[String] = []
+	for cell_key in grid:
+		var arr_v: Variant = grid[cell_key]
+		if arr_v is Array and (arr_v as Array).size() >= 2:
+			crowded_cells.append(str(cell_key))
+	if crowded_cells.is_empty():
+		return  # No cells with multiple pawns, no social interactions possible
+	crowded_cells.sort()
+	
 	var wm_budget: int = SOCIAL_WM_RECORD_BUDGET_PER_PASS
+	var consciousness_budget: int = SOCIAL_CONSCIOUSNESS_RECORDS_PER_PASS
+	var mobile_runtime: bool = OS.has_feature("mobile") or DisplayServer.is_touchscreen_available()
+	if mobile_runtime:
+		pair_budget = maxi(56, int(round(float(pair_budget) * 0.62)))
+		wm_budget = maxi(12, int(round(float(wm_budget) * 0.55)))
+		consciousness_budget = maxi(3, int(round(float(consciousness_budget) * 0.5)))
 	var comp_by_id: Dictionary = {}
 	for p in pl:
 		comp_by_id[int(p.data.id)] = _world.pathfinder.component_of(p.data.tile_pos)
-	for i in range(pl.size()):
-		var pa: Pawn = pl[i]
-		var da: PawnData = pa.data
-		var da_id: int = int(da.id)
-		var da_comp: int = int(comp_by_id.get(da_id, -1))
-		if da_comp < 0 or pa.is_sleeping():
+	var checked_pairs: Dictionary = {}
+	
+	# Process only a rotating subset of crowded cells each pass. This caps
+	# worst-case spikes while still giving every hotspot regular updates.
+	var max_cells_per_pass: int = SOCIAL_MAX_CELLS_PER_PASS
+	if mobile_runtime:
+		max_cells_per_pass = maxi(6, int(round(float(SOCIAL_MAX_CELLS_PER_PASS) * 0.6)))
+	var cells_this_pass: int = mini(max_cells_per_pass, crowded_cells.size())
+	var start_cursor: int = posmod(_social_cell_cursor, crowded_cells.size())
+	var exhausted: bool = false
+	for step in range(cells_this_pass):
+		if exhausted:
+			break
+		var cell_key: String = crowded_cells[(start_cursor + step) % crowded_cells.size()]
+		var parts: PackedStringArray = cell_key.split(",")
+		if parts.size() != 2:
 			continue
-		for j in range(i + 1, pl.size()):
-			var pb: Pawn = pl[j]
-			var db: PawnData = pb.data
-			if pb.is_sleeping():
+		var cx: int = int(parts[0])
+		var cy: int = int(parts[1])
+		# Gather pawns from this cell and 8 neighbors
+		var nearby: Array[HeelKawnian] = []
+		var nearby_cap: int = SOCIAL_MAX_NEARBY_PER_CELL
+		if mobile_runtime:
+			nearby_cap = maxi(24, int(round(float(SOCIAL_MAX_NEARBY_PER_CELL) * 0.6)))
+		for dx in range(-1, 2):
+			if nearby.size() >= nearby_cap:
+				break
+			for dy in range(-1, 2):
+				if nearby.size() >= nearby_cap:
+					break
+				var nk: String = "%d,%d" % [cx + dx, cy + dy]
+				if not grid.has(nk):
+					continue
+				var neighbor_v: Variant = grid[nk]
+				if neighbor_v is not Array:
+					continue
+				for n in neighbor_v as Array:
+					nearby.append(n)
+					if nearby.size() >= nearby_cap:
+						break
+		# OPTIMIZATION: Skip if still not enough pawns for interaction
+		if nearby.size() < 2:
+			continue
+		
+		var cell_pawns_v: Variant = grid[cell_key]
+		if cell_pawns_v is not Array:
+			continue
+		var cell_pawns: Array = cell_pawns_v as Array
+		var processed: int = 0
+		for pa in cell_pawns:
+			processed += 1
+			if processed >= pair_budget:
+				exhausted = true
+				break
+			if pair_budget <= 0:
+				exhausted = true
+				break
+			var da: HeelKawnianData = pa.data
+			if da == null or pa.is_sleeping():
 				continue
-			if da.hunger <= 38.0 or db.hunger <= 38.0:
+			var da_id: int = int(da.id)
+			var da_comp: int = int(comp_by_id.get(da_id, -1))
+			if da_comp < 0:
 				continue
-			var db_comp: int = int(comp_by_id.get(int(db.id), -1))
-			if da_comp != db_comp:
-				continue
-			if pa.position.distance_squared_to(pb.position) > R2:
-				continue
-			da.add_social_rapport(int(db.id), GAIN)
-			db.add_social_rapport(int(da.id), GAIN)
-			da.modify_character_opinion(int(db.id), OPINION_GAIN)
-			db.modify_character_opinion(int(da.id), OPINION_GAIN)
-			if wm_budget > 0:
-				var n: int = _record_social_pair_events(da, db, wm_budget)
-				wm_budget -= n
+			# OPTIMIZATION: Pre-filter nearby by hunger and sleep state
+			for pb in nearby:
+				if pb == pa:
+					continue
+				var db: HeelKawnianData = pb.data
+				if db == null or pb.is_sleeping():
+					continue
+				var db_id: int = int(db.id)
+				# Avoid double-processing: only process if pa.id < pb.id
+				if da_id >= db_id:
+					continue
+				var pair_key: String = _social_pair_key(da_id, db_id)
+				if checked_pairs.has(pair_key):
+					continue
+				checked_pairs[pair_key] = true
+				pair_budget -= 1
+				# OPTIMIZATION: Early exit checks before expensive operations
+				if da.hunger <= 38.0 or db.hunger <= 38.0:
+					continue
+				var db_comp: int = int(comp_by_id.get(db_id, -1))
+				if da_comp != db_comp:
+					continue
+				# Distance check is already squared, no sqrt needed
+				if pa.position.distance_squared_to(pb.position) > R2:
+					continue
+				var chemistry: float = _social_personality_chemistry(da, db)
+				var shared_mood: float = (float(da.mood) + float(db.mood)) * 0.5
+				var rapport_gain: int = clampi(
+					int(round(10.0 + chemistry * 6.0 + (shared_mood - 50.0) / 28.0)),
+					3,
+					24
+				)
+				var opinion_gain: int = clampi(
+					int(round(1.0 + chemistry * 2.5 + (float(da.agreeableness) + float(db.agreeableness) - 1.0) * 1.5)),
+					0,
+					5
+				)
+				da.add_social_rapport(db_id, rapport_gain)
+				db.add_social_rapport(da_id, rapport_gain)
+				if opinion_gain > 0:
+					da.modify_character_opinion(db_id, opinion_gain)
+					db.modify_character_opinion(da_id, opinion_gain)
+				var trust_delta: float = clampf(0.7 + chemistry * 1.1 + (shared_mood - 50.0) / 90.0, 0.1, 2.4)
+				var friendship_delta: float = clampf(0.2 + chemistry * 0.85, 0.05, 1.6)
+				da.trust[db_id] = clampf(float(da.trust.get(db_id, 50.0)) + trust_delta, 0.0, 100.0)
+				db.trust[da_id] = clampf(float(db.trust.get(da_id, 50.0)) + trust_delta, 0.0, 100.0)
+				da.update_social_memory(db_id, trust_delta * 0.35, 0.0, 0.0, friendship_delta, "social_contact")
+				db.update_social_memory(da_id, trust_delta * 0.35, 0.0, 0.0, friendship_delta, "social_contact")
+				var low_mood: float = minf(float(da.mood), float(db.mood))
+				if chemistry < -0.35 and low_mood < 45.0:
+					var last_friction_tick: int = int(_social_friction_last_tick_by_pair.get(pair_key, -1))
+					var friction_ready: bool = last_friction_tick < 0 or (GameManager.tick_count - last_friction_tick) >= SOCIAL_FRICTION_COOLDOWN_TICKS
+					if friction_ready:
+						var friction_p: float = clampf(
+							(-chemistry - 0.35) * 0.55 + maxf(0.0, 45.0 - low_mood) / 120.0,
+							0.04,
+							0.30
+						)
+						var roll_seed: int = absi(int((da_id * 73856093) ^ (db_id * 19349663) ^ (GameManager.tick_count * 83492791)))
+						var roll: float = float(roll_seed % 1000) / 1000.0
+						if roll < friction_p:
+							_social_friction_last_tick_by_pair[pair_key] = GameManager.tick_count
+							da.modify_character_opinion(db_id, -2)
+							db.modify_character_opinion(da_id, -2)
+							da.trust[db_id] = clampf(float(da.trust.get(db_id, 50.0)) - 1.6, 0.0, 100.0)
+							db.trust[da_id] = clampf(float(db.trust.get(da_id, 50.0)) - 1.6, 0.0, 100.0)
+							da.update_social_memory(db_id, -0.45, 0.0, 0.14, -0.08, "social_friction")
+							db.update_social_memory(da_id, -0.45, 0.0, 0.14, -0.08, "social_friction")
+							if wm_budget > 0:
+								WorldMemory.record_event({
+									"type": "social_friction",
+									"category": "social",
+									"severity": 2,
+									"tick": GameManager.tick_count,
+									"a": da_id,
+									"b": db_id,
+									"a_name": da.display_name,
+									"b_name": db.display_name,
+									"chemistry": chemistry,
+									"mood_floor": low_mood,
+									"region": _WM._region_key(da.tile_pos.x, da.tile_pos.y),
+									"tile": {"x": da.tile_pos.x, "y": da.tile_pos.y},
+								})
+								wm_budget -= 1
+							if PawnConsciousness != null and consciousness_budget > 0:
+								var a_assoc: Array[int] = [db_id]
+								PawnConsciousness.record_memory(
+										da_id,
+										"social_friction",
+										"Tension with %s" % db.display_name,
+										-22.0,
+										5,
+										"social",
+										a_assoc,
+										da.tile_pos,
+								)
+								consciousness_budget -= 1
+				if wm_budget > 0:
+					var n: int = _record_social_pair_events(da, db, wm_budget)
+					wm_budget -= n
+				if PawnConsciousness != null and consciousness_budget > 1 and chemistry >= 0.65 and rapport_gain >= 16:
+					var a_assoc2: Array[int] = [db_id]
+					var b_assoc2: Array[int] = [da_id]
+					PawnConsciousness.record_memory(
+							da_id,
+							"social_bonding",
+							"Felt close to %s" % db.display_name,
+							14.0 + chemistry * 10.0,
+							5,
+							"social",
+							a_assoc2,
+							da.tile_pos,
+					)
+					PawnConsciousness.record_memory(
+							db_id,
+							"social_bonding",
+							"Felt close to %s" % da.display_name,
+							14.0 + chemistry * 10.0,
+							5,
+							"social",
+							b_assoc2,
+							db.tile_pos,
+					)
+					consciousness_budget -= 2
+				if pair_budget <= 0:
+					exhausted = true
+					break
+	_social_cell_cursor = (_social_cell_cursor + cells_this_pass) % crowded_cells.size()
 
 
 func _process_reproduction_tick() -> void:
@@ -2640,7 +4207,7 @@ func _process_reproduction_tick() -> void:
 func _update_pawn_influence_tick() -> void:
 	if _pawn_spawner == null:
 		return
-	var living: Array[Pawn] = []
+	var living: Array[HeelKawnian] = []
 	for p in _pawn_spawner.pawns:
 		if p != null and is_instance_valid(p) and p.data != null:
 			living.append(p)
@@ -2651,6 +4218,53 @@ func _update_pawn_influence_tick() -> void:
 
 ## Best region: max [CulturalMemory] reputation, then min [WorldPersistence] scar, then lowest region_key.
 ## Tile: first passable plains/forest on main landmass, row-major within that region, not occupied.
+## OPTIMIZED VERSION: Sample fewer regions, early exit on good enough tile
+func _find_generational_spawn_tile_optimized() -> Vector2i:
+	var out: Vector2i = Vector2i(-1, -1)
+	var comp: int = _world.pathfinder.largest_component_id()
+	if comp < 0:
+		return out
+	
+	# OPTIMIZATION: Sample only 25% of regions (every other in each direction)
+	var nrx: int = int((WorldData.WIDTH + 15) / 16.0)
+	var nry: int = int((WorldData.HEIGHT + 15) / 16.0)
+	var best_rk: int = 0x7FFFFFFF
+	var best_rep: int = -9999
+	var best_sl: int = 9999
+	
+	# Randomized sampling pattern based on tick for variety
+	var sample_offset: int = int(GameManager.tick_count / GENERATION_TICKS)
+	for ry in range(0, nry, 2):  # Every other row
+		for rx in range(0, nrx, 2):  # Every other column
+			var x0: int = ((rx + sample_offset) % nrx) * 16
+			var y0: int = ((ry + sample_offset) % nry) * 16
+			var rk: int = _WM._region_key(x0, y0)
+			var t1: Vector2i = _first_valid_gen_tile_in_block(x0, y0, comp)
+			if t1.x < 0:
+				continue
+			var rep: int = CulturalMemory.get_region_reputation(rk)
+			var sl: int = int(WorldPersistence.get_region_persistence(rk).get("scar_level", 0))
+			var take: bool = false
+			if rep > best_rep:
+				take = true
+			elif rep == best_rep and sl < best_sl:
+				take = true
+			elif rep == best_rep and sl == best_sl and rk < best_rk:
+				take = true
+			if take:
+				best_rk = rk
+				best_rep = rep
+				best_sl = sl
+				out = t1
+			# EARLY EXIT: Good enough tile found (high rep, low scar)
+			if rep >= 50 and sl <= 1:
+				return out
+	if out.x < 0:
+		return Vector2i(-1, -1)
+	return out
+
+
+## Original full-scan version kept for reference
 func _find_generational_spawn_tile() -> Vector2i:
 	var out: Vector2i = Vector2i(-1, -1)
 	var comp: int = _world.pathfinder.largest_component_id()
@@ -2738,7 +4352,7 @@ func _init_ambient_audio() -> void:
 func _update_ambient_target() -> void:
 	var is_night: bool = DayNightCycle.is_night_for_tick(GameManager.tick_count)
 	_ambient_freq_target = 76.0 if is_night else 112.0
-	_ambient_freq_target += AgeMemory.get_ambient_freq_shift()
+	_ambient_freq_target += MemoryManager.get_ambient_freq_shift()
 	if _enemy_spawner != null:
 		var threat: float = float(_enemy_spawner.get_enemy_count())
 		_ambient_freq_target += min(28.0, threat * 1.8)
@@ -2771,12 +4385,12 @@ func _get_meaning_ambient_mood_target() -> float:
 	var m: float
 	var sv: Variant = SettlementMemory.get_settlement_at_region(rk)
 	var st_here: String = ""
-	var intent_here: int = IntentMemory.INTENT_HOLD
+	var intent_here: int = MemoryManager.get_intent_hold()
 	if sv is Dictionary:
-		_meaning_style_bias = SettlementPlanner.get_culture_audio_bias_for_settlement(sv as Dictionary)
+		_meaning_style_bias = SettlementManager.get_culture_audio_bias_for_settlement(sv as Dictionary)
 		st_here = str((sv as Dictionary).get("state", ""))
 		var ckr_here: int = int((sv as Dictionary).get("center_region", -1))
-		intent_here = int(IntentMemory.settlement_intent.get(ckr_here, IntentMemory.INTENT_HOLD))
+		intent_here = int(MemoryManager.get_settlement_intent().get(ckr_here, MemoryManager.get_intent_hold()))
 		
 		# Settlement identity depth: mood reflects settlement vitality
 		var work_focus: String = str((sv as Dictionary).get("work_focus_phase", "unknown"))
@@ -2818,14 +4432,14 @@ func _get_meaning_ambient_mood_target() -> float:
 		else:
 			m = 0.4
 	if st_here != "permanently_abandoned":
-		if intent_here == IntentMemory.INTENT_GROW:
+		if intent_here == MemoryManager.get_intent_grow():
 			m = lerpf(m, 1.0, 0.08)
-		elif intent_here == IntentMemory.INTENT_ABANDON:
+		elif intent_here == MemoryManager.get_intent_abandon():
 			m = lerpf(m, 0.0, 0.12)
 	var rep: int = CulturalMemory.get_region_reputation(rk)
 	if rep <= -2:
 		m = lerpf(m, 0.1, 0.38)
-	var myth_s: int = MythMemory.get_region_myth_state(rk)
+	var myth_s: int = MemoryManager.get_region_myth_state(rk)
 	if myth_s == 1:
 		m = lerpf(m, 0.0, 0.1)
 	elif myth_s == -1:
@@ -2838,6 +4452,11 @@ func _update_camera_meaning_bias(delta: float) -> void:
 		return
 	if Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE):
 		return
+	# Throttle: camera bias changes slowly, no need to recalculate every frame
+	_meaning_cam_bias_timer += delta
+	if _meaning_cam_bias_timer < 0.2:
+		return
+	_meaning_cam_bias_timer = 0.0
 	var vel: Vector2 = Vector2.ZERO
 	for s in SettlementMemory.settlements:
 		if s is not Dictionary:
@@ -2853,24 +4472,24 @@ func _update_camera_meaning_bias(delta: float) -> void:
 		var tcy: int = ((ckr >> 16) & 0xFFFF) * 16 + 8
 		var target: Vector2 = _world.tile_to_world(Vector2i(tcx, tcy))
 		var to_t: Vector2 = target - _camera.global_position
-		var intent_s: int = int(IntentMemory.settlement_intent.get(ckr, IntentMemory.INTENT_HOLD))
+		var intent_s: int = int(MemoryManager.get_settlement_intent().get(ckr, MemoryManager.get_intent_hold()))
 		if st == "revivable":
 			var attract: float = MEANING_CAM_REVIV_P
-			if intent_s == IntentMemory.INTENT_GROW:
+			if intent_s == MemoryManager.get_intent_grow():
 				attract *= 1.14
-			elif intent_s == IntentMemory.INTENT_ABANDON:
+			elif intent_s == MemoryManager.get_intent_abandon():
 				attract *= 0.88
 			vel += to_t * attract
 		elif st == "permanently_abandoned":
 			var repel_perm: float = MEANING_CAM_PERM_ABAND_P
-			if intent_s == IntentMemory.INTENT_ABANDON:
+			if intent_s == MemoryManager.get_intent_abandon():
 				repel_perm *= 1.12
 			vel -= to_t * repel_perm
 		else:
 			var repel_ab: float = MEANING_CAM_ABAND_P
-			if intent_s == IntentMemory.INTENT_ABANDON:
+			if intent_s == MemoryManager.get_intent_abandon():
 				repel_ab *= 1.1
-			elif intent_s == IntentMemory.INTENT_GROW:
+			elif intent_s == MemoryManager.get_intent_grow():
 				repel_ab *= 0.92
 			vel -= to_t * repel_ab
 	var t0: Vector2i = _world.world_to_tile(_camera.global_position)
@@ -2888,7 +4507,7 @@ func _update_camera_meaning_bias(delta: float) -> void:
 		var cr: int = CulturalMemory.get_region_reputation(rk0)
 		if cr <= -2:
 			vel += (cam0 - rcenter) * (0.0002 * (float(mini(8, -2 - cr)) / 6.0))
-		var msc: int = MythMemory.get_region_myth_state(rk0)
+		var msc: int = MemoryManager.get_region_myth_state(rk0)
 		if msc == 1:
 			vel += (cam0 - rcenter) * 0.00011
 		elif msc == -1:
@@ -2950,7 +4569,19 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		return
 	# When the F10 creator menu is open, number keys are used for report labels.
 	# Ignore global gameplay hotkeys so menu interaction never changes sim speed.
+	# However, we must allow F10 to pass through so the menu can be closed.
 	if _creator_debug_menu != null and _creator_debug_menu.visible:
+		if event.keycode >= Key.KEY_0 and event.keycode <= Key.KEY_9:
+			return
+		# Let F10 through to close menu
+		if event.keycode == Key.KEY_F10:
+			pass  # Fall through to handle F10
+		else:
+			return
+	# ESC toggles settings panel (takes priority over other hotkeys)
+	if event.keycode == Key.KEY_ESCAPE:
+		if _settings_panel != null:
+			_settings_panel.toggle()
 		return
 	match event.keycode:
 		Key.KEY_QUOTELEFT:
@@ -2964,31 +4595,53 @@ func _unhandled_key_input(event: InputEvent) -> void:
 				_camera_follow_selected = false
 		Key.KEY_EQUAL:
 			if _hud != null:
-				_hud.toggle_hud_verbose()
+					_hud.toggle_hud_verbose()
 		Key.KEY_KP_ADD:
 			if _hud != null:
 				_hud.toggle_hud_verbose()
 		Key.KEY_SPACE:
 			GameManager.toggle_pause()
+		# PHASE 6: Speed controls disabled when incarnated (pawns can't control time)
 		Key.KEY_1:
+			if _is_player_incarnated():
+				print("[Main] Speed controls disabled during incarnation (pawns can't control time)")
+				return
 			if ALLOW_SPEED_NUMBER_HOTKEYS:
 				GameManager.set_speed_index(0)
 		Key.KEY_2:
+			if _is_player_incarnated():
+				print("[Main] Speed controls disabled during incarnation")
+				return
 			if ALLOW_SPEED_NUMBER_HOTKEYS:
 				GameManager.set_speed_index(1)
 		Key.KEY_3:
+			if _is_player_incarnated():
+				print("[Main] Speed controls disabled during incarnation")
+				return
 			if ALLOW_SPEED_NUMBER_HOTKEYS:
 				GameManager.set_speed_index(2)
 		Key.KEY_4:
+			if _is_player_incarnated():
+				print("[Main] Speed controls disabled during incarnation")
+				return
 			if ALLOW_SPEED_NUMBER_HOTKEYS:
 				GameManager.set_speed_index(3)
 		Key.KEY_5:
+			if _is_player_incarnated():
+				print("[Main] Speed controls disabled during incarnation")
+				return
 			if ALLOW_SPEED_NUMBER_HOTKEYS:
 				GameManager.set_speed_index(4)
 		Key.KEY_6:
+			if _is_player_incarnated():
+				print("[Main] Speed controls disabled during incarnation")
+				return
 			if ALLOW_SPEED_NUMBER_HOTKEYS:
 				GameManager.set_speed_index(5)
 		Key.KEY_7:
+			if _is_player_incarnated():
+				print("[Main] Speed controls disabled during incarnation")
+				return
 			if ALLOW_SPEED_NUMBER_HOTKEYS:
 				GameManager.set_speed_index(6)
 		Key.KEY_R:
@@ -2999,7 +4652,7 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		Key.KEY_T:
 			_pawn_spawner.print_stats()
 		Key.KEY_J:
-			JobManager.print_debug()
+			_toggle_settlement_mind_panel()
 		Key.KEY_I:
 			_print_stockpile()
 		Key.KEY_D:
@@ -3008,8 +4661,16 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		Key.KEY_F5:
 			_colony_save()
 		Key.KEY_F8:
-			_colony_load()
+			if event.shift_pressed:
+				_colony_load()
+	# TimeLapseRecorder removed during autoload consolidation
+			else:
+				_colony_load()
 		Key.KEY_F9:
+			# PHASE 6: Observer HUD disabled when incarnated (pawns don't see omniscient HUD)
+			if _is_player_incarnated():
+				print("[Main] Observer HUD disabled during incarnation (pawns don't have omniscient view)")
+				return
 			if event.shift_pressed:
 				_cycle_realm_crown_max_settlements()
 				if _observer_hud != null and _observer_hud.is_visible_state():
@@ -3017,6 +4678,10 @@ func _unhandled_key_input(event: InputEvent) -> void:
 				return
 			_toggle_observer_hud()
 		Key.KEY_F10:
+			# PHASE 6: Debug menu disabled when incarnated (pawns don't have debug menus)
+			if _is_player_incarnated():
+				print("[Main] F10 debug menu disabled during incarnation")
+				return
 			if _creator_debug_menu != null:
 				_creator_debug_menu.toggle_menu()
 		Key.KEY_F6:
@@ -3035,6 +4700,9 @@ func _unhandled_key_input(event: InputEvent) -> void:
 				_debug_grant_krond()
 		Key.KEY_M:
 			ColonySimServices.cycle_labor_stance()
+		KEY_C:
+			if _chronicle_feed != null:
+				_chronicle_feed.toggle()
 		Key.KEY_P:
 			request_incarnation_entry()
 		Key.KEY_BACKSPACE:
@@ -3068,6 +4736,17 @@ func _unhandled_key_input(event: InputEvent) -> void:
 				_set_designation_mode(DesignationMode.NONE)
 			elif _selected_pawn != null:
 				_set_selected_pawn(null)
+			else:
+				# Toggle pause menu when nothing else to cancel
+				if _main_menu != null:
+					if _main_menu._visible:
+						_main_menu.hide_menu()
+						if GameManager != null:
+							GameManager.resume()
+					else:
+						_main_menu.show_menu(true)
+						if GameManager != null:
+							GameManager.pause()
 		Key.KEY_HOME:
 			if _camera != null and _camera.has_method("reset_to_world_bounds"):
 				_camera.call("reset_to_world_bounds", _world)
@@ -3078,6 +4757,18 @@ func _unhandled_input(event: InputEvent) -> void:
 		var key: InputEventKey = event
 		if key.pressed:
 			_handle_key_input(key)
+			return
+	if event is InputEventScreenTouch:
+		_handle_screen_touch(event)
+		return
+	# Watch mode: camera/navigation works, and clicking a HeelKawnian
+	# shows their info panel. Only simulation-affecting clicks are blocked.
+	if _is_watch_mode():
+		if event is InputEventMouseButton:
+			if event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+				_handle_select_click_at(get_global_mouse_position())
+			get_viewport().set_input_as_handled()
+		return
 	if event is InputEventMouseMotion:
 		_update_hover_tile(event.position)
 		if _watch_pan_active and _camera != null:
@@ -3117,23 +4808,163 @@ func _unhandled_input(event: InputEvent) -> void:
 				if mb.pressed:
 					_on_right_press()
 
+	# Physics fallback for pawn selection
+	if not (event is InputEventMouseButton):
+		return
+	var mb := event as InputEventMouseButton
+	if mb.button_index != MOUSE_BUTTON_LEFT or not mb.pressed:
+		return
+
+	var screen_pos: Vector2 = mb.position
+	var world_pos: Vector2 = get_global_mouse_position()
+
+	var query := PhysicsPointQueryParameters2D.new()
+	query.position = world_pos
+	query.collide_with_areas = true
+	query.collide_with_bodies = true
+
+	var results: Array = get_world_2d().direct_space_state.intersect_point(query, 32)
+
+	last_click_screen_position = screen_pos
+	last_click_world_position = world_pos
+	last_click_method = "physics_query_fallback"
+	last_click_candidates_count = results.size()
+
+	var found_pawn: Node = null
+	for hit in results:
+		if not (hit is Dictionary):
+			continue
+		var collider: Object = hit.get("collider", null)
+		if collider == null:
+			continue
+		var n: Node = collider as Node
+		if n == null:
+			continue
+
+		if n.name == "ClickArea" and n.get_parent() != null:
+			found_pawn = n.get_parent()
+			break
+
+		var p: Node = n
+		while p != null:
+			if p.has_method("visual_truth_snapshot") or p.is_in_group("pawns") or p.is_in_group("heelkawnians"):
+				found_pawn = p
+				break
+			p = p.get_parent()
+		if found_pawn != null:
+			break
+
+	if found_pawn != null:
+		_record_pawn_click_selection(found_pawn, "physics_query_fallback", screen_pos, world_pos, results.size())
+	else:
+		last_selection_success = false
+		selection_manual_click_proven = false
+		last_selected_pawn_id = -1
+		last_selected_pawn_path = "none"
+		last_selection_failure_reason = "no_live_physics_candidate"
+
+
+func _handle_screen_touch(event: InputEventScreenTouch) -> void:
+	if event.pressed:
+		_touch_start_positions[event.index] = event.position
+		return
+	var start_pos: Vector2 = _touch_start_positions.get(event.index, event.position)
+	_touch_start_positions.erase(event.index)
+	if start_pos.distance_to(event.position) > _touch_tap_threshold_px():
+		return
+	var world_pos: Vector2 = _screen_to_world_position(event.position)
+	var tile: Vector2i = _world.world_to_tile(world_pos) if _world != null else Vector2i(-1, -1)
+	if _designation_mode != DesignationMode.NONE:
+		if tile.x >= 0:
+			_try_apply_designation_at(tile)
+			get_viewport().set_input_as_handled()
+		return
+	if _command_mode != null and _command_mode._zone_type != 0 and tile.x >= 0:
+		if _command_mode._zone_type == 4:
+			_commit_zone_rect(Rect2i(tile, Vector2i.ONE))
+		else:
+			_command_mode._paint_start = tile
+			_command_mode._paint_current = tile
+			_command_mode.commit_zone_paint()
+			_command_mode.set_zone_type(0)
+		get_viewport().set_input_as_handled()
+		return
+	_handle_select_click_at(world_pos)
+	get_viewport().set_input_as_handled()
+
 
 func _handle_key_input(key: InputEventKey) -> void:
+	if _is_watch_mode():
+		var allow_watch_transition: bool = (
+			(key.keycode == KEY_T and key.ctrl_pressed)
+			or (key.keycode == KEY_G and key.ctrl_pressed)
+			or (key.keycode == KEY_O)
+			or (key.keycode == KEY_ESCAPE)
+		)
+		if not allow_watch_transition:
+			return
 	match key.keycode:
 		KEY_I:
 			_toggle_region_inspector()
 		KEY_T:
-			_toggle_timeline_controls()
+			if key.ctrl_pressed:
+				_toggle_incarnation_mode()
+			else:
+				_toggle_timeline_controls()
+		KEY_R:
+			_toggle_trade_overview()
 		KEY_O:
 			_open_incarnation_picker()
 		KEY_L:
 			_toggle_chronicle_ledger()
+		KEY_TAB:
+			_toggle_inventory()
+		KEY_B:
+			_toggle_build_mode()
 		KEY_K:
 			_toggle_pawn_ai_inspector()
 		KEY_U:
 			_toggle_trait_shop()
+		KEY_N:
+			_toggle_consciousness_panel()
+		KEY_H:
+			_toggle_dialogue_panel()
+		KEY_V:
+			_toggle_country_view_mode()
+		Key.KEY_ESCAPE:
+			_handle_cancel_action()
 		KEY_F12:
 			_toggle_debug_panel()
+		KEY_Z:
+			if key.ctrl_pressed and _command_mode != null:
+				_cycle_zone_type()
+		KEY_G:
+			if key.ctrl_pressed:
+				_toggle_observer_mode()
+			elif key.shift_pressed and _command_mode != null:
+				_command_mode.set_zone_type(1)  # FORAGE_ZONE
+			elif _selected_pawn != null and is_instance_valid(_selected_pawn):
+				_camera_follow_selected = not _camera_follow_selected
+				if OS.is_debug_build():
+					print("[Main] Camera follow selection: %s" % _camera_follow_selected)
+			else:
+				_camera_follow_selected = false
+
+
+func _toggle_inventory() -> void:
+	if _inventory_ui != null:
+		if _inventory_ui.has_method("toggle_inventory"):
+			_inventory_ui.call("toggle_inventory")
+		else:
+			_inventory_ui.visible = not _inventory_ui.visible
+
+
+func _toggle_build_mode() -> void:
+	# Toggle between NONE and BUILD_BED as starting build mode
+	if _designation_mode == DesignationMode.NONE:
+		_set_designation_mode(DesignationMode.BUILD_BED)
+	else:
+		_set_designation_mode(DesignationMode.NONE)
 
 
 func _toggle_debug_panel() -> void:
@@ -3141,10 +4972,99 @@ func _toggle_debug_panel() -> void:
 		_ensure_debug_panel()
 	if _debug_panel != null and is_instance_valid(_debug_panel):
 		_debug_panel.visible = not _debug_panel.visible
+
+
+func _handle_cancel_action() -> void:
+	if _country_view_mode:
+		_country_view_mode = false
+		if _settlement_mind_panel != null and is_instance_valid(_settlement_mind_panel):
+			_settlement_mind_panel.close_panel()
+		print("[Main] Country View Mode: OFF")
+		return
+	if _avatar_panel != null and is_instance_valid(_avatar_panel) and _avatar_panel.visible:
+		_avatar_panel.close_panel()
+		return
+	if _consciousness_panel != null and is_instance_valid(_consciousness_panel) and _consciousness_panel.visible:
+		_consciousness_panel.close_panel()
+		return
+	if _settlement_mind_panel != null and is_instance_valid(_settlement_mind_panel) and _settlement_mind_panel.visible:
+		_settlement_mind_panel.close_panel()
+		return
+	if _dialogue_panel != null and is_instance_valid(_dialogue_panel) and _dialogue_panel.visible:
+		_dialogue_panel.close_panel()
+		return
+	if _is_dragging:
+		_cancel_drag()
+		return
+	if _designation_mode != DesignationMode.NONE:
+		_set_designation_mode(DesignationMode.NONE)
+		return
+	if _selected_pawn != null:
+		_set_selected_pawn(null)
+		if _hud != null:
+			_hud.hide_tile_history()
+		return
+	# If nothing else to cancel, maybe open pause menu (legacy)
+	pass
 		
 
 ## Debug: export chronicle to user://exports/chronicle_<tick>.json
 func _export_chronicle() -> void:
+	var tick: int = 0
+	if Engine.has_singleton("GameManager") and GameManager != null:
+		tick = GameManager.tick_count
+	var dir_path: String = "user://exports"
+	var da := DirAccess.open("user://")
+	if da != null:
+		da.make_dir_recursive("exports")
+	var file_path: String = "%s/chronicle_%d.json" % [dir_path, tick]
+	var ok: bool = false
+	if WorldMemory != null and WorldMemory.has_method("export_chronicle"):
+		ok = WorldMemory.export_chronicle(file_path)
+	if OS.is_debug_build():
+		print("[Main] Chronicle export -> %s  ok=%s" % [file_path, str(ok)])
+	if ok and _chronicle_ledger != null:
+		_chronicle_ledger.queue_free()
+
+## Cycle through zone designation types (Ctrl+Z)
+func _cycle_zone_type() -> void:
+	if _command_mode == null:
+		return
+	var current: int = _command_mode._zone_type
+	var next: int = (current + 1) % 5  # NONE, FORAGE, BUILD, DEFEND, STORAGE
+	_command_mode.set_zone_type(next)
+	var names: PackedStringArray = ["None", "Forage Zone", "Build Zone", "Defend Zone", "Storage Zone"]
+	if next == 0:  # NONE
+		_set_designation_mode(DesignationMode.NONE)
+	elif next == 4:  # STORAGE_ZONE
+		_set_designation_mode(DesignationMode.DESIGNATE_ZONE)
+	if OS.is_debug_build():
+		print("[Main] Zone type: %s" % names[next])
+
+
+## Handler for zone_painted signal — triggers overlay redraw
+func _on_zone_painted(_zone_type: String, _rect: Rect2i) -> void:
+	_queue_designation_redraw()
+
+
+func _on_structure_type_requested(structure_type: String) -> void:
+	if OS.is_debug_build():
+		print("[Main] Build structure requested: %s" % structure_type)
+	
+	match structure_type:
+		"bed": _set_designation_mode(DesignationMode.BUILD_BED)
+		"wall_wood", "wall_stone": _set_designation_mode(DesignationMode.BUILD_WALL)
+		"door_wood": _set_designation_mode(DesignationMode.BUILD_DOOR)
+		"shelter": _set_designation_mode(DesignationMode.BUILD_SHELTER)
+		"storage_hut": _set_designation_mode(DesignationMode.BUILD_STORAGE_HUT)
+		"fire_pit": _set_designation_mode(DesignationMode.BUILD_FIRE_PIT)
+		"workshop": _set_designation_mode(DesignationMode.BUILD_WORKSHOP)
+
+
+## Visual feedback when a command is issued to a pawn
+func _on_command_issued(pawn: HeelKawnian, order_type: String, target_tile: Vector2i) -> void:
+	if _command_indicator != null and _command_indicator.has_method("show_indicator"):
+		_command_indicator.show_indicator(target_tile, order_type)
 	var tick: int = 0
 	if Engine.has_singleton("GameManager") and GameManager != null:
 		tick = GameManager.tick_count
@@ -3216,11 +5136,45 @@ func _toggle_timeline_controls() -> void:
 
 
 func _toggle_chronicle_ledger() -> void:
-	if _chronicle_ledger != null:
+	if _chronicle_book != null:
+		_chronicle_book._toggle_visibility()
+	elif _chronicle_ledger != null:
 		_chronicle_ledger._toggle_visibility()
 
 
+func _toggle_trade_overview() -> void:
+	if _trade_overview == null:
+		var trade_overview_script: Script = load("res://scripts/ui/TradeOverviewPanel.gd") as Script
+		if trade_overview_script == null:
+			return
+		_trade_overview = trade_overview_script.new() as CanvasLayer
+		add_child(_trade_overview)
+	_trade_overview.toggle()
+
+
+func _on_seed_gallery_seed_selected(seed: int) -> void:
+	if WorldRNG != null and WorldRNG.has_method("configure_from_seed"):
+		WorldRNG.configure_from_seed(seed)
+	MemoryManager.footpath_clear()
+	if BuildingUsageTracker != null and BuildingUsageTracker.has_method("clear"):
+		BuildingUsageTracker.clear()
+	# SnowAccumulation and TimeLapseRecorder removed during autoload consolidation
+	_reroll_world()
+	_set_player_mode(PlayerMode.SPECTATOR)
+	_update_hud_mode_badge()
+	# TimeLapseRecorder removed during autoload consolidation
+	if _main_menu != null:
+		_main_menu.hide_menu()
+
+
+func _on_seed_gallery_closed() -> void:
+	if _main_menu != null:
+		_main_menu.show_menu()
+
+
 func _toggle_pawn_ai_inspector() -> void:
+	if not OS.is_debug_build():
+		return
 	if _pawn_ai_inspector != null:
 		_pawn_ai_inspector._toggle_visibility()
 
@@ -3237,11 +5191,9 @@ func _open_incarnation_picker() -> void:
 
 func _generate_incarnation_candidates() -> Array:
 	var candidates: Array = []
-	var pawns: Array = get_tree().get_nodes_in_group("pawns")
-	
+	var pawns: Array[HeelKawnian] = _pawn_spawner.get_all_pawns() if _pawn_spawner != null else PawnAccess.find_pawns()
+
 	for pawn in pawns:
-		if not (pawn is Pawn):
-			continue
 		if not is_instance_valid(pawn):
 			continue
 		if pawn.data == null:
@@ -3284,7 +5236,8 @@ func _init_phase8_proof_overlay() -> void:
 	add_child(_phase8_proof_overlay_layer)
 	_phase8_proof_overlay_text = RichTextLabel.new()
 	_phase8_proof_overlay_text.name = "Phase8ProofOverlayText"
-	_phase8_proof_overlay_text.bbcode_enabled = false
+	# bbcode_enabled disabled for runtime stability
+	# _phase8_proof_overlay_text.bbcode_enabled = false
 	_phase8_proof_overlay_text.fit_content = false
 	_phase8_proof_overlay_text.scroll_active = true
 	_phase8_proof_overlay_text.selection_enabled = false
@@ -3306,7 +5259,8 @@ func _init_phase8_proof_overlay() -> void:
 	_phase8_proof_overlay_text.text = last_line
 	_spatial_profile_overlay_text = RichTextLabel.new()
 	_spatial_profile_overlay_text.name = "SpatialProfileOverlayText"
-	_spatial_profile_overlay_text.bbcode_enabled = false
+	# bbcode_enabled disabled for runtime stability
+	# _spatial_profile_overlay_text.bbcode_enabled = false
 	_spatial_profile_overlay_text.fit_content = false
 	_spatial_profile_overlay_text.scroll_active = false
 	_spatial_profile_overlay_text.selection_enabled = false
@@ -3346,13 +5300,16 @@ func _refresh_spatial_profile_overlay() -> void:
 		return
 	if _spatial_profile_overlay_text == null or not is_instance_valid(_spatial_profile_overlay_text):
 		return
-	var spatial_stats: Dictionary = SpatialManager.get_stats() if SpatialManager != null else {}
-	var total_chunks: int = int(spatial_stats.get("total_chunks", 0))
-	var active_chunks: int = int(spatial_stats.get("active_chunks", 0))
-	var culled_entities: int = int(spatial_stats.get("culled_entities", spatial_stats.get("culled_count", 0)))
-	_spatial_profile_overlay_text.text = "Spatial: %d/%d | Culled Entities: %d" % [
-		active_chunks, total_chunks, culled_entities
-	]
+
+
+func _init_performance_monitor() -> void:
+	# Create performance monitor overlay (toggle with F4)
+	var pm_script := load("res://tools/diagnose/PerformanceMonitor.gd") as Script
+	if pm_script != null:
+		_performance_monitor = pm_script.new() as PerformanceMonitorUI
+		if _performance_monitor != null:
+			add_child(_performance_monitor)
+			_performance_monitor.set_visible_custom(false)  # Start hidden
 
 
 func _center_tile_from_region_key(center_region: int) -> Vector2i:
@@ -3427,19 +5384,19 @@ func _spawn_research_particles(settlement_id: int, tech_id: String, completed: b
 	cleanup.start()
 
 
-func _on_research_started(settlement_id: int, tech_id: String, _started_tick: int) -> void:
-	# Keep start/progress handlers connected for future ambient pulses, but do not
-	# emit particles here (completion-only burst by spec).
+func _on_research_started(tech_id: String) -> void:
+	# TechnologySystem emits only the tech_id currently; refresh overlay.
 	_refresh_spatial_profile_overlay()
 
 
-func _on_research_progressed(settlement_id: int, tech_id: String, _spent_points: int, _cost: int, progress: float) -> void:
-	# Completion-only visual burst; no per-progress particle spam.
+func _on_research_progressed(tech_id: String, progress: float, cost: int) -> void:
+	# TechnologySystem emits (tech_id, progress, cost); refresh overlay.
 	_refresh_spatial_profile_overlay()
 
 
-func _on_research_completed(settlement_id: int, tech_id: String, _cost: int) -> void:
-	_spawn_research_particles(settlement_id, tech_id, true, 1.0)
+func _on_research_completed(tech_id: String) -> void:
+	# TechnologySystem emits only tech_id; refresh overlay. Particle spawn
+	# requires settlement context which TechnologySystem doesn't currently provide.
 	_refresh_spatial_profile_overlay()
 
 
@@ -3478,7 +5435,20 @@ func _on_left_press() -> void:
 	if _hud != null:
 		_hud.hide_tile_history()
 	_update_hover_tile(get_viewport().get_mouse_position())
+	# Country View Mode: click to open settlement details
+	if _country_view_mode and _hover_tile.x >= 0:
+		_handle_country_view_click(_hover_tile)
+		get_viewport().set_input_as_handled()
+		return
 	if _designation_mode != DesignationMode.NONE:
+		if _hover_tile.x < 0:
+			return
+		_is_dragging = true
+		_drag_start = _hover_tile
+		_drag_current = _hover_tile
+		_queue_designation_redraw()
+		get_viewport().set_input_as_handled()
+	elif _command_mode != null and _command_mode._zone_type != 0:  # NONE
 		if _hover_tile.x < 0:
 			return
 		_is_dragging = true
@@ -3533,6 +5503,14 @@ func _on_right_press() -> void:
 		_set_designation_mode(DesignationMode.NONE)
 		get_viewport().set_input_as_handled()
 		return
+	# Command mode: if a pawn is selected, right-click issues a command
+	if _selected_pawn != null and is_instance_valid(_selected_pawn):
+		if _command_mode != null:
+			_command_mode.set_selected_pawn(_selected_pawn)
+			var world_pos: Vector2 = get_global_mouse_position()
+			if _command_mode.handle_right_click(world_pos):
+				get_viewport().set_input_as_handled()
+				return
 	var t: Vector2i = _world.world_to_tile(get_global_mouse_position())
 	if t.x >= 0 and t.y >= 0:
 		inspect_tile(t)
@@ -3573,6 +5551,17 @@ func _commit_drag() -> void:
 		_queue_designation_redraw()
 		return
 	var rect: Rect2i = _normalize_rect(start, end)
+	# CommandMode zone painting takes priority
+	if _command_mode != null and _command_mode._zone_type != 0:  # NONE
+		if _command_mode._zone_type == 4:  # STORAGE_ZONE
+			_commit_zone_rect(rect)
+		else:
+			_command_mode._paint_start = start
+			_command_mode._paint_current = end
+			_command_mode.commit_zone_paint()
+		_command_mode.set_zone_type(0)  # NONE
+		_queue_designation_redraw()
+		return
 	match _designation_mode:
 		DesignationMode.DESIGNATE_ZONE:
 			_commit_zone_rect(rect)
@@ -3697,7 +5686,7 @@ func _tear_down_all_zones() -> void:
 
 
 func _toggle_designation_mode(mode: int) -> void:
-	if not PLAYER_CAN_PLACE_STRUCTURES_AND_ZONES:
+	if not _can_player_place():
 		return
 	if _designation_mode == mode:
 		_set_designation_mode(DesignationMode.NONE)
@@ -3706,7 +5695,7 @@ func _toggle_designation_mode(mode: int) -> void:
 
 
 func _set_designation_mode(mode: int) -> void:
-	if not PLAYER_CAN_PLACE_STRUCTURES_AND_ZONES:
+	if not _can_player_place():
 		mode = DesignationMode.NONE
 	if _designation_mode == mode:
 		return
@@ -3733,10 +5722,14 @@ func _set_designation_mode(mode: int) -> void:
 
 static func _designation_mode_label(mode: int) -> String:
 	match mode:
-		DesignationMode.BUILD_BED:     return "Bed"
-		DesignationMode.BUILD_WALL:    return "Wall"
-		DesignationMode.BUILD_DOOR:    return "Door"
-		DesignationMode.DESIGNATE_ZONE: return "Zone"
+		DesignationMode.BUILD_BED:         return "Bed"
+		DesignationMode.BUILD_WALL:        return "Wall"
+		DesignationMode.BUILD_DOOR:        return "Door"
+		DesignationMode.BUILD_SHELTER:     return "Shelter"
+		DesignationMode.BUILD_STORAGE_HUT: return "Storage Hut"
+		DesignationMode.BUILD_FIRE_PIT:    return "Fire Pit"
+		DesignationMode.BUILD_WORKSHOP:    return "Workshop"
+		DesignationMode.DESIGNATE_ZONE:    return "Zone"
 	return ""
 
 
@@ -3750,6 +5743,8 @@ func _designation_action_label(mode: int) -> String:
 		return "Constructing %s Door%s" % [_designation_material_family_for_current_focus(), _designation_style_suffix_for_current_focus()]
 	if mode == DesignationMode.BUILD_BED:
 		return "Constructing Bed%s" % _designation_style_suffix_for_current_focus()
+	if mode in [DesignationMode.BUILD_SHELTER, DesignationMode.BUILD_STORAGE_HUT, DesignationMode.BUILD_FIRE_PIT, DesignationMode.BUILD_WORKSHOP]:
+		return "Constructing %s" % base_label
 	return base_label
 
 
@@ -3795,7 +5790,7 @@ func _handle_select_click_at(world_pos: Vector2) -> void:
 	if _pawn_spawner == null:
 		_set_selected_pawn(null)
 		return
-	var best: Pawn = null
+	var best: HeelKawnian = null
 	var best_d_sq: float = SELECT_PICK_RADIUS_PX * SELECT_PICK_RADIUS_PX
 	for p in _pawn_spawner.pawns:
 		if p == null or not is_instance_valid(p):
@@ -3811,7 +5806,55 @@ func _handle_select_click_at(world_pos: Vector2) -> void:
 		_set_selected_pawn(best)
 
 
-func _set_selected_pawn(p: Pawn) -> void:
+func select_pawn_from_pickable(pawn: HeelKawnian) -> void:
+	if pawn == null or not is_instance_valid(pawn):
+		return
+	if _draft_mode_active:
+		_handle_draft_click(pawn)
+	else:
+		_set_selected_pawn(pawn)
+		_record_pawn_click_selection(pawn, "area_input_event", get_global_mouse_position(), get_global_mouse_position(), 1)
+
+
+func _record_pawn_click_selection(pawn: Node, method: String, screen_pos: Vector2, world_pos: Vector2, candidates_count: int = 1) -> void:
+	last_click_screen_position = screen_pos
+	last_click_world_position = world_pos
+	last_click_method = method
+	last_click_candidates_count = candidates_count
+
+	if pawn == null:
+		last_selected_pawn_id = -1
+		last_selected_pawn_path = "none"
+		last_selection_success = false
+		selection_manual_click_proven = false
+		last_selection_failure_reason = "pawn_null"
+		return
+
+	var pawn_id: int = -1
+	if pawn.has_method("get_pawn_id"):
+		pawn_id = int(pawn.call("get_pawn_id"))
+	elif "pawn_id" in pawn:
+		pawn_id = int(pawn.get("pawn_id"))
+	elif "id" in pawn:
+		pawn_id = int(pawn.get("id"))
+
+	last_selected_pawn_id = pawn_id
+	last_selected_pawn_path = str(pawn.get_path())
+	last_selection_success = true
+	selection_manual_click_proven = true
+	last_selection_failure_reason = ""
+
+	if has_method("select_pawn"):
+		call("select_pawn", pawn)
+	elif has_method("_select_pawn"):
+		call("_select_pawn", pawn)
+	elif has_method("set_selected_pawn"):
+		call("set_selected_pawn", pawn)
+	elif "selected_pawn" in self:
+		set("selected_pawn", pawn)
+
+
+func _set_selected_pawn(p: HeelKawnian) -> void:
 	if _player_mode == PlayerMode.INCARNATED and p != null and _player_pawn != null and p != _player_pawn:
 		if OS.is_debug_build():
 			print("[Main] Incarnation locked to pawn #%d; ignore selection of #%d" % [get_player_pawn_id(), int(p.data.id) if p.data != null else -1])
@@ -3825,9 +5868,22 @@ func _set_selected_pawn(p: Pawn) -> void:
 	if _pawn_ai_inspector != null:
 		_pawn_ai_inspector.set_selected_pawn(_selected_pawn)
 	# Observer-first: selection is inspection only. Incarnation/control remains explicit via picker.
+	# Close other open panels when selecting a pawn to prevent overlapping overlays.
 	if _selected_pawn != null:
+		if _settlement_mind_panel != null and is_instance_valid(_settlement_mind_panel) and _settlement_mind_panel.visible:
+			_settlement_mind_panel.close_panel()
+		if _avatar_panel != null and is_instance_valid(_avatar_panel) and _avatar_panel.visible:
+			_avatar_panel.close_panel()
+		if _consciousness_panel != null and is_instance_valid(_consciousness_panel) and _consciousness_panel.visible:
+			_consciousness_panel.close_panel()
+		if _dialogue_panel != null and is_instance_valid(_dialogue_panel) and _dialogue_panel.visible:
+			_dialogue_panel.close_panel()
 		_player_pawn = _selected_pawn
 		_camera_follow_selected = true
+		if _command_mode != null:
+			_command_mode.set_selected_pawn(_selected_pawn)
+		if _pawn_name_labels != null:
+			_pawn_name_labels.set_selected_pawn(_selected_pawn)
 	elif _player_mode != PlayerMode.INCARNATED:
 		if _player_pawn == null or not is_instance_valid(_player_pawn) or _player_pawn.data == null:
 			_player_pawn = _first_live_pawn()
@@ -3845,6 +5901,11 @@ func _set_selected_pawn(p: Pawn) -> void:
 			print("[Main] Selection cleared")
 	if _info_panel != null:
 		_info_panel.bind_pawn(_selected_pawn)
+	# Playtest recording: log pawn selection
+	if _selected_pawn != null and _selected_pawn.data != null:
+		var _pr: Node = get_node_or_null("/root/PlaytestRecorder")
+		if _pr != null and _pr.has_method("record_pawn_selection"):
+			_pr.record_pawn_selection(int(_selected_pawn.data.id), _selected_pawn.data.display_name, _selected_pawn.data.tile_pos)
 
 
 func _sync_play_chrome() -> void:
@@ -3881,7 +5942,7 @@ func _ensure_player_pawn_assigned(force: bool = false) -> void:
 		return
 
 
-func _find_pawn_by_id(pawn_id: int) -> Pawn:
+func _find_pawn_by_id(pawn_id: int) -> HeelKawnian:
 	if _pawn_spawner == null or pawn_id < 0:
 		return null
 	for p in _pawn_spawner.pawns:
@@ -3890,7 +5951,7 @@ func _find_pawn_by_id(pawn_id: int) -> Pawn:
 	return null
 
 
-func _first_live_pawn() -> Pawn:
+func _first_live_pawn() -> HeelKawnian:
 	if _pawn_spawner == null:
 		return null
 	for p in _pawn_spawner.pawns:
@@ -3904,7 +5965,7 @@ func _restore_player_state(player_mode_value: int, player_pawn_id: int) -> void:
 		_set_selected_pawn(null)
 		_set_player_mode(PlayerMode.SPECTATOR)
 		return
-	var restored: Pawn = _find_pawn_by_id(player_pawn_id)
+	var restored: HeelKawnian = _find_pawn_by_id(player_pawn_id)
 	if restored != null:
 		_set_selected_pawn(restored)
 		_camera_follow_selected = true
@@ -3933,23 +5994,167 @@ func get_chronicler_pin_zone_id() -> String:
 	return _player_intent_pin_zone_id
 
 
-func get_player_pawn_id() -> int:
-	if _player_pawn == null or not is_instance_valid(_player_pawn) or _player_pawn.data == null:
-		return -1
-	return int(_player_pawn.data.id)
-
-
-func get_player_pawn() -> Pawn:
+func get_player_pawn() -> HeelKawnian:
 	if _player_pawn != null and is_instance_valid(_player_pawn):
 		return _player_pawn
 	return null
 
 
 ## HUD selection (clicked pawn). Not necessarily the incarnation body.
-func get_selected_pawn() -> Pawn:
+func get_selected_pawn() -> HeelKawnian:
 	if _selected_pawn != null and is_instance_valid(_selected_pawn):
 		return _selected_pawn
 	return null
+
+
+func get_visual_selection_truth() -> Dictionary:
+	var living: Array[HeelKawnian] = []
+	if _pawn_spawner != null:
+		if _pawn_spawner.has_method("get_alive_pawns"):
+			living = _pawn_spawner.get_alive_pawns()
+		else:
+			for p in _pawn_spawner.pawns:
+				if p != null and is_instance_valid(p) and p.data != null and not bool(p.data.is_dead):
+					living.append(p)
+	var with_sprite: int = 0
+	var with_texture: int = 0
+	var visible_count: int = 0
+	var clickable_count: int = 0
+	var fail_ids: Array[int] = []
+	var sample_paths: Array[String] = []
+	for p in living:
+		if p == null or not is_instance_valid(p):
+			continue
+		var snap: Dictionary = p.visual_truth_snapshot() if p.has_method("visual_truth_snapshot") else {}
+		var pawn_id: int = int(snap.get("pawn_id", int(p.data.id) if p.data != null else -1))
+		var ok_sprite: bool = bool(snap.get("sprite_node_exists", false))
+		var ok_texture: bool = bool(snap.get("texture_non_null", false))
+		var ok_visible: bool = bool(snap.get("visible", false)) and float(snap.get("effective_alpha", 0.0)) > 0.0
+		var ok_position: bool = bool(snap.get("world_position_valid", false))
+		var ok_clickable: bool = bool(snap.get("clickable", false))
+		var canvas_ok: bool = int(snap.get("canvas_layer", -999)) == 0
+		var z_ok: bool = int(snap.get("z_index", -999)) >= 0
+		if ok_sprite:
+			with_sprite += 1
+			if sample_paths.size() < 4:
+				sample_paths.append(str(snap.get("sprite_path", "")))
+		if ok_texture:
+			with_texture += 1
+		if ok_visible and ok_position and z_ok:
+			visible_count += 1
+		if ok_clickable:
+			clickable_count += 1
+		if not (ok_sprite and ok_texture and ok_visible and ok_position and ok_clickable and canvas_ok and z_ok):
+			fail_ids.append(pawn_id)
+	var selected_id: int = -1
+	if _selected_pawn != null and is_instance_valid(_selected_pawn) and _selected_pawn.data != null:
+		selected_id = int(_selected_pawn.data.id)
+	return {
+		"report": "VISUAL_SELECTION_TRUTH",
+		"living_pawns": living.size(),
+		"pawns_with_sprite_node": with_sprite,
+		"pawns_with_texture": with_texture,
+		"pawns_visible": visible_count,
+		"pawns_clickable": clickable_count,
+		"selection_capable_pawns": clickable_count,
+		"selected_pawn_id": selected_id,
+		"last_selected_pawn_path": last_selected_pawn_path,
+		"last_click_method": last_click_method,
+		"last_selection_success": last_selection_success,
+		"selection_manual_click_proven": selection_manual_click_proven,
+		"topmost_control_blocking_mouse": _topmost_control_blocking_mouse_label(),
+		"FAIL": fail_ids,
+		"sample_sprite_paths": sample_paths,
+		"pick_radius_px": SELECT_PICK_RADIUS_PX,
+	}
+
+
+func _topmost_control_blocking_mouse_label() -> String:
+	var vp: Viewport = get_viewport()
+	if vp == null:
+		return "no_viewport"
+	var c: Control = vp.gui_get_hovered_control()
+	while c != null:
+		if c.visible and c.is_visible_in_tree() and c.mouse_filter != Control.MOUSE_FILTER_IGNORE:
+			var filter_name: String = "STOP" if c.mouse_filter == Control.MOUSE_FILTER_STOP else "PASS"
+			return "%s mouse_filter=%s" % [str(c.get_path()), filter_name]
+		c = c.get_parent_control()
+	return "none"
+
+
+func get_colony_truth() -> Dictionary:
+	var formal: int = SettlementMemory.get_formal_settlement_count() if SettlementMemory != null else 0
+	var proto: int = SettlementMemory.get_proto_sites().size() if SettlementMemory != null else 0
+	var zones: int = StockpileManager.zone_count() if StockpileManager != null and StockpileManager.has_method("zone_count") else 0
+	var total_food_stockpile: int = StockpileManager.total_food() if StockpileManager != null and StockpileManager.has_method("total_food") else 0
+	var food_hands: int = _food_in_pawn_hands()
+	var beds: int = _world.bed_count() if _world != null and _world.has_method("bed_count") else 0
+	var fire_pits: int = ColonySimServices.get_colony_fire_pit_count() \
+			if ColonySimServices != null and ColonySimServices.has_method("get_colony_fire_pit_count") \
+			else _feature_count(TileFeature.Type.FIRE_PIT)
+	var housing_pressure: float = ColonySimServices.get_housing_pressure() if ColonySimServices != null else 0.0
+	var food_pressure: float = ColonySimServices.get_food_pressure() if ColonySimServices != null else 0.0
+	var warnings: Array[String] = []
+	var living: int = PawnAccess.find_alive_pawns().size()
+	if living > 0 and beds <= 0 and housing_pressure < 0.75:
+		warnings.append("housing_pressure_low_with_no_beds")
+	if living > 0 and beds >= living and housing_pressure > 0.05:
+		warnings.append("housing_pressure_high_despite_enough_beds")
+	var all_food: int = total_food_stockpile + food_hands
+	if living > 0 and all_food <= 0 and food_pressure < 0.90:
+		warnings.append("food_pressure_low_with_no_food_material")
+	if all_food >= living * 2 and food_pressure > 0.75:
+		warnings.append("food_pressure_high_despite_food_material")
+	var civ_warn: String = _civilization_material_warning(formal, zones, beds, fire_pits)
+	if not civ_warn.is_empty():
+		warnings.append(civ_warn)
+	return {
+		"report": "COLONY_TRUTH",
+		"formal_settlements": formal,
+		"proto_sites": proto,
+		"stockpile_zones": zones,
+		"beds": beds,
+		"fire_pits": fire_pits,
+		"total_food_stockpile": total_food_stockpile,
+		"food_in_pawn_hands": food_hands,
+		"housing_pressure": housing_pressure,
+		"food_pressure": food_pressure,
+		"warnings": warnings,
+	}
+
+
+func _food_in_pawn_hands() -> int:
+	var total: int = 0
+	if _pawn_spawner == null:
+		return total
+	for p in _pawn_spawner.get_alive_pawns():
+		if p == null or not is_instance_valid(p) or p.data == null:
+			continue
+		if p.data.is_carrying() and Item.is_food(int(p.data.carrying)):
+			total += int(p.data.carrying_qty)
+	return total
+
+
+func _feature_count(feature_type: int) -> int:
+	if _world == null or not _world.has_method("get_feature_counts"):
+		return 0
+	var counts: Dictionary = _world.get_feature_counts()
+	return int(counts.get(feature_type, 0))
+
+
+func _civilization_material_warning(formal: int, zones: int, beds: int, fire_pits: int) -> String:
+	if CivilizationStage == null:
+		return ""
+	var snap: Dictionary = CivilizationStage.get_world_stage_snapshot()
+	var stage: int = int(snap.get("stage", 0))
+	if stage >= CivilizationStage.STAGE_IRON_AGE and formal <= 0 and zones <= 0 and beds <= 0 and fire_pits <= 0:
+		return "civilization_stage_material_mismatch: stage=%s score=%d but settlements=0 stockpile_zones=0 beds=0 fire_pits=0" % [
+			str(snap.get("stage_name", "Unknown")),
+			int(snap.get("score", 0)),
+		]
+	return ""
+
+
 
 
 func get_player_profession_name() -> String:
@@ -4107,7 +6312,7 @@ func _revival_digest_for_cluster_region(world: World, region_key: int) -> Dictio
 	out1["revival_ready"] = bool(prof.get("revival_ready", false))
 	var sv: Variant = SettlementMemory.get_settlement_at_region(region_key)
 	if state_now == "revivable" and sv is Dictionary:
-		var gate: Dictionary = SettlementRebirth.get_rebirth_eligibility(world, sv as Dictionary)
+		var gate: Dictionary = SettlementManager.get_rebirth_eligibility(world, sv as Dictionary)
 		out1["rebirth_ok"] = bool(gate.get("ok", false))
 		out1["rebirth_reason"] = str(gate.get("reason", ""))
 	elif sv is not Dictionary:
@@ -4228,14 +6433,20 @@ func is_kernel_diagnostic_complete() -> bool:
 func _update_hover_tile(_screen_pos: Vector2) -> void:
 	if _world == null:
 		return
-	# Built-in handles camera transform + zoom for us.
-	var t: Vector2i = _world.world_to_tile(get_global_mouse_position())
+	# Use the active camera so both mouse and touch taps resolve to the same tile.
+	var t: Vector2i = _world.world_to_tile(_screen_to_world_position(_screen_pos))
 	if t == _hover_tile:
 		return
 	_hover_tile = t
 	_update_wall_path_preview()
 	if _designation_mode != DesignationMode.NONE:
 		_queue_designation_redraw()
+
+
+func _screen_to_world_position(screen_pos: Vector2) -> Vector2:
+	if _camera != null and _camera.has_method("get_screen_center_to_world"):
+		return _camera.call("get_screen_center_to_world", screen_pos)
+	return get_global_mouse_position()
 
 
 ## While wall mode is active, mark preview cells as A* solid so pawns detour
@@ -4278,9 +6489,10 @@ func _try_apply_designation_at(tile: Vector2i) -> bool:
 		DesignationMode.BUILD_BED:
 			if not _is_valid_bed_site(tile, main_component):
 				return false
-			JobManager.post(Job.Type.BUILD_BED, tile,
+			var bed_job: Job = JobManager.post(Job.Type.BUILD_BED, tile,
 				BUILD_BED_PRIORITY, BUILD_BED_WORK_TICKS)
-			return true
+			_stamp_player_designation_job(bed_job)
+			return bed_job != null
 		DesignationMode.BUILD_WALL:
 			var work_tile: Vector2i = _find_main_component_neighbor(tile, main_component)
 			if work_tile.x < 0 or not _is_valid_build_site(tile, main_component):
@@ -4290,6 +6502,7 @@ func _try_apply_designation_at(tile: Vector2i) -> bool:
 			if job == null:
 				return false
 			job.work_tile = work_tile
+			_stamp_player_designation_job(job)
 			# Treat future wall cells as blocked for A*; shove pawns who stand on them.
 			_world.pathfinder.set_job_construction_reservation(
 				tile.x, tile.y, true, _world.data
@@ -4313,6 +6526,7 @@ func _try_apply_designation_at(tile: Vector2i) -> bool:
 			if jdoor == null:
 				return false
 			jdoor.work_tile = wtd
+			_stamp_player_designation_job(jdoor)
 			return true
 	return false
 
@@ -4328,6 +6542,7 @@ func _tile_covered_by_any_stockpile(t: Vector2i) -> bool:
 ## Same predicate used by every player-stampable build (walls, doors, ad-hoc
 ## beds outside the auto-placer). Tile must be on the main landmass, passable
 ## right now, empty of other features, and not already in the job queue.
+## Walls can be built on TREE tiles since construction clears them.
 func _is_valid_build_site(t: Vector2i, main_component: int) -> bool:
 	if not _world.data.in_bounds(t.x, t.y):
 		return false
@@ -4337,7 +6552,8 @@ func _is_valid_build_site(t: Vector2i, main_component: int) -> bool:
 		return false
 	if _world.pathfinder.component_of(t) != main_component:
 		return false
-	if _world.data.get_feature(t.x, t.y) != TileFeature.Type.NONE:
+	var feat: int = _world.data.get_feature(t.x, t.y)
+	if feat != TileFeature.Type.NONE and feat != TileFeature.Type.TREE:
 		return false
 	if JobManager.has_job_at(t):
 		return false
@@ -4378,6 +6594,8 @@ func _queue_designation_redraw() -> void:
 func draw_designation_previews_on(ci: CanvasItem) -> void:
 	if _world == null or ci == null:
 		return
+	# Always draw registered zone overlays (even when not in designation mode)
+	_draw_registered_zones(ci)
 	if _designation_mode == DesignationMode.NONE:
 		return
 	# Resolve the rect we're previewing. During an active drag it's
@@ -4392,6 +6610,27 @@ func draw_designation_previews_on(ci: CanvasItem) -> void:
 		_draw_zone_preview(rect, ci)
 	else:
 		_draw_build_preview(rect, ci)
+
+
+## Draw registered zone overlays so the player can see designated areas.
+func _draw_registered_zones(ci: CanvasItem) -> void:
+	if ZoneRegistry == null:
+		return
+	var zone_colors: Dictionary = {
+		ZoneRegistry.ZoneType.FORAGE: Color(0.3, 0.85, 0.3, 0.18),
+		ZoneRegistry.ZoneType.BUILD: Color(0.85, 0.7, 0.2, 0.18),
+		ZoneRegistry.ZoneType.DEFEND: Color(0.85, 0.3, 0.3, 0.18),
+	}
+	var border_colors: Dictionary = {
+		ZoneRegistry.ZoneType.FORAGE: Color(0.3, 0.85, 0.3, 0.55),
+		ZoneRegistry.ZoneType.BUILD: Color(0.85, 0.7, 0.2, 0.55),
+		ZoneRegistry.ZoneType.DEFEND: Color(0.85, 0.3, 0.3, 0.55),
+	}
+	for zt: int in zone_colors:
+		for r: Rect2i in ZoneRegistry.zones_of_type(zt):
+			var area: Rect2 = _tiles_rect_to_world_rect(r)
+			ci.draw_rect(area, zone_colors[zt], true)
+			ci.draw_rect(area.grow(0.5), border_colors[zt], false, 1.0)
 
 
 ## Tinted solid rectangle for a pending Stockpile zone.
@@ -4443,6 +6682,9 @@ func _preview_tile_valid(t: Vector2i, main_component: int) -> bool:
 			return _is_valid_build_site(t, main_component)
 		DesignationMode.BUILD_DOOR:
 			return _is_valid_door_site(t, main_component)
+		DesignationMode.BUILD_FIRE_PIT, DesignationMode.BUILD_STORAGE_HUT, \
+		DesignationMode.BUILD_SHELTER, DesignationMode.BUILD_WORKSHOP:
+			return _is_valid_build_site(t, main_component)
 	return false
 
 
@@ -4457,9 +6699,15 @@ func _tiles_rect_to_world_rect(rect: Rect2i) -> Rect2:
 
 func _blueprint_feature_for_mode() -> int:
 	match _designation_mode:
-		DesignationMode.BUILD_BED:  return TileFeature.Type.BED
-		DesignationMode.BUILD_WALL: return TileFeature.Type.WALL
-		DesignationMode.BUILD_DOOR: return TileFeature.Type.DOOR
+		DesignationMode.BUILD_BED:         return TileFeature.Type.BED
+		DesignationMode.BUILD_WALL:        return TileFeature.Type.WALL
+		DesignationMode.BUILD_DOOR:        return TileFeature.Type.DOOR
+		DesignationMode.BUILD_FIRE_PIT:    return TileFeature.Type.FIRE_PIT
+		DesignationMode.BUILD_STORAGE_HUT: return TileFeature.Type.STORAGE_HUT
+		DesignationMode.BUILD_SHELTER:     # No feature for complex buildings yet, use a ghost color?
+			return TileFeature.Type.NONE
+		DesignationMode.BUILD_WORKSHOP:
+			return TileFeature.Type.NONE
 	return TileFeature.Type.NONE
 
 
@@ -4467,19 +6715,25 @@ func _reroll_world() -> void:
 	JobManager.clear_all()
 	SettlementRegistry.clear()
 	SettlementMemory.clear_persisted_governance_forms()
-	FragmentationManager.clear()
-	SchismManager.clear()
+	if _fragmentation_manager != null:
+		_fragmentation_manager.clear()
+	# SchismManager removed during autoload consolidation
 	WorldMemory.clear()
-	MythMemory.clear()
-	SacredMemory.clear()
+	MemoryManager.get_myth_memory().clear()
+	MemoryManager.get_sacred_memory().clear()
 	PlayerIntentQueue.clear()
+	MemoryManager.footpath_clear()
+	if BuildingUsageTracker != null and BuildingUsageTracker.has_method("clear"):
+		BuildingUsageTracker.clear()
+	# SnowAccumulation and TimeLapseRecorder removed during autoload consolidation
 	_reset_player_intent_observer_routing()
-	FactionRegistry.clear()
+	if FactionManager != null and is_instance_valid(FactionManager):
+		FactionManager.get_faction_registry().clear()
 	ChronicleLog.clear()
-	RoadMemory.clear()
-	TradeMemory.clear()
-	IntentMemory.clear()
-	AgeMemory.clear()
+	MemoryManager.get_road_memory().clear()
+	EconomyManager.clear_trade_memory()
+	MemoryManager.get_intent_memory().clear()
+	MemoryManager.get_age_memory().clear()
 	WorldPersistence.clear()
 	WorldMeaning.recompute()
 	WorldPersistence.recompute()
@@ -4496,34 +6750,58 @@ func _reroll_world() -> void:
 		_world.apply_ruins_from_persistence()
 		CulturalMemory.recompute(_world)
 		SettlementMemory.recompute(_world)
-		MythMemory.recompute(_world)
+		MemoryManager.get_myth_memory().recompute(_world)
 		_run_heavy_refresh_once_per_tick(func() -> void:
 			if is_instance_valid(_world):
 				_world.refresh_pawn_historic_path_weights()
 		)
+	# Clear new systems on world reroll
+	if RitualMagicSystem != null and RitualMagicSystem.has_method("clear"):
+		RitualMagicSystem.clear()
+	if MountSystem != null and MountSystem.has_method("clear"):
+		MountSystem.clear()
+	if NavalSystem != null and NavalSystem.has_method("clear"):
+		NavalSystem.clear()
+	if TerraformingSystem != null and TerraformingSystem.has_method("clear"):
+		TerraformingSystem.clear()
+	if WorldEconomyManager != null:
+		WorldEconomyManager._currency_phase = 0
 	var main_component: int = _world.pathfinder.largest_component_id()
 	# Place the stockpile BEFORE respawning pawns, so every pawn sees a valid
 	# stockpile reference the first time it ticks.
-	_place_stockpile(main_component)
-	_ensure_validation_session_seed_stockpile_overlaps_settlement()
+	# ORGANIC_CIVILIZATION: skip seeded bootstrap
+	if not ORGANIC_CIVILIZATION_ENABLED:
+		_place_stockpile(main_component)
+		_ensure_validation_session_seed_stockpile_overlaps_settlement()
+		_seed_starting_supplies()
+		_seed_initial_fire_pits(main_component)
+	else:
+		_ensure_validation_session_seed_stockpile_overlaps_settlement()
 	_pawn_spawner.respawn(_world, main_component)
 	_ensure_player_pawn_assigned()
 	Main._world_stabilization_until_tick = GameManager.tick_count + WORLD_STABILIZATION_TICKS
-	_seed_jobs_from_world()
+	# DORMANT WORLD: FogOfDiscovery handles job posting
+	_seed_jobs_for_discovered_area()
 	_react_to_mining_progress()
 	if _hud != null:
 		_hud.bind(_world, _pawn_spawner)
 	if _chronicle_ledger != null:
 		_chronicle_ledger.bind(_pawn_spawner)
+	if _chronicle_book != null:
+		_chronicle_book.bind(_pawn_spawner)
+	MemoryManager.footpath_bind_context(_world, _pawn_spawner)
+	if BuildingUsageTracker != null and BuildingUsageTracker.has_method("bind_context"):
+		BuildingUsageTracker.bind_context(_world, _pawn_spawner)
+	# SnowAccumulation and TimeLapseRecorder removed during autoload consolidation
 	_last_generation_tick = GameManager.tick_count
 	_world.set_meta("animal_spawner", _animal_spawner)
 	if is_instance_valid(_world):
-		IntentMemory.recompute(_world)
-		SettlementPlanner.plan(_world, self, true)
-		TradePlanner.plan(_world, self, true)
-		RoadMemory.flush_dirty_tiles(_world)
-		RemnantMemory.clear()
-		RemnantMemory.seed_births_from_current_world(_world)
+		MemoryManager.recompute_intent(_world)
+		SettlementManager.plan(_world, self, true)
+		EconomyManager.plan_trade_routes(_world, self, true)
+		MemoryManager.flush_dirty_tiles(_world)
+		MemoryManager.get_remnant_memory().clear()
+		MemoryManager.seed_births_from_current_world(_world)
 	# Defer only visual refresh; causal job setup stays before the next tick.
 	call_deferred("_reroll_heavy_phase2")
 
@@ -4533,6 +6811,154 @@ func _reroll_heavy_phase2() -> void:
 	if not is_instance_valid(_world):
 		return
 	_world.refresh_terrain_scar_tint()
+
+
+## Migrant arrival: a new HeelKawnian arrives from the wilderness.
+## Rate depends on existing population — more pawns = fewer migrants.
+## Natural limits. No hard cap.
+func _maybe_spawn_migrant() -> void:
+	if _world == null or _pawn_spawner == null:
+		return
+	var living: Array = PawnAccess.find_alive_pawns()
+	var pop: int = living.size()
+	# Migration rate: fewer pawns = more likely. 20 pawns = 50% chance, 40+ = 10%.
+	var chance: float = clampf(1.0 - float(pop) / 40.0, 0.1, 0.8)
+	if not WorldRNG.chance_for(&"migrant_arrival", chance, GameManager.tick_count):
+		return
+	var migrant: HeelKawnian = _pawn_spawner.spawn_migrant(_world)
+	if migrant == null:
+		return
+	# The migrant walks toward the nearest settlement naturally —
+	# their idle tick will claim jobs and they'll integrate organically.
+
+
+## Cancel unclaimed chop jobs while the colony is starving so forage/hunt can win claims.
+## Throttled: only runs every FOOD_CRISIS_COOLDOWN_TICKS to prevent job thrashing
+## (post/cancel loop) which wastes CPU and causes cancelled job count to balloon.
+func _trim_open_chop_jobs_under_food_crisis() -> void:
+	if JobManager == null or ColonySimServices == null:
+		return
+	if ColonySimServices.get_food_pressure() < 0.85:
+		return
+	var tick: int = GameManager.tick_count if GameManager != null else 0
+	var cooldown: int = _high_speed_interval(30, 100, 400)
+	if tick - _last_food_crisis_reprieve_tick < cooldown:
+		return
+	_last_food_crisis_reprieve_tick = tick
+	var trimmed: int = 0
+	for jv in JobManager.get_active_jobs_union():
+		if not (jv is Job):
+			continue
+		var j: Job = jv as Job
+		if j.type != Job.Type.CHOP or j.state != Job.State.OPEN:
+			continue
+		JobManager.cancel(j, "food_crisis_reprieve")
+		trimmed += 1
+		if trimmed >= 24:
+			break
+
+
+func _trim_excess_open_chop_when_prioritizing_builds() -> void:
+	if JobManager == null or ColonySimServices == null:
+		return
+	var cap: int = ColonySimServices.get_open_chop_job_cap()
+	var open_chop: int = JobManager.count_open_by_type(Job.Type.CHOP)
+	if open_chop <= cap:
+		return
+	var trimmed: int = 0
+	for jv in JobManager.get_active_jobs_union():
+		if not (jv is Job):
+			continue
+		var j: Job = jv as Job
+		if j.type != Job.Type.CHOP or j.state != Job.State.OPEN:
+			continue
+		JobManager.cancel(j, "build_priority_reprieve")
+		trimmed += 1
+		if open_chop - trimmed <= cap:
+			break
+
+
+## DORMANT WORLD: Seed harvest jobs for discovered tiles near living pawns.
+## Uses per-capita needs limits — not every resource gets a job.
+## Only scans tiles within a radius of each living pawn (not the whole 256x256 map).
+func _seed_jobs_for_discovered_area() -> void:
+	if FogOfDiscovery == null or _world == null or _world.data == null:
+		return
+	if _pawn_spawner == null:
+		return
+	# Per-capita limits: enough jobs to sustain the population
+	var pop: int = _pawn_spawner.pawns.size()
+	var max_forage: int = maxi(int(ceil(float(pop) * FogOfDiscovery.FOOD_JOBS_PER_PAWN * 0.7)), 3)
+	var max_hunt: int = maxi(int(ceil(float(pop) * FogOfDiscovery.FOOD_JOBS_PER_PAWN * 0.3)), 1)
+	var max_fish: int = maxi(int(ceil(float(pop) * FogOfDiscovery.FOOD_JOBS_PER_PAWN * 0.2)), 1)
+	var max_chop: int = maxi(int(ceil(float(pop) * FogOfDiscovery.WOOD_JOBS_PER_PAWN)), 2)
+	if ColonySimServices != null:
+		max_chop = mini(max_chop, ColonySimServices.harvest_chop_cap_for_discovered_seed(pop))
+	var max_mine: int = maxi(int(ceil(float(pop) * FogOfDiscovery.STONE_JOBS_PER_PAWN)), 1)
+	var food_press: float = ColonySimServices.get_food_pressure() if ColonySimServices != null else 0.0
+	var warmth_press: float = ColonySimServices.get_warmth_pressure() if ColonySimServices != null else 0.0
+	if food_press > 0.85:
+		max_chop = mini(max_chop, maxi(2, pop / 4))
+		max_forage = maxi(max_forage, maxi(6, int(ceil(float(pop) * 1.2))))
+		max_hunt = maxi(max_hunt, maxi(3, int(ceil(float(pop) * 0.5))))
+		max_fish = maxi(max_fish, maxi(2, int(ceil(float(pop) * 0.35))))
+		_trim_open_chop_jobs_under_food_crisis()
+	elif food_press < 0.20 and warmth_press > 0.15:
+		# Fed colony with cold camps: stop flooding the queue with endless chop/forage.
+		max_chop = mini(max_chop, maxi(2, int(pop / 5)))
+		max_forage = mini(max_forage, maxi(4, int(pop / 2)))
+		max_mine = mini(max_mine, maxi(2, int(pop / 4)))
+		_trim_excess_open_chop_when_prioritizing_builds()
+	elif ColonySimServices != null and ColonySimServices.should_throttle_harvest_seeding():
+		max_chop = mini(max_chop, ColonySimServices.harvest_chop_cap_for_discovered_seed(pop))
+		_trim_excess_open_chop_when_prioritizing_builds()
+	var forage_posted: int = 0
+	var hunt_posted: int = 0
+	var fish_posted: int = 0
+	var chop_posted: int = 0
+	var mine_posted: int = 0
+	# Only scan tiles near living pawns (radius 12), not the entire map
+	var scanned: Dictionary = {}
+	var SCAN_RADIUS: int = 12
+	for p in _pawn_spawner.pawns:
+		if not is_instance_valid(p) or not ("data" in p):
+			continue
+		var px: int = int(p.data.tile_pos.x)
+		var py: int = int(p.data.tile_pos.y)
+		for dy in range(-SCAN_RADIUS, SCAN_RADIUS + 1):
+			for dx in range(-SCAN_RADIUS, SCAN_RADIUS + 1):
+				var x: int = px + dx
+				var y: int = py + dy
+				if x < 0 or x >= WorldData.WIDTH or y < 0 or y >= WorldData.HEIGHT:
+					continue
+				var key: int = y * WorldData.WIDTH + x
+				if scanned.has(key):
+					continue
+				scanned[key] = true
+				if not FogOfDiscovery.is_discovered(x, y):
+					continue
+				var feature: int = _world.data.get_feature(x, y)
+				var tile: Vector2i = Vector2i(x, y)
+				if feature == TileFeature.Type.FERTILE_SOIL:
+					if forage_posted < max_forage and not JobManager.has_job_at(tile):
+						if _post_seeded_job(Job.Type.FORAGE, tile, FORAGE_PRIORITY, FORAGE_WORK_TICKS, "pawn_harvest_scan") != null:
+							forage_posted += 1
+				elif feature == TileFeature.Type.ORE_VEIN:
+					if mine_posted < max_mine and not JobManager.has_job_at(tile):
+						if _post_seeded_job(Job.Type.MINE, tile, MINE_PRIORITY, MINE_WORK_TICKS, "pawn_harvest_scan") != null:
+							mine_posted += 1
+				elif feature == TileFeature.Type.TREE:
+					if chop_posted < max_chop and not JobManager.has_job_at(tile):
+						if _post_seeded_job(Job.Type.CHOP, tile, CHOP_PRIORITY, CHOP_WORK_TICKS, "pawn_harvest_scan") != null:
+							chop_posted += 1
+				elif TileFeature.is_wildlife(feature):
+					if hunt_posted < max_hunt and not JobManager.has_job_at(tile):
+						if _post_seeded_job(Job.Type.HUNT, tile, HUNT_PRIORITY, _hunt_ticks_for(feature), "pawn_harvest_scan") != null:
+							hunt_posted += 1
+				elif feature == TileFeature.Type.RIVER:
+					if fish_posted < max_fish and not JobManager.has_job_at(tile):
+						if _post_seeded_job(Job.Type.FISH, tile, FISH_PRIORITY, FISH_WORK_TICKS, "pawn_harvest_scan") != null:
+							fish_posted += 1
 
 
 ## Walk the world's feature grid and post initial jobs. Only features on the
@@ -4546,6 +6972,7 @@ func _seed_jobs_from_world() -> void:
 	var mine_tiles: Array[Vector2i] = []
 	var chop_tiles: Array[Vector2i] = []
 	var hunt_tiles: Array[Vector2i] = []
+	var fishing_tiles: Array[Vector2i] = []
 	for y in range(WorldData.HEIGHT):
 		for x in range(WorldData.WIDTH):
 			var f: int = _world.data.get_feature(x, y)
@@ -4557,10 +6984,13 @@ func _seed_jobs_from_world() -> void:
 				chop_tiles.append(Vector2i(x, y))
 			elif TileFeature.is_wildlife(f):
 				hunt_tiles.append(Vector2i(x, y))
+			elif f == TileFeature.Type.RIVER:
+				fishing_tiles.append(Vector2i(x, y))
 	_sort_tiles_by_seeded_order(forage_tiles, &"seed_jobs:forage")
 	_sort_tiles_by_seeded_order(mine_tiles, &"seed_jobs:mine")
 	_sort_tiles_by_seeded_order(chop_tiles, &"seed_jobs:chop")
 	_sort_tiles_by_seeded_order(hunt_tiles, &"seed_jobs:hunt")
+	_sort_tiles_by_seeded_order(fishing_tiles, &"seed_jobs:fish")
 	var forage_posted: int = 0
 	var forage_skipped: int = 0
 	var mine_posted: int = 0
@@ -4569,6 +6999,7 @@ func _seed_jobs_from_world() -> void:
 	var chop_skipped: int = 0
 	var hunt_posted: int = 0
 	var hunt_skipped: int = 0
+	var fish_posted: int = 0
 	for tile in forage_tiles:
 		if forage_posted >= MAX_FORAGE_JOBS:
 			break
@@ -4583,7 +7014,7 @@ func _seed_jobs_from_world() -> void:
 				var rem_f: int = expiry_f - GameManager.tick_count
 				print("[JobCooldown] Suppressed %s at tile %s (cooldown remaining: %d)" % [Job.describe_type(Job.Type.FORAGE), tile, rem_f])
 			continue
-		var fj: Job = JobManager.post(Job.Type.FORAGE, tile, FORAGE_PRIORITY, FORAGE_WORK_TICKS)
+		var fj: Job = _post_seeded_job(Job.Type.FORAGE, tile, FORAGE_PRIORITY, FORAGE_WORK_TICKS, "world_feature_seed")
 		if fj != null:
 			_set_job_post_cooldown(tile)
 			forage_posted += 1
@@ -4602,7 +7033,7 @@ func _seed_jobs_from_world() -> void:
 				var rem_m: int = expiry_m - GameManager.tick_count
 				print("[JobCooldown] Suppressed %s at tile %s (cooldown remaining: %d)" % [Job.describe_type(Job.Type.MINE), tile, rem_m])
 			continue
-		var job: Job = JobManager.post(Job.Type.MINE, tile, MINE_PRIORITY, MINE_WORK_TICKS)
+		var job: Job = _post_seeded_job(Job.Type.MINE, tile, MINE_PRIORITY, MINE_WORK_TICKS, "world_feature_seed")
 		if job == null:
 			continue
 		job.work_tile = work_tile
@@ -4617,7 +7048,7 @@ func _seed_jobs_from_world() -> void:
 			chop_skipped += 1
 			continue
 		if _can_post_job_at(tile):
-			var cj: Job = JobManager.post(Job.Type.CHOP, tile, CHOP_PRIORITY, CHOP_WORK_TICKS)
+			var cj: Job = _post_seeded_job(Job.Type.CHOP, tile, CHOP_PRIORITY, CHOP_WORK_TICKS, "world_feature_seed")
 			if cj != null:
 				_set_job_post_cooldown(tile)
 				chop_posted += 1
@@ -4649,7 +7080,7 @@ func _seed_jobs_from_world() -> void:
 			if live_now_seed <= _hunt_reserve_for_species(species_seed):
 				continue
 			if _can_post_job_at(tile):
-				var hj: Job = JobManager.post(Job.Type.HUNT, tile, HUNT_PRIORITY, _hunt_ticks_for(feat))
+				var hj: Job = _post_seeded_job(Job.Type.HUNT, tile, HUNT_PRIORITY, _hunt_ticks_for(feat), "world_feature_seed")
 				if hj != null:
 					_set_job_post_cooldown(tile)
 					live_seed[species_seed] = maxi(0, live_now_seed - 1)
@@ -4661,11 +7092,22 @@ func _seed_jobs_from_world() -> void:
 					var expiry_hs: int = int(_job_post_cooldowns.get(_tile_job_key(tile), 0))
 					var rem_hs: int = expiry_hs - GameManager.tick_count
 					print("[JobCooldown] Suppressed %s at tile %s (cooldown remaining: %d)" % [Job.describe_type(Job.Type.HUNT), tile, rem_hs])
+	# FISH: river tiles -- pawn stands on or next to river
+	for tile in fishing_tiles:
+		if fish_posted >= MAX_FISH_JOBS:
+			break
+		if _world.pathfinder.component_of(tile) != main_component:
+			continue
+		if _can_post_job_at(tile):
+			var fj: Job = _post_seeded_job(Job.Type.FISH, tile, FISH_PRIORITY, FISH_WORK_TICKS, "world_feature_seed")
+			if fj != null:
+				_set_job_post_cooldown(tile)
+				fish_posted += 1
 	if OS.is_debug_build():
 		print(
-				"[Main] Seeded jobs: %d forage, %d mine, %d chop, %d hunt  (pool: %d fertile / %d ore / %d tree / %d wildlife; skipped: F%d M%d C%d H%d off-mainland)" %
-				[forage_posted, mine_posted, chop_posted, hunt_posted,
-					forage_tiles.size(), mine_tiles.size(), chop_tiles.size(), hunt_tiles.size(),
+				"[Main] Seeded jobs: %d forage, %d mine, %d chop, %d hunt, %d fish  (pool: %d fertile / %d ore / %d tree / %d wildlife / %d river; skipped: F%d M%d C%d H%d off-mainland)" %
+				[forage_posted, mine_posted, chop_posted, hunt_posted, fish_posted,
+					forage_tiles.size(), mine_tiles.size(), chop_tiles.size(), hunt_tiles.size(), fishing_tiles.size(),
 					forage_skipped, mine_skipped, chop_skipped, hunt_skipped]
 		)
 
@@ -4678,6 +7120,1615 @@ func _sort_tiles_by_seeded_order(tiles: Array[Vector2i], stream_name: StringName
 			return a.y * WorldData.WIDTH + a.x < b.y * WorldData.WIDTH + b.x
 		return key_a < key_b
 	)
+
+
+## Periodic construction job seeder: posts build/cook/plant jobs based on
+## what each settlement actually needs. Runs every ~200 ticks so pawns
+## build farms, walls, hearths, beds, etc. instead of only foraging.
+const SKIRMISH_RESOLVE_TICKS: int = 240
+const _SKIRMISH_BATTLE_PLANS: Array = [
+	"hold_the_line", "flank_at_dawn", "shield_wall", "feint_and_charge",
+]
+var _pending_skirmishes: Array[Dictionary] = []
+var _nav_dirty: bool = false  # batched nav notification for construction seed
+var _construction_seed_posts_since_log: int = 0
+var _last_construction_seed_log_tick: int = -10000
+var _construction_seed_cursor: int = 0
+## Bounded construction-seed telemetry for F10 (no per-tick spam).
+var _seed_diag_sites: int = 0
+var _seed_diag_expensive: int = 0
+var _seed_diag_posted: int = 0
+var _seed_diag_elapsed_usec: int = 0
+var _seed_diag_budget_usec: int = 0
+var _seed_diag_tick: int = -1
+## Per-section cost of the last seed pass (feature/priorities/pending/eval).
+var _seed_diag_sections: Dictionary = {}
+## Expensive scans that produced zero posts (the posted=0 pathology counter).
+var _seed_diag_zero_post_expensive: int = 0
+
+
+## Read-only seed telemetry for F10 ENGINE / diagnostics.
+func get_construction_seed_snapshot() -> Dictionary:
+	var secs: Dictionary = (_seed_diag_sections as Dictionary).duplicate(true) if _seed_diag_sections is Dictionary else {}
+	return {
+		"tick": _seed_diag_tick,
+		"sites_seen": _seed_diag_sites,
+		"expensive_scans": _seed_diag_expensive,
+		"expensive_cap": 2,
+		"posted": _seed_diag_posted,
+		"elapsed_usec": _seed_diag_elapsed_usec,
+		"budget_usec": _seed_diag_budget_usec,
+		"over_budget": _seed_diag_elapsed_usec > _seed_diag_budget_usec,
+		"zero_post_expensive": _seed_diag_zero_post_expensive,
+		"sections": secs,
+		"cursor": _construction_seed_cursor,
+	}
+var _feature_scan_cache: Dictionary = {}  # region_key -> {features, tick_cached}
+const FEATURE_SCAN_CACHE_TICKS: int = 600
+## Seeder evaluation caches: build priorities + ground spill per center. A
+## 10ms full rescan of UNCHANGED reality every 60 ticks is what produced
+## posted=0 warnings; TTL-gated reuse (invalidated on our own posts) keeps
+## causal reaction without the rescan.
+var _seeder_priorities_cache: Dictionary = {}  # center_rk -> {tick, pop, priorities}
+var _seeder_spill_cache: Dictionary = {}  # center_rk -> {tick, spill}
+const SEEDER_EVAL_CACHE_TICKS: int = 300
+var _last_planner_us: int = 0  # microseconds taken by last settlement planner pass
+var _planner_budget_gate_us: int = 12_000  # if last pass exceeded this, skip next pass
+
+func _count_pending_jobs_near(job_type: int, center: Vector2i, radius: int, cached_jobs: Array = []) -> int:
+	if JobManager == null:
+		return 0
+	var n: int = 0
+	var jobs: Array = cached_jobs if cached_jobs.size() > 0 else (JobManager.get_active_jobs_union() if JobManager.has_method("get_active_jobs_union") else [])
+	for jv in jobs:
+		if not (jv is Job):
+			continue
+		var j: Job = jv as Job
+		if job_type >= 0 and j.type != job_type:
+			continue
+		if maxi(absi(j.tile.x - center.x), absi(j.tile.y - center.y)) <= radius:
+			n += 1
+	return n
+
+
+func _count_pending_build_jobs_near(center: Vector2i, radius: int, cached_jobs: Array = [], threshold: int = 6) -> int:
+	if JobManager == null:
+		return 0
+	var n: int = 0
+	var jobs: Array = cached_jobs if cached_jobs.size() > 0 else (JobManager.get_active_jobs_union() if JobManager.has_method("get_active_jobs_union") else [])
+	for jv in jobs:
+		if not (jv is Job):
+			continue
+		var j: Job = jv as Job
+		if not _is_construction_or_craft_job_type(j.type):
+			continue
+		if maxi(absi(j.tile.x - center.x), absi(j.tile.y - center.y)) <= radius:
+			n += 1
+			if n >= threshold:
+				break  # Early exit: we only care if count >= threshold
+	return n
+
+
+func _is_construction_or_craft_job_type(job_type: int) -> bool:
+	match job_type:
+		Job.Type.BUILD_BED, Job.Type.BUILD_WALL, Job.Type.BUILD_DOOR, Job.Type.BUILD_FIRE_PIT, \
+		Job.Type.BUILD_STORAGE_HUT, Job.Type.BUILD_STOCKPILE, Job.Type.BUILD_SHELTER, Job.Type.BUILD_HEARTH, \
+		Job.Type.BUILD_MARKER_STONE, Job.Type.BUILD_SHRINE, Job.Type.BUILD_GRANARY, Job.Type.BUILD_FARM_WHEAT, \
+		Job.Type.BUILD_FARM_CORN, Job.Type.BUILD_FARM_VEGETABLES, Job.Type.BUILD_HERB_GARDEN, \
+		Job.Type.BUILD_WORKSHOP, Job.Type.BUILD_LOOM, Job.Type.BUILD_KILN, Job.Type.BUILD_SMELTER, \
+		Job.Type.BUILD_BOATYARD, Job.Type.BUILD_DOCK, Job.Type.BUILD_FISHERMAN_HUT, \
+		Job.Type.BUILD_APOTHECARY, Job.Type.BUILD_LIBRARY, Job.Type.BUILD_SCHOOL, \
+		Job.Type.BUILD_BARRACKS, Job.Type.BUILD_WATCHTOWER, Job.Type.BUILD_MARKET, Job.Type.BUILD_TRADING_POST, \
+		Job.Type.BUILD_ROAD, Job.Type.BUILD_CELLAR, Job.Type.BUILD_FORD, \
+		Job.Type.COOK_MEAT, Job.Type.COOK_FISH, Job.Type.COOK_BERRIES, Job.Type.PLANT_SEEDS, \
+		Job.Type.TEACH_SKILL, Job.Type.MAINTAIN_STRUCTURE:
+			return true
+		_:
+			return false
+
+
+## Stricter than AIAutoBuild._colony_survival_needs_met — gates ambition-phase seeding.
+func _seeder_survival_needs_met(center_rk: int = -1) -> bool:
+	if ColonySimServices == null:
+		return true
+	if ColonySimServices.get_food_pressure() > 0.60:
+		return false
+	if ColonySimServices.get_housing_pressure() > 0.70:
+		return false
+	if ColonySimServices.get_warmth_pressure(center_rk) > 0.40:
+		return false
+	return true
+
+
+## Compute defense pressure for a settlement — drives wall/fortification urgency.
+## Returns 0.0 (fully defended) to 1.0 (critically exposed).
+func _compute_defense_pressure(center_rk: int, walls: int, pending_walls: int, local_pop: int) -> float:
+	var total_walls: int = walls + pending_walls
+	if total_walls == 0:
+		return 1.0
+	var target_walls: int = 8 + local_pop * 2
+	var coverage: float = float(total_walls) / float(maxi(1, target_walls))
+	if coverage >= 1.0:
+		return 0.0
+	if coverage >= 0.5:
+		return 0.3
+	if coverage >= 0.25:
+		return 0.6
+	return 0.85
+
+
+## Derive settlement culture type from settlement dict for construction decisions.
+func _get_settlement_culture_for_construction(sd: Dictionary) -> int:
+	if SettlementPlanner == null:
+		return 0
+	return SettlementPlanner.get_culture_type_for_settlement(sd)
+
+
+## Culture-specific wall posting boost.
+func _culture_wall_post_boost(culture_type: int) -> int:
+	match culture_type:
+		SettlementPlanner.CULTURE_DEFENSIVE:
+			return 3
+		SettlementPlanner.CULTURE_CAUTIOUS:
+			return 1
+		_:
+			return 0
+
+
+## Threat-level boost for wall posting — checks DEFEND_ZONE density and enemy proximity.
+func _threat_level_wall_boost(center_rk: int, center_tile: Vector2i) -> int:
+	var boost: int = 0
+	if ZoneRegistry != null and ZoneRegistry.has_method("zones_of_type"):
+		var defend_zones = ZoneRegistry.zones_of_type(ZoneRegistry.ZoneType.DEFEND)
+		for z in defend_zones:
+			if z is Rect2:
+				var zr: Rect2 = z as Rect2
+				if zr.has_point(Vector2(center_tile.x, center_tile.y)):
+					boost += 2
+					break
+	if _enemy_spawner != null and is_instance_valid(_enemy_spawner):
+		var enemy_count: int = 0
+		for e in _enemy_spawner.get_children():
+			if e != null and is_instance_valid(e) and e.get("data") != null:
+				var e_tile: Vector2i = e.data.tile_pos
+				if maxi(absi(e_tile.x - center_tile.x), absi(e_tile.y - center_tile.y)) <= 20:
+					enemy_count += 1
+		if enemy_count >= 3:
+			boost += 2
+		elif enemy_count >= 1:
+			boost += 1
+	return boost
+
+
+func _seeder_ambition_blocked(center_rk: int = -1) -> bool:
+	if ColonySimServices == null:
+		return false
+	if not ColonySimServices.should_block_ambition_tier_build():
+		return false
+	if center_rk >= 0 and ColonySimServices.leader_may_skip_contentment_gate(center_rk):
+		return false
+	return true
+
+
+func _seeder_has_build_slot(_center_rk: int, jobs_this_settlement: int, job_cap: int) -> bool:
+	return jobs_this_settlement < job_cap
+
+
+func _seeder_track_post(center_rk: int, job_cap: int) -> void:
+	if ColonySimServices != null:
+		ColonySimServices.try_consume_settlement_build_slot(center_rk, job_cap)
+	# Our own post changed this center's reality: drop its cached evaluation
+	# so the next pass recomputes from fresh facts (dirty invalidation).
+	_seeder_priorities_cache.erase(center_rk)
+	_seeder_spill_cache.erase(center_rk)
+
+
+func _seeder_consume_build_slot(center_rk: int, job_cap: int) -> bool:
+	if ColonySimServices == null:
+		return true
+	return ColonySimServices.try_consume_settlement_build_slot(center_rk, job_cap)
+
+
+func _stamp_player_designation_job(job: Job) -> void:
+	if job == null:
+		return
+	job.reason = "player_designation"
+	job.visible_to = "all"
+	job.authority_scope = "nearby"
+	job.issuer_role = "player_intent"
+
+
+func _stamp_seeder_job(job: Job, reason: String, settlement_id: int = -1, visible_to: String = "settlement") -> void:
+	if job == null or JobManager == null:
+		return
+	var sid: int = settlement_id
+	if sid < 0 and WorldMemory != null and job.tile.x >= 0:
+		sid = SettlementMemory.get_stable_settlement_id_for_region(WorldMemory._region_key(job.tile.x, job.tile.y)) if SettlementMemory != null else -1
+	if sid >= 0:
+		job.settlement_id = sid
+		if WorldMemory != null:
+			job.region_key = WorldMemory._region_key(job.tile.x, job.tile.y)
+	var issuer_id: int = -1
+	if sid >= 0 and SettlementMemory != null:
+		issuer_id = SettlementMemory.get_construction_chief_pawn_id(sid)
+	JobManager.stamp_seeder_metadata(job, reason, visible_to, issuer_id)
+
+
+func _post_seeded_job(
+		jtype: int,
+		tile: Vector2i,
+		priority: int = 0,
+		work_ticks: int = 20,
+		reason: String = "world_seed",
+		visible_to: String = "nearby",
+		settlement_id: int = -1,
+		settlement_center: Vector2i = Vector2i(-99999, -99999),
+) -> Job:
+	var job: Job = null
+	if _world != null and _world.data != null:
+		if jtype == Job.Type.CHOP and _world.data.get_feature(tile.x, tile.y) != TileFeature.Type.TREE:
+			return null
+		if jtype == Job.Type.FORAGE and _world.data.get_feature(tile.x, tile.y) != TileFeature.Type.FERTILE_SOIL:
+			return null
+		if jtype == Job.Type.MINE and _world.data.get_feature(tile.x, tile.y) != TileFeature.Type.ORE_VEIN:
+			return null
+		if JobManager._is_construction_type(jtype) and settlement_center.x > -99990:
+			job = JobManager.post_build_deduped(jtype, tile, priority, work_ticks, settlement_center)
+		else:
+			job = JobManager.post(jtype, tile, priority, work_ticks)
+	if job != null:
+		_stamp_seeder_job(job, reason, settlement_id, visible_to)
+	return job
+
+
+## Post basic build jobs near the pawn cluster when no formal settlements exist yet.
+## This bootstraps the colony: fire pits for warmth, beds for shelter, storage
+## for supplies. Pawns gather materials directly from the environment (chop trees
+## for wood, mine ore for stone) until a stockpile exists.
+func _seed_bootstrap_jobs_near_pawn_cluster() -> void:
+	if _world == null or _world.data == null or _pawn_spawner == null:
+		return
+	# Find the center of the largest pawn cluster
+	var pawns: Array = _pawn_spawner.pawns
+	if pawns.is_empty():
+		return
+	var center_x: int = 0
+	var center_y: int = 0
+	var count: int = 0
+	for p in pawns:
+		if not is_instance_valid(p) or not ("data" in p):
+			continue
+		center_x += int(p.data.tile_pos.x)
+		center_y += int(p.data.tile_pos.y)
+		count += 1
+	if count == 0:
+		return
+	center_x = int(center_x / count)
+	center_y = int(center_y / count)
+	var center: Vector2i = Vector2i(center_x, center_y)
+	var features: Dictionary = HeelKawnianManager._scan_local_features(center, 12)
+	var beds: int = int(features.get("bed", 0))
+	var hearths: int = int(features.get("hearth", 0))  # FIRE_PIT features counted as "hearth"
+	var storage_huts: int = int(features.get("storage_hut", 0))
+	var nearby_pending: int = _count_pending_jobs_near(-1, center, 8, [])
+	var needs_survival_bootstrap: bool = hearths <= 0 \
+			or (StockpileManager != null and StockpileManager.zone_count() <= 0)
+	# Don't spam jobs if there are already enough pending (unless hearth/stockpile missing).
+	if nearby_pending >= 8 and not needs_survival_bootstrap:
+		return
+	# Fire pits: warmth coverage — ~1 per 4 cold uncovered pawns; at least 1 when none exist.
+	var cold_uncovered: int = ColonySimServices.count_cold_uncovered_pawns() if ColonySimServices != null else 0
+	var needed_fire_pits: int = 0
+	if hearths <= 0 and count > 0:
+		needed_fire_pits = 1
+	elif cold_uncovered > 0:
+		needed_fire_pits = hearths + int(ceil(float(cold_uncovered) / 4.0))
+	var warmth_satisfied: bool = hearths > 0 and cold_uncovered <= 0
+	if not warmth_satisfied and hearths < needed_fire_pits:
+		var stock_wood: int = StockpileManager.total_count_of(Item.Type.WOOD) if StockpileManager != null else 0
+		var stock_stone: int = StockpileManager.total_count_of(Item.Type.STONE) if StockpileManager != null else 0
+		var carried_wood: int = 0
+		for p in pawns:
+			if p != null and is_instance_valid(p) and p.data != null and int(p.data.carrying) == Item.Type.WOOD:
+				carried_wood += int(p.data.carrying_qty)
+		# Post when stockpiles, carried wood, or a small cluster can chop for fuel.
+		var allow_fire_post: bool = stock_wood + stock_stone > 0 or carried_wood >= 2 or count <= 8
+		if allow_fire_post:
+			var t: Vector2i = _find_build_tile_near(center, 4)
+			if t.x >= 0 and not JobManager.has_job_at(t):
+				_post_seeded_job(Job.Type.BUILD_FIRE_PIT, t, 5, 12, "warmth_coverage")
+	# First stockpile zone near the living cluster (proto camps have no formal settlement pass).
+	# Check HearthMemory first for organic pile pressure (roads-like pile formation).
+	# If pawns have been repeatedly trying to drop items at specific locations,
+	# create piles at those high-pressure locations instead of arbitrarily at the center.
+	if StockpileManager != null and StockpileManager.zone_count() <= 0:
+		var organic_pile_tile: Vector2i = _find_highest_pressure_pile_location(center, 12)
+		if organic_pile_tile.x >= 0:
+			call_deferred("_ensure_organic_pile", organic_pile_tile)
+		else:
+			call_deferred("_ensure_settlement_stockpile", center)
+	# Beds: only when macro housing pressure warrants (not blind pop/2).
+	var housing_press: float = ColonySimServices.get_housing_pressure() if ColonySimServices != null else 0.0
+	if housing_press > 0.35:
+		var needed_beds: int = maxi(2, int(ceil(float(count) * housing_press * 1.1)))
+		if beds < needed_beds:
+			var t: Vector2i = _find_build_tile_near(center, 4)
+			if t.x >= 0:
+				_post_seeded_job(Job.Type.BUILD_BED, t, 4, 10, "housing_pressure")
+	# Storage hut when storage pressure is elevated
+	var storage_press: float = ColonySimServices.get_storage_pressure() if ColonySimServices != null else 0.0
+	var storage_needed: int = 1 if storage_press > 0.2 or storage_huts <= 0 else 0
+	if storage_press > 0.25:
+		storage_needed = maxi(storage_needed, int(ceil(float(count) * storage_press * 0.35)) + 1)
+	if storage_huts < storage_needed:
+		var t: Vector2i = _find_build_tile_near(center, 4)
+		if t.x >= 0:
+			_post_seeded_job(Job.Type.BUILD_STORAGE_HUT, t, 3, 15, "storage_pressure")
+	var leader: Node = null
+	for p in pawns:
+		if p != null and is_instance_valid(p) and p.data != null:
+			leader = p
+			break
+	if leader != null:
+		_AUTHORITY_JOB_BOARD.post_critical_proto_survival_if_needed(leader, center)
+	_seed_bootstrap_survival_food_jobs(center, count)
+
+
+func _seed_bootstrap_survival_food_jobs(center: Vector2i, pop: int) -> void:
+	if JobManager == null or _world == null or _world.data == null:
+		return
+	var food_press: float = ColonySimServices.get_food_pressure() if ColonySimServices != null else 0.0
+	var stock_food: int = StockpileManager.total_food() if StockpileManager != null else 0
+	var zones: int = StockpileManager.zone_count() if StockpileManager != null else 0
+	if food_press < 0.70 and stock_food > pop:
+		return
+	var max_forage: int = maxi(6, int(ceil(float(pop) * 1.4)))
+	var max_hunt: int = maxi(3, int(ceil(float(pop) * 0.5)))
+	var max_fish: int = maxi(2, int(ceil(float(pop) * 0.35)))
+	if food_press >= 0.95 or (zones <= 0 and stock_food <= 0):
+		max_forage = maxi(max_forage, maxi(10, pop))
+		max_hunt = maxi(max_hunt, maxi(4, pop / 3))
+		max_fish = maxi(max_fish, 3)
+	var posted_forage: int = 0
+	var posted_hunt: int = 0
+	var posted_fish: int = 0
+	var radius: int = 14
+	for dy in range(-radius, radius + 1):
+		for dx in range(-radius, radius + 1):
+			if abs(dx) != radius and abs(dy) != radius:
+				continue
+			var t: Vector2i = center + Vector2i(dx, dy)
+			if not _world.data.in_bounds(t.x, t.y):
+				continue
+			if JobManager.has_job_at(t):
+				continue
+			var feat: int = int(_world.data.get_feature(t.x, t.y))
+			if feat == TileFeature.Type.FERTILE_SOIL and posted_forage < max_forage:
+				if _post_seeded_job(Job.Type.FORAGE, t, 8, 8, "bootstrap_food_pressure") != null:
+					posted_forage += 1
+			elif feat == TileFeature.Type.DEER and posted_hunt < max_hunt:
+				if _post_seeded_job(Job.Type.HUNT, t, 8, 12, "bootstrap_food_pressure") != null:
+					posted_hunt += 1
+			elif (feat == TileFeature.Type.RIVER or int(_world.data.get_biome(t.x, t.y)) == Biome.Type.WATER) \
+					and posted_fish < max_fish:
+				if _post_seeded_job(Job.Type.FISH, t, 7, 10, "bootstrap_food_pressure") != null:
+					posted_fish += 1
+			if posted_forage >= max_forage and posted_hunt >= max_hunt and posted_fish >= max_fish:
+				return
+	var features: Dictionary = HeelKawnianManager._scan_local_features(center, 12)
+	if int(features.get("hearth", 0)) > 0:
+		var cook_tile: Vector2i = _find_hearth_tile_near(center, 6)
+		if cook_tile.x >= 0 and not JobManager.has_job_at(cook_tile):
+			if stock_food <= 0 and _post_seeded_job(Job.Type.FORAGE, center, 9, 6, "bootstrap_food_pressure") != null:
+				pass
+			elif StockpileManager.total_count_of(Item.Type.MEAT) > 0:
+				_post_seeded_job(Job.Type.COOK_MEAT, cook_tile, 6, 8, "bootstrap_cook_pressure")
+			elif StockpileManager.total_count_of(Item.Type.BERRY) >= 2:
+				_post_seeded_job(Job.Type.COOK_BERRIES, cook_tile, 5, 5, "bootstrap_cook_pressure")
+
+
+# Cached feature scan: avoids re-scanning the same settlement every 60 ticks
+# when features haven't changed. Cache keyed by region key, invalidated after 600 ticks.
+## Cached build priorities per settlement center. Reused while nothing
+## material changed: same population AND same structure signature (from the
+## feature scan) AND within TTL. Any own post invalidates immediately.
+func _get_cached_build_priorities(center_rk: int, local_pop: int, features_sig: String, features: Dictionary, materials_crisis: bool) -> Dictionary:
+	var tick: int = GameManager.tick_count if GameManager != null else 0
+	if _seeder_priorities_cache.has(center_rk):
+		var c: Dictionary = _seeder_priorities_cache[center_rk]
+		if tick - int(c.get("tick", 0)) < SEEDER_EVAL_CACHE_TICKS and int(c.get("pop", -1)) == local_pop and str(c.get("sig", "")) == features_sig:
+			return c.get("priorities", {})
+	var pri: Dictionary = {}
+	if ColonySimServices != null:
+		pri = ColonySimServices.compute_settlement_build_priorities(center_rk, local_pop, features, materials_crisis)
+	_seeder_priorities_cache[center_rk] = {"tick": tick, "pop": local_pop, "sig": features_sig, "priorities": pri}
+	if _seeder_priorities_cache.size() > 64:
+		_seeder_priorities_cache.clear()
+	return pri
+
+
+## Cached ground-resource spill per settlement center (TTL-gated reuse).
+func _get_cached_ground_spill(center_rk: int) -> Dictionary:
+	var tick: int = GameManager.tick_count if GameManager != null else 0
+	if _seeder_spill_cache.has(center_rk):
+		var c: Dictionary = _seeder_spill_cache[center_rk]
+		if tick - int(c.get("tick", 0)) < SEEDER_EVAL_CACHE_TICKS:
+			return c.get("spill", {})
+	var spill: Dictionary = _world.sum_ground_resources(center_rk) if _world != null and _world.has_method("sum_ground_resources") else {}
+	_seeder_spill_cache[center_rk] = {"tick": tick, "spill": spill}
+	if _seeder_spill_cache.size() > 64:
+		_seeder_spill_cache.clear()
+	return spill
+
+
+func _get_cached_feature_scan(region_key: int, center_tile: Vector2i, radius: int) -> Dictionary:
+	var tick: int = GameManager.tick_count
+	if region_key in _feature_scan_cache:
+		var cached: Dictionary = _feature_scan_cache[region_key]
+		if tick - int(cached.get("tick_cached", 0)) < FEATURE_SCAN_CACHE_TICKS:
+			return cached.get("features", {})
+	var features: Dictionary = HeelKawnianManager._scan_local_features(center_tile, radius)
+	_feature_scan_cache[region_key] = {"features": features, "tick_cached": tick}
+	if _feature_scan_cache.size() > 50:
+		var keep: Dictionary = {}
+		for k in _feature_scan_cache:
+			var entry: Dictionary = _feature_scan_cache[k]
+			if tick - int(entry.get("tick_cached", 0)) < FEATURE_SCAN_CACHE_TICKS * 2:
+				keep[k] = entry
+		_feature_scan_cache = keep
+	return features
+
+
+## Pick a build tile for a new fire pit that actually covers a cold resident.
+## A hearth only reduces `cold_uncovered` if it lands within HEARTH_COVERAGE_RADIUS
+## of a cold pawn; posting near the settlement center scatters pits that never
+## resolve cold, which (with the old unbounded demand) drove endless fire pits.
+## Prefers a tile adjacent to a cold-uncovered pawn in this settlement, extended
+## toward center / existing structure; falls back to the old near-center pick.
+func _find_fire_pit_cover_tile(center_tile: Vector2i, center_rk: int, radius: int) -> Vector2i:
+	if _world == null or _world.data == null or _world.pathfinder == null:
+		return Vector2i(-1, -1)
+	var main_component: int = _world.pathfinder.largest_component_id()
+	var center_region: int = center_rk
+	var candidates: Array = []
+	for p in PawnAccess.find_alive_pawns():
+		if p == null or not is_instance_valid(p) or p.data == null:
+			continue
+		var tile: Vector2i = p.data.tile_pos
+		var pk: int = WorldMemory._region_key(tile.x, tile.y)
+		if SettlementMemory.get_center_region_for_region(pk) != center_region:
+			continue
+		if not ColonySimServices.has_method("tile_has_hearth_coverage"):
+			continue
+		if bool(ColonySimServices.call("tile_has_hearth_coverage", tile)):
+			continue
+		candidates.append(tile)
+	if candidates.is_empty():
+		return _find_build_tile_near(center_tile, radius)
+	# Prefer the candidate closest to the settlement center (compact growth), and
+	# the center-most is where existing structures concentrate.
+	candidates.sort_custom(func(a: Vector2i, b: Vector2i) -> bool:
+		return a.distance_squared_to(center_tile) < b.distance_squared_to(center_tile)
+	)
+	for anchor in candidates:
+		for r in range(1, 3):
+			for y in range(-r, r + 1):
+				for x in range(-r, r + 1):
+					if abs(x) != r and abs(y) != r:
+						continue
+					var t: Vector2i = anchor + Vector2i(x, y)
+					if not _is_valid_seeder_build_tile(t, main_component, false):
+						continue
+					if JobManager.has_job_at(t):
+						continue
+					return t
+	return _find_build_tile_near(center_tile, radius)
+
+
+func _seed_construction_jobs(frame_start_usec: int = -1) -> void:
+	if _world == null or _world.data == null:
+		return
+	var tick: int = GameManager.tick_count
+	if Main._world_stabilization_until_tick >= 0 and tick < Main._world_stabilization_until_tick:
+		return
+	if frame_start_usec >= 0 and _tick_budget_exceeded(frame_start_usec):
+		return
+	if not _world_time_lane_due("constr_seed_inner", 60, 0):
+		return
+	# Speed-aware budget: tight at high speed to avoid lag spikes
+	var _budget_speed: float = GameManager.game_speed if GameManager != null else 1.0
+	var budget_usec: int = 999999999
+	if _budget_speed >= 200.0: budget_usec = 2000
+	elif _budget_speed >= 100.0: budget_usec = 4000
+	elif _budget_speed >= 50.0: budget_usec = 8000
+	elif _budget_speed >= 26.0: budget_usec = 12000
+	else: budget_usec = 12000
+	var start_usec: int = Time.get_ticks_usec()
+
+	# Determine settlement context: formal, proto, or bootstrap
+	var settlements: Array = SettlementMemory.get_formal_settlements()
+	if settlements.is_empty():
+		settlements = SettlementMemory.get_proto_sites()
+		if settlements.is_empty():
+			_seed_bootstrap_jobs_near_pawn_cluster()
+			return
+
+	# BREAK BOOTSTRAP DEADLOCK: If settlement/proto exists but no stockpile,
+	# create one immediately. Without this, materials read as 0, no construction
+	# jobs are posted, and settlements can never formalize. This also seeds
+	# 5 wood + 3 stone so the material check below can proceed.
+	if StockpileManager != null and StockpileManager.zone_count() <= 0:
+		var center_tile: Vector2i = _settlement_center_tile_for_dict(settlements[0])
+		if center_tile.x >= 0:
+			_ensure_settlement_stockpile(center_tile)
+	
+	# EARLY EXIT: Check if we have minimum resources before doing expensive scans
+	var stock_wood: int = StockpileManager.total_count_of(Item.Type.WOOD) if StockpileManager != null else 0
+	var stock_stone: int = StockpileManager.total_count_of(Item.Type.STONE) if StockpileManager != null else 0
+	if stock_wood <= 1 and stock_stone <= 0:
+		return  # Can't build anything without materials
+	
+	# EARLY EXIT: Skip if all settlements are abandoned
+	var has_active_settlement: bool = false
+	for s in settlements:
+		if s is Dictionary:
+			var state: String = str(s.get("state", ""))
+			if state != "abandoned" and state != "permanently_abandoned":
+				has_active_settlement = true
+				break
+	if not has_active_settlement:
+		return
+	
+	var pending_counts: Dictionary = JobManager.get_pending_counts() if JobManager != null and JobManager.has_method("get_pending_counts") else {}
+	var _cached_active_jobs: Array = JobManager.get_active_jobs_union() if JobManager != null and JobManager.has_method("get_active_jobs_union") else []
+	var materials_crisis: bool = stock_wood <= 2 or stock_stone <= 2
+	var food_crit: bool = ColonySimServices != null and ColonySimServices.get_food_pressure() >= 0.85
+	if food_crit:
+		materials_crisis = true
+	if ColonySimServices != null:
+		ColonySimServices.begin_settlement_construction_pass()
+	# Pass-global queries, hoisted OUT of the per-settlement loop (tick-stable
+	# within one pass; hoisting is behavior-neutral and saves one full scan
+	# per settlement).
+	var _maint_candidates: Array = []
+	if BuildingUsageTracker != null and BuildingUsageTracker.has_method("get_due_maintenance_jobs"):
+		_maint_candidates = BuildingUsageTracker.get_due_maintenance_jobs(4)
+	var _at_risk_knowledge: Array = []
+	if KnowledgeSystem != null and KnowledgeSystem.has_method("get_at_risk_knowledge_types"):
+		_at_risk_knowledge = KnowledgeSystem.get_at_risk_knowledge_types()
+	_seed_diag_sections = {"feature_us": 0, "priorities_us": 0, "pending_us": 0, "eval_us": 0}
+
+	var posted: int = 0
+	var seeding_proto: bool = false
+	if settlements[0] is Dictionary and str(settlements[0].get("state", "")) == "":
+		seeding_proto = true
+	var settlements_seen: int = 0
+	var start_idx: int = _construction_seed_cursor % settlements.size()
+	var step: int = 0
+	# Bounded batches: at most 2 settlements do expensive scans per seed pass.
+	# The cursor round-robins, so coverage rotates across passes instead of
+	# scanning all 18 protos (feature scan + priorities + pending counts each)
+	# in one tick and blowing the 2ms budget with posted=0. Cheap skips
+	# (abandoned / no-pop / saturated) do not consume the expensive budget.
+	var expensive_done: int = 0
+	var expensive_cap: int = 2
+	for i in range(settlements.size()):
+		step = i
+		var s = settlements[(start_idx + step) % settlements.size()]
+		if not (s is Dictionary):
+			continue
+		var sd: Dictionary = s as Dictionary
+		var state: String = str(sd.get("state", ""))
+		if state == "abandoned" or state == "permanently_abandoned":
+			continue
+		var center_rk: int = int(sd.get("center_region", -1))
+		if center_rk < 0:
+			continue
+		var crx: int = center_rk & 0xFFFF
+		var cry: int = (center_rk >> 16) & 0xFFFF
+		var center_tile: Vector2i = Vector2i(crx * 16 + 8, cry * 16 + 8)
+		var local_pop: int = int(sd.get("population", 0))
+		if local_pop < 1:
+			continue
+		settlements_seen += 1
+
+		# EARLY EXIT: Skip expensive scan if settlement already has enough pending builds
+		var nearby_pending_builds: int = _count_pending_build_jobs_near(center_tile, 10, _cached_active_jobs)
+		if nearby_pending_builds >= 6:
+			continue
+		if expensive_done >= expensive_cap:
+			break
+		expensive_done += 1
+		
+		var scan_radius: int = 8
+		var t_feature0: int = Time.get_ticks_usec()
+		var features: Dictionary = _get_cached_feature_scan(center_rk, center_tile, scan_radius)
+		_seed_diag_sections["feature_us"] = int(_seed_diag_sections.get("feature_us", 0)) + (Time.get_ticks_usec() - t_feature0)
+
+		# BUDGET CHECK: After feature scan
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+
+		var t_prio0: int = Time.get_ticks_usec()
+		var features_sig: String = "%d/%d/%d/%d/%d/%d" % [
+			int(features.get("bed", 0)), int(features.get("wall", 0)),
+			int(features.get("hearth", 0)), int(features.get("storage_hut", 0)),
+			int(features.get("farm", 0)), int(features.get("workshop", 0))]
+		var build_priorities: Dictionary = _get_cached_build_priorities(
+				center_rk, local_pop, features_sig, features, materials_crisis)
+		_seed_diag_sections["priorities_us"] = int(_seed_diag_sections.get("priorities_us", 0)) + (Time.get_ticks_usec() - t_prio0)
+		
+		var beds: int = int(features.get("bed", 0))
+		var walls: int = int(features.get("wall", 0))
+		var doors: int = int(features.get("door", 0))
+		var hearths: int = int(features.get("hearth", 0))
+		var storage_huts: int = int(features.get("storage_hut", 0))
+		var farms: int = int(features.get("farm", 0))
+		var workshops: int = int(features.get("workshop", 0))
+		var granaries: int = int(features.get("granary", 0))
+		var apothecaries: int = int(features.get("apothecary", 0))
+		var libraries: int = int(features.get("library", 0))
+		var markets: int = int(features.get("market", 0))
+		var barracks: int = int(features.get("barracks", 0))
+		var cellars: int = int(features.get("cellar", 0))
+		# Count pending jobs for all relevant building types in ONE union pass
+		# (count_pending_by_types_near) instead of 19 separate full-union scans
+		# (count_pending_jobs_near). Same counts, ~19x fewer per-union passes over
+		# the active-job set — the dominant cost in the construction seeder at
+		# high speed.
+		var t_pend0: int = Time.get_ticks_usec()
+		var pending_by_type: Dictionary = {}
+		if JobManager != null and JobManager.has_method("count_pending_by_types_near"):
+			pending_by_type = JobManager.count_pending_by_types_near(center_tile, [
+				Job.Type.BUILD_BED, Job.Type.BUILD_WALL, Job.Type.BUILD_DOOR, Job.Type.BUILD_FIRE_PIT,
+				Job.Type.BUILD_STORAGE_HUT, Job.Type.BUILD_GRANARY, Job.Type.BUILD_FARM_WHEAT,
+				Job.Type.BUILD_WORKSHOP, Job.Type.BUILD_APOTHECARY, Job.Type.BUILD_MARKET,
+				Job.Type.BUILD_LIBRARY, Job.Type.BUILD_BARRACKS, Job.Type.BUILD_WATCHTOWER,
+				Job.Type.BUILD_SCHOOL, Job.Type.BUILD_TRADING_POST, Job.Type.BUILD_ROAD,
+				Job.Type.BUILD_CELLAR, Job.Type.TRADE_HAUL, Job.Type.TEACH_SKILL,
+				Job.Type.MAINTAIN_STRUCTURE,
+			], 12)
+		elif JobManager != null and JobManager.has_method("count_pending_jobs_near"):
+			# Fallback: legacy per-type scans (only if the single-pass helper is absent)
+			for jt in [Job.Type.BUILD_BED, Job.Type.BUILD_WALL, Job.Type.BUILD_DOOR, Job.Type.BUILD_FIRE_PIT, Job.Type.BUILD_STORAGE_HUT, Job.Type.BUILD_GRANARY, Job.Type.BUILD_FARM_WHEAT, Job.Type.BUILD_WORKSHOP, Job.Type.BUILD_APOTHECARY, Job.Type.BUILD_MARKET, Job.Type.BUILD_LIBRARY, Job.Type.BUILD_BARRACKS, Job.Type.BUILD_WATCHTOWER, Job.Type.BUILD_SCHOOL, Job.Type.BUILD_TRADING_POST, Job.Type.BUILD_ROAD, Job.Type.BUILD_CELLAR, Job.Type.TRADE_HAUL, Job.Type.TEACH_SKILL, Job.Type.MAINTAIN_STRUCTURE]:
+				pending_by_type[jt] = JobManager.count_pending_jobs_near(center_tile, jt, 12)
+		_seed_diag_sections["pending_us"] = int(_seed_diag_sections.get("pending_us", 0)) + (Time.get_ticks_usec() - t_pend0)
+		# BUDGET CHECK: After pending count pass, before job posting
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		# Ensure settlement has a stockpile zone — pawns need a local drop point
+		# Deferred: stockpile creation (add_child) is expensive in rendered mode
+		# Use settlement_id in the check so a stockpile owned by this settlement
+		# (even if > 16 tiles away) prevents redundant deferred creation requests.
+		var region_sid: int = SettlementMemory.get_stable_settlement_id_for_region(center_rk) if SettlementMemory != null else -1
+		if not _settlement_has_nearby_stockpile(center_tile, region_sid):
+			call_deferred("_ensure_settlement_stockpile", center_tile)
+		# Post a handful of jobs per settlement per cycle; this is a scheduler, not a flood-fill.
+		var jobs_this_settlement: int = 0
+		var base_job_cap: int = 4 if materials_crisis else 7
+		var maturity_bonus: int = mini(4, local_pop / 4)
+		var structure_bonus: int = mini(2, (beds + walls + hearths + farms) / 4)
+		# Surplus bonus: when resources are abundant, post more jobs to reduce hoarding
+		var surplus_bonus: int = 0
+		if stock_wood > 100 and stock_stone > 5:
+			surplus_bonus = mini(3, stock_wood / 100)
+		elif stock_wood > 50:
+			surplus_bonus = 1
+		var job_cap: int = int(build_priorities.get("job_cap", base_job_cap + maturity_bonus + structure_bonus + surplus_bonus))
+		if seeding_proto:
+			job_cap = mini(job_cap, 6)
+		var ambition_blocked: bool = _seeder_ambition_blocked(center_rk)
+		if seeding_proto:
+			var site_warmth_press: float = ColonySimServices.get_warmth_pressure(center_rk) if ColonySimServices != null else 0.0
+			ambition_blocked = site_warmth_press < 0.20 and float(build_priorities.get("storage_press", 0.0)) < 0.35
+		# Priority 0: Beds when housing crisis is critical (formal only — avoid wall-ring grey boxes on proto camps)
+		if not seeding_proto and ColonySimServices != null and ColonySimServices.get_housing_pressure() > 0.8 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var need_beds_crisis: int = maxi(3, int(ceil(float(local_pop) * 0.75)))
+			var pending_beds_crisis: int = int(pending_by_type.get(Job.Type.BUILD_BED, 0))
+			var beds_posted_this_cycle: int = 0
+			if beds + pending_beds_crisis < need_beds_crisis:
+				var house_posts: int = _post_house_blueprint_jobs(center_tile, mini(4, need_beds_crisis - beds - pending_beds_crisis), job_cap - jobs_this_settlement)
+				posted += house_posts
+				jobs_this_settlement += house_posts
+				beds_posted_this_cycle += mini(house_posts, 4)
+			while beds + pending_beds_crisis + beds_posted_this_cycle < need_beds_crisis and beds_posted_this_cycle < 2 and jobs_this_settlement < job_cap:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_BED, t, 8, 10, "housing_crisis", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						beds_posted_this_cycle += 1
+						pending_counts[Job.Type.BUILD_BED] = int(pending_counts.get(Job.Type.BUILD_BED, 0)) + 1
+					else:
+						break
+				else:
+					break
+		# Budget check after housing crisis (most expensive priority)
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		# Priority 1: Fire pit — warmth coverage, not pop/4. Skip when satisfied or cooking-only.
+		var hearths_needed: int = int(build_priorities.get("hearths_needed", 0))
+		var warmth_satisfied: bool = bool(build_priorities.get("warmth_satisfied", false))
+		var warmth_press: float = float(build_priorities.get("warmth_press", 0.0))
+		var pending_fire_pits: int = ColonySimServices.count_pending_fire_pits_in_region(center_rk, 10) \
+				if ColonySimServices != null else int(pending_by_type.get(Job.Type.BUILD_FIRE_PIT, 0))
+		if not warmth_satisfied and hearths + pending_fire_pits < hearths_needed and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var may_post_fire: bool = pending_fire_pits == 0
+			if ColonySimServices != null:
+				may_post_fire = ColonySimServices.can_seed_fire_pit(
+						center_rk, center_tile, hearths, hearths_needed)
+			if may_post_fire:
+				# Require some local materials before posting a new fire pit job for larger settlements
+				if stock_wood + stock_stone > 0 or local_pop <= 6:
+					var t: Vector2i = _find_fire_pit_cover_tile(center_tile, center_rk, 4)
+					if t.x >= 0 and not JobManager.has_job_at(t):
+						var j: Job = _post_seeded_job(Job.Type.BUILD_FIRE_PIT, t, 9, 12, "warmth_coverage", "settlement", center_rk)
+						if j != null:
+							posted += 1
+							jobs_this_settlement += 1
+							_seeder_track_post(center_rk, job_cap)
+							pending_counts[Job.Type.BUILD_FIRE_PIT] = int(pending_counts.get(Job.Type.BUILD_FIRE_PIT, 0)) + 1
+		# Priority 2: Wood pile (storage hut) vs food granary — route by ground spill type.
+		var storage_press: float = float(build_priorities.get("storage_press", 0.0))
+		var storage_needed: int = int(build_priorities.get("storage_needed", 0))
+		if ColonyBayesTree != null and ColonyBayesTree.has_method("get_build_priority_bonus"):
+			storage_needed = maxi(0, storage_needed + int(ColonyBayesTree.get_build_priority_bonus(Job.Type.BUILD_STORAGE_HUT, center_rk, features, local_pop, build_priorities)))
+		var ground_spill: Dictionary = _get_cached_ground_spill(center_rk)
+		var ground_wood: int = int(ground_spill.get("wood", 0))
+		var ground_food: int = int(ground_spill.get("food", 0))
+		var want_wood_pile: bool = ground_wood >= ground_food + 2 or storage_huts <= 0
+		var want_granary: bool = ground_food >= 2 or (granaries <= 0 and farms >= 1)
+		if storage_press > 0.25 and local_pop >= 1 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			if want_wood_pile and storage_huts < storage_needed:
+				var pending_storage: int = int(pending_by_type.get(Job.Type.BUILD_STORAGE_HUT, 0))
+				if pending_storage == 0:
+					var t: Vector2i = _find_build_tile_near(center_tile, 4)
+					if t.x >= 0 and not JobManager.has_job_at(t):
+						var j: Job = _post_seeded_job(Job.Type.BUILD_STORAGE_HUT, t, 8, 15, "wood_pile_pressure", "settlement", center_rk)
+						if j != null:
+							posted += 1
+							jobs_this_settlement += 1
+							_seeder_track_post(center_rk, job_cap)
+							pending_counts[Job.Type.BUILD_STORAGE_HUT] = int(pending_counts.get(Job.Type.BUILD_STORAGE_HUT, 0)) + 1
+			elif want_granary and granaries <= 0:
+				var pending_granaries: int = int(pending_counts.get(Job.Type.BUILD_GRANARY, 0))
+				if pending_granaries == 0:
+					var gt: Vector2i = _find_build_tile_near(center_tile, 4)
+					if gt.x >= 0 and not JobManager.has_job_at(gt):
+						var gj: Job = _post_seeded_job(Job.Type.BUILD_GRANARY, gt, 6, 35, "granary_pressure", "settlement", center_rk)
+						if gj != null:
+							posted += 1
+							jobs_this_settlement += 1
+							_seeder_track_post(center_rk, job_cap)
+							pending_counts[Job.Type.BUILD_GRANARY] = int(pending_counts.get(Job.Type.BUILD_GRANARY, 0)) + 1
+		# Priority 3: Beds when housing pressure warrants (crisis block above handles >0.8)
+		var housing_press: float = float(build_priorities.get("housing_press", 0.0))
+		var need_beds: int = int(build_priorities.get("need_beds", 0))
+		var pending_beds: int = int(pending_by_type.get(Job.Type.BUILD_BED, 0))
+		var beds_posted_p3: int = 0
+		# Coherent residential construction: when residents actually lack homes, prefer
+		# building a HOUSE (beds + integrated hearth + wall/door enclosure) over
+		# scattering isolated bed jobs. This makes dwellings form compact local clusters
+		# near the settlement center instead of random single beds, and gives each
+		# home its own hearth + perimeter so residents gain real shelter (beds get
+		# claimed -> pawns get reserved_bed homes). No fixed build order; housing
+		# pressure alone decides when this category activates.
+		if housing_press > 0.35 and need_beds > 0 and beds + pending_beds < need_beds \
+				and not seeding_proto \
+				and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var bed_deficit: int = need_beds - beds - pending_beds
+			var house_beds: int = clampi(bed_deficit, 1, 4)
+			var house_posts: int = _post_house_blueprint_jobs(center_tile, house_beds, job_cap - jobs_this_settlement)
+			if house_posts > 0:
+				posted += house_posts
+				jobs_this_settlement += house_posts
+				# Beds always post first in a house blueprint; the remainder is the
+				# integrated hearth (1) and wall/door enclosure that make it a dwelling.
+				beds_posted_p3 = mini(house_beds, house_posts)
+				for _ri in range(house_posts):
+					_seeder_track_post(center_rk, job_cap)
+				pending_counts[Job.Type.BUILD_BED] = int(pending_counts.get(Job.Type.BUILD_BED, 0)) + beds_posted_p3
+				pending_counts[Job.Type.BUILD_FIRE_PIT] = int(pending_counts.get(Job.Type.BUILD_FIRE_PIT, 0)) + (1 if house_posts > house_beds else 0)
+				pending_counts[Job.Type.BUILD_WALL] = int(pending_counts.get(Job.Type.BUILD_WALL, 0)) + maxi(0, mini(3, house_posts - house_beds - (1 if house_posts > house_beds else 0)))
+				pending_counts[Job.Type.BUILD_DOOR] = int(pending_counts.get(Job.Type.BUILD_DOOR, 0)) + (1 if house_posts > house_beds + 3 else 0)
+		# Residual single beds only where house plumbing is exhausted but the housing
+		# deficit remains (e.g., too many beds for one cluster, no house anchor site).
+		while beds + pending_beds + beds_posted_p3 < need_beds and beds_posted_p3 < 2 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var t: Vector2i = _find_build_tile_near(center_tile, 4)
+			if t.x >= 0 and not JobManager.has_job_at(t):
+				var j: Job = _post_seeded_job(Job.Type.BUILD_BED, t, 6, 10, "housing_pressure", "settlement", center_rk)
+				if j != null:
+					posted += 1
+					jobs_this_settlement += 1
+					_seeder_track_post(center_rk, job_cap)
+					beds_posted_p3 += 1
+					pending_counts[Job.Type.BUILD_BED] = int(pending_counts.get(Job.Type.BUILD_BED, 0)) + 1
+				else:
+					break
+			else:
+				break
+		# Budget check after P3
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		var survival_met: bool = bool(build_priorities.get("survival_met", _seeder_survival_needs_met(center_rk)))
+		# Priority 4: Connected wall perimeter ring + door (after survival basics)
+		var pending_walls: int = int(pending_by_type.get(Job.Type.BUILD_WALL, 0))
+		var pending_doors: int = int(pending_by_type.get(Job.Type.BUILD_DOOR, 0))
+		var defense_pressure: float = _compute_defense_pressure(center_rk, walls, pending_walls, local_pop)
+		var culture_type: int = _get_settlement_culture_for_construction(sd)
+		var culture_wall_boost: int = _culture_wall_post_boost(culture_type)
+		var threat_boost: int = _threat_level_wall_boost(center_rk, center_tile)
+		var defense_met: bool = defense_pressure < 0.3
+		# Purpose-driven boundary: the survival wall ring only extends while the
+		# settlement is exposed (no real perimeter yet) AND there is a reason
+		# (defensive culture, elevated defense pressure, or nearby threat).
+		# Closed perimeters (defense_met) do not re-spray segments every cycle;
+		# diminishing demand: stop at target instead of ratcheting upward.
+		var wall_purpose: bool = culture_type == SettlementPlanner.CULTURE_DEFENSIVE or defense_pressure > 0.3 or threat_boost > 0
+		if local_pop >= 3 and not materials_crisis and not food_crit \
+				and wall_purpose and not defense_met \
+				and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var ring_radius: int = 3 + mini(2, local_pop / 3)
+			var target_walls: int = 6 + local_pop
+			if culture_type == SettlementPlanner.CULTURE_DEFENSIVE:
+				target_walls = 10 + local_pop * 2
+			if walls + pending_walls < target_walls:
+				var wall_post_rate: int = mini(3 + local_pop / 8 + culture_wall_boost + threat_boost, target_walls - walls - pending_walls)
+				var max_walls_this_cycle: int = maxi(1, wall_post_rate)
+				var ring_posted: int = _post_wall_ring_jobs(center_tile, ring_radius, max_walls_this_cycle, job_cap - jobs_this_settlement)
+				posted += ring_posted
+				jobs_this_settlement += ring_posted
+				for _ri in range(ring_posted):
+					_seeder_track_post(center_rk, job_cap)
+				if ring_posted > 0:
+					pending_counts[Job.Type.BUILD_WALL] = int(pending_counts.get(Job.Type.BUILD_WALL, 0)) + ring_posted
+			var door_wall_threshold: int = 3
+			if culture_type == SettlementPlanner.CULTURE_DEFENSIVE:
+				door_wall_threshold = 2
+			if walls + pending_walls >= door_wall_threshold and doors + pending_doors <= 0 and jobs_this_settlement < job_cap:
+				var door_side: Vector2i = center_tile + Vector2i(0, ring_radius)
+				if _world.data.in_bounds(door_side.x, door_side.y) and not JobManager.has_job_at(door_side):
+					var dj: Job = _post_seeded_job(Job.Type.BUILD_DOOR, door_side, 5, 8, "perimeter_door", "settlement", center_rk)
+					if dj != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_DOOR] = int(pending_counts.get(Job.Type.BUILD_DOOR, 0)) + 1
+		# Budget check: break early if we've exceeded time budget
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		# Priority 5: Plant seeds when food pressure is elevated
+		var food_press: float = float(build_priorities.get("food_press", 0.0))
+		if food_press > 0.45 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var ft: Vector2i = _find_fertile_tile_near(center_tile, 5)
+			if ft.x >= 0 and not JobManager.has_job_at(ft):
+				var j: Job = _post_seeded_job(Job.Type.PLANT_SEEDS, ft, 4, 6, "food_pressure", "settlement", center_rk)
+				if j != null:
+					posted += 1
+					jobs_this_settlement += 1
+					_seeder_track_post(center_rk, job_cap)
+					pending_counts[Job.Type.PLANT_SEEDS] = int(pending_counts.get(Job.Type.PLANT_SEEDS, 0)) + 1
+		# Budget check after P5
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		# Priority 6: Cook when hearth exists, raw stockpile backlog, and cooking pressure
+		var cook_press: float = float(build_priorities.get("cooking_press", 0.0))
+		if hearths > 0 and cook_press > 0.15 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var meat_count: int = StockpileManager.total_count_of(Item.Type.MEAT)
+			var fish_count: int = StockpileManager.total_count_of(Item.Type.FISH)
+			var berry_count: int = StockpileManager.total_count_of(Item.Type.BERRY)
+			if meat_count > 0:
+				var t: Vector2i = _find_hearth_tile_near(center_tile, 5)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.COOK_MEAT, t, 4, 8, "cooking_pressure", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.COOK_MEAT] = int(pending_counts.get(Job.Type.COOK_MEAT, 0)) + 1
+			elif fish_count > 0:
+				var t: Vector2i = _find_hearth_tile_near(center_tile, 5)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.COOK_FISH, t, 4, 6, "cooking_pressure", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.COOK_FISH] = int(pending_counts.get(Job.Type.COOK_FISH, 0)) + 1
+			elif berry_count >= 2:
+				var t: Vector2i = _find_hearth_tile_near(center_tile, 5)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.COOK_BERRIES, t, 3, 5, "cooking_pressure", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.COOK_BERRIES] = int(pending_counts.get(Job.Type.COOK_BERRIES, 0)) + 1
+		# Priority 6a: Haul loose food/material on the ground into stockpiles.
+		if _world != null and _world.has_method("sum_ground_resources") and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			if ground_food >= 2 or (ground_wood >= 4 and storage_press > 0.2):
+				var pending_hauls: int = int(pending_by_type.get(Job.Type.TRADE_HAUL, 0))
+				if pending_hauls == 0 and not JobManager.has_job_at(center_tile):
+					var hj: Job = _post_seeded_job(Job.Type.TRADE_HAUL, center_tile, 5, 6, "ground_haul", "settlement", center_rk)
+					if hj != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+		# Priority 6b: Preserve built life and at-risk knowledge.
+		# Walls/doors get higher maintenance priority than decorative structures.
+		if _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap) and BuildingUsageTracker != null and BuildingUsageTracker.has_method("get_due_maintenance_jobs"):
+			var structural_maintenance: Array = []
+			var decorative_maintenance: Array = []
+			for due in _maint_candidates:
+				var mt: Vector2i = due.get("tile", Vector2i(-1, -1))
+				if mt.x < 0 or maxi(absi(mt.x - center_tile.x), absi(mt.y - center_tile.y)) > 12:
+					continue
+				if JobManager.has_job_at(mt):
+					continue
+				var mfeat: int = _world.data.get_feature(mt.x, mt.y) if _world != null and _world.data != null else -1
+				if mfeat in [TileFeature.Type.WALL, TileFeature.Type.DOOR, TileFeature.Type.FIRE_PIT, TileFeature.Type.BED]:
+					structural_maintenance.append(due)
+				else:
+					decorative_maintenance.append(due)
+			for due in structural_maintenance + decorative_maintenance:
+				if jobs_this_settlement >= job_cap:
+					break
+				var mt: Vector2i = due.get("tile", Vector2i(-1, -1))
+				var base_pri: int = int(due.get("priority", 5))
+				var mfeat: int = _world.data.get_feature(mt.x, mt.y) if _world != null and _world.data != null else -1
+				var maint_pri: int = base_pri + (2 if mfeat in [TileFeature.Type.WALL, TileFeature.Type.DOOR] else 0)
+				var mj: Job = _post_seeded_job(Job.Type.MAINTAIN_STRUCTURE, mt, maint_pri, 8, "structure_maintenance", "settlement", center_rk)
+				if mj != null:
+					posted += 1
+					jobs_this_settlement += 1
+					_seeder_track_post(center_rk, job_cap)
+		if _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap) and KnowledgeSystem != null and KnowledgeSystem.has_method("get_at_risk_knowledge_types"):
+			var at_risk_knowledge: Array = _at_risk_knowledge
+			if not at_risk_knowledge.is_empty() and int(pending_counts.get(Job.Type.TEACH_SKILL, 0)) < 2:
+				var tj: Job = _post_seeded_job(Job.Type.TEACH_SKILL, center_tile, 7, 10, "knowledge_preservation", "settlement", center_rk)
+				if tj != null:
+					posted += 1
+					jobs_this_settlement += 1
+					_seeder_track_post(center_rk, job_cap)
+					pending_counts[Job.Type.TEACH_SKILL] = int(pending_counts.get(Job.Type.TEACH_SKILL, 0)) + 1
+		if materials_crisis:
+			var recovery_posts: int = _post_material_recovery_jobs(center_tile, job_cap - jobs_this_settlement)
+			posted += recovery_posts
+			jobs_this_settlement += recovery_posts
+			continue
+		# Budget check before Phase 6 building priorities
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		# Priority 7: Farms — scale with population and food consumption rate.
+		var farm_cap: int = int(build_priorities.get("farm_cap", maxi(1, int(ceil(float(local_pop) / 4.0)))))
+		var farm_food_threshold: float = 0.30 if local_pop >= 6 else 0.45
+		if survival_met and food_press <= farm_food_threshold and farms < farm_cap and local_pop >= 2 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_farms: int = int(pending_counts.get(Job.Type.BUILD_FARM_WHEAT, 0))
+			var farms_to_post: int = mini(2, farm_cap - farms - pending_farms)
+			for _fi in range(farms_to_post):
+				if not _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+					break
+				var t: Vector2i = _find_fertile_tile_near(center_tile, 5)
+				if t.x < 0 or JobManager.has_job_at(t):
+					break
+				var j: Job = _post_seeded_job(Job.Type.BUILD_FARM_WHEAT, t, 5, 30, "ambition_farm", "settlement", center_rk)
+				if j != null:
+					posted += 1
+					jobs_this_settlement += 1
+					_seeder_track_post(center_rk, job_cap)
+					pending_counts[Job.Type.BUILD_FARM_WHEAT] = int(pending_counts.get(Job.Type.BUILD_FARM_WHEAT, 0)) + 1
+		# Priority 8: Workshop if none and enough population (after survival)
+		if survival_met and not ambition_blocked and workshops <= 0 and local_pop >= 3 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_workshops: int = int(pending_counts.get(Job.Type.BUILD_WORKSHOP, 0))
+			if pending_workshops == 0:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_WORKSHOP, t, 5, 40, "ambition_workshop", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_WORKSHOP] = int(pending_counts.get(Job.Type.BUILD_WORKSHOP, 0)) + 1
+		# Priority 9: Granary if farms exist but no granary
+		if survival_met and granaries <= 0 and farms >= 1 and local_pop >= 2 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_granaries: int = int(pending_counts.get(Job.Type.BUILD_GRANARY, 0))
+			if pending_granaries == 0:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_GRANARY, t, 5, 35, "ambition_granary", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_GRANARY] = int(pending_counts.get(Job.Type.BUILD_GRANARY, 0)) + 1
+		# Budget check after P9
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		# Priority 10: Apothecary if none and enough population
+		if survival_met and not ambition_blocked and apothecaries <= 0 and local_pop >= 3 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_apothecaries: int = int(pending_counts.get(Job.Type.BUILD_APOTHECARY, 0))
+			if pending_apothecaries == 0:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_APOTHECARY, t, 5, 40, "ambition_apothecary", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_APOTHECARY] = int(pending_counts.get(Job.Type.BUILD_APOTHECARY, 0)) + 1
+		# Priority 11: Market if farms exist and enough population
+		if survival_met and not ambition_blocked and markets <= 0 and farms >= 1 and local_pop >= 4 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_markets: int = int(pending_counts.get(Job.Type.BUILD_MARKET, 0))
+			if pending_markets == 0:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_MARKET, t, 6, 40, "ambition_market", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_MARKET] = int(pending_counts.get(Job.Type.BUILD_MARKET, 0)) + 1
+		# Budget check before late building priorities
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		# Priority 12: Library if enough population and writing exists
+		if survival_met and not ambition_blocked and libraries <= 0 and local_pop >= 4 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_libraries: int = int(pending_counts.get(Job.Type.BUILD_LIBRARY, 0))
+			if pending_libraries == 0:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_LIBRARY, t, 6, 45, "ambition_library", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_LIBRARY] = int(pending_counts.get(Job.Type.BUILD_LIBRARY, 0)) + 1
+		# Priority 13: Barracks if walled settlement with enough population
+		if survival_met and not ambition_blocked and barracks <= 0 and walls >= 2 and local_pop >= 4 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_barracks: int = int(pending_counts.get(Job.Type.BUILD_BARRACKS, 0))
+			if pending_barracks == 0:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_BARRACKS, t, 6, 45, "ambition_barracks", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_BARRACKS] = int(pending_counts.get(Job.Type.BUILD_BARRACKS, 0)) + 1
+		# Budget check after P13
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		# Priority 14: Cellar if granary exists and enough population
+		if survival_met and not ambition_blocked and cellars <= 0 and granaries >= 1 and local_pop >= 3 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_cellars: int = int(pending_counts.get(Job.Type.BUILD_CELLAR, 0))
+			if pending_cellars == 0:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_CELLAR, t, 6, 35, "ambition_cellar", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_CELLAR] = int(pending_counts.get(Job.Type.BUILD_CELLAR, 0)) + 1
+		# Priority 15: Watchtower if enough population
+		if not ambition_blocked and int(features.get("watchtower", 0)) <= 0 and local_pop >= 3 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_watchtowers: int = int(pending_counts.get(Job.Type.BUILD_WATCHTOWER, 0))
+			if pending_watchtowers == 0:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_WATCHTOWER, t, 6, 40, "ambition_watchtower", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_WATCHTOWER] = int(pending_counts.get(Job.Type.BUILD_WATCHTOWER, 0)) + 1
+		# Priority 16: School if library exists
+			# Budget check after P15
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		if not ambition_blocked and int(features.get("school", 0)) <= 0 and libraries >= 1 and local_pop >= 4 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_schools: int = int(pending_counts.get(Job.Type.BUILD_SCHOOL, 0))
+			if pending_schools == 0:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_SCHOOL, t, 6, 40, "ambition_school", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_SCHOOL] = int(pending_counts.get(Job.Type.BUILD_SCHOOL, 0)) + 1
+		# Priority 17: Trading post if market exists
+		if not ambition_blocked and int(features.get("trading_post", 0)) <= 0 and markets >= 1 and local_pop >= 4 and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap):
+			var pending_trading_posts: int = int(pending_counts.get(Job.Type.BUILD_TRADING_POST, 0))
+			if pending_trading_posts == 0:
+				var t: Vector2i = _find_build_tile_near(center_tile, 4)
+				if t.x >= 0 and not JobManager.has_job_at(t):
+					var j: Job = _post_seeded_job(Job.Type.BUILD_TRADING_POST, t, 5, 40, "ambition_trading_post", "settlement", center_rk)
+					if j != null:
+						posted += 1
+						jobs_this_settlement += 1
+						_seeder_track_post(center_rk, job_cap)
+						pending_counts[Job.Type.BUILD_TRADING_POST] = int(pending_counts.get(Job.Type.BUILD_TRADING_POST, 0)) + 1
+		# Budget check before expensive road scan
+		if Time.get_ticks_usec() - start_usec >= budget_usec:
+			break
+		# Priority 18: Local paths — post BUILD_ROAD along high-traffic tiles within settlement
+		# Cost guard: the 9x9 traversal scan is skipped at >=50x (comment said so
+		# but the code never enforced it). Roads resume automatically at lower
+		# speeds or when the seeder has spare budget; no causal state is lost.
+		var seed_speed: float = GameManager.game_speed if GameManager != null else 1.0
+		if seed_speed < 50.0 and not ambition_blocked and _seeder_has_build_slot(center_rk, jobs_this_settlement, job_cap) and local_pop >= 2:
+			var pending_roads: int = int(pending_counts.get(Job.Type.BUILD_ROAD, 0))
+			if pending_roads < 3:
+				var roads_posted: int = 0
+				for ry in range(center_tile.y - 4, center_tile.y + 5):
+					for rx in range(center_tile.x - 4, center_tile.x + 5):
+						if not _world.data.in_bounds(rx, ry):
+							continue
+						var trav: int = MemoryManager.get_traversal(rx, ry)
+						if trav < MemoryManager.get_road_t1():
+							continue
+						if _world.data.get_feature(rx, ry) == TileFeature.Type.ROAD:
+							continue
+						if _world.data.get_feature(rx, ry) != TileFeature.Type.NONE:
+							continue
+						if not _world.pathfinder.is_passable(Vector2i(rx, ry)):
+							continue
+						if JobManager.has_job_at(Vector2i(rx, ry)):
+							continue
+						var j: Job = _post_seeded_job(Job.Type.BUILD_ROAD, Vector2i(rx, ry), 5, 8, "ambition_road", "settlement", center_rk)
+						if j != null:
+							posted += 1
+							jobs_this_settlement += 1
+							_seeder_track_post(center_rk, job_cap)
+							roads_posted += 1
+							pending_counts[Job.Type.BUILD_ROAD] = int(pending_counts.get(Job.Type.BUILD_ROAD, 0)) + 1
+						if roads_posted >= 2:
+							break
+					if roads_posted >= 2:
+						break
+	if seeding_proto and ColonySimServices != null and ColonySimServices.get_food_pressure() > 0.75:
+		var proto_sd: Dictionary = settlements[start_idx % settlements.size()] as Dictionary
+		var proto_rk: int = int(proto_sd.get("center_region", -1))
+		if proto_rk >= 0:
+			var prx: int = proto_rk & 0xFFFF
+			var pry: int = (proto_rk >> 16) & 0xFFFF
+			var proto_center: Vector2i = Vector2i(prx * 16 + 8, pry * 16 + 8)
+			_seed_bootstrap_survival_food_jobs(proto_center, maxi(1, int(proto_sd.get("population", 0))))
+	_construction_seed_cursor = (start_idx + step + 1) % maxi(1, settlements.size())
+	# Diagnostics: bounded seed telemetry for F10 (sites/candidates/work/elapsed).
+	_seed_diag_sites = settlements_seen
+	_seed_diag_expensive = expensive_done
+	_seed_diag_posted = posted
+	_seed_diag_elapsed_usec = Time.get_ticks_usec() - start_usec
+	_seed_diag_budget_usec = budget_usec
+	_seed_diag_tick = tick
+	_seed_diag_sections["eval_us"] = maxi(0, _seed_diag_elapsed_usec - int(_seed_diag_sections.get("feature_us", 0)) - int(_seed_diag_sections.get("priorities_us", 0)) - int(_seed_diag_sections.get("pending_us", 0)))
+	if posted <= 0 and expensive_done > 0:
+		_seed_diag_zero_post_expensive += 1
+	# Micro-profile log: show which sections took the most time
+	var total_usec: int = Time.get_ticks_usec() - start_usec
+	if total_usec > 10000 and OS.is_debug_build():
+		print("[CONSTRUCTION_SEED] WARNING: took %dus (budget=%dus) cursor=%d checked=%d processed=%d posted=%d" % [total_usec, budget_usec, _construction_seed_cursor, step + 1, settlements_seen, posted])
+	# Batched nav notification — only call once after all wall rings processed
+	if _nav_dirty and _world != null:
+		_world.notify_pawns_nav_changed()
+		_nav_dirty = false
+	if posted > 0:
+		_construction_seed_posts_since_log += posted
+		if tick - _last_construction_seed_log_tick >= 1000:
+			print("[Main] Construction seed: posted %d build jobs (last %d ticks)" % [_construction_seed_posts_since_log, tick - _last_construction_seed_log_tick])
+			_construction_seed_posts_since_log = 0
+			_last_construction_seed_log_tick = tick
+
+
+## Build roads along trade routes — places ROAD tiles on the world map.
+## Called periodically from the tick loop.
+func _build_roads_from_trade_routes() -> void:
+	if _world == null or _world.data == null:
+		return
+	var routes: Array[Dictionary] = EconomyManager.get_active_trade_routes()
+	for r in routes:
+		var from_rk: int = int(r.get("from_settlement", -1))
+		var to_rk: int = int(r.get("to_settlement", -1))
+		if from_rk < 0 or to_rk < 0:
+			continue
+		# Convert region keys to center tiles
+		var frx: int = from_rk & 0xFFFF
+		var fry: int = (from_rk >> 16) & 0xFFFF
+		var trx: int = to_rk & 0xFFFF
+		var try_: int = (to_rk >> 16) & 0xFFFF
+		var from_tile: Vector2i = Vector2i(frx * 16 + 8, fry * 16 + 8)
+		var to_tile: Vector2i = Vector2i(trx * 16 + 8, try_ * 16 + 8)
+		# Use pathfinder to find path, then place roads along it
+		if _world.pathfinder != null:
+			var path: Array[Vector2i] = _world.pathfinder.find_path(from_tile, to_tile)
+			for i in range(path.size()):
+				var tile: Vector2i = path[i]
+				if _world.data.in_bounds(tile.x, tile.y):
+					var idx: int = _world.data.index(tile.x, tile.y)
+					var feat: int = _world.data.features[idx]
+					if feat == TileFeature.Type.NONE and Biome.is_passable(_world.data.get_biome(tile.x, tile.y)):
+						_world.data.features[idx] = TileFeature.Type.ROAD
+	# Refresh world texture so roads appear on the map
+	if is_instance_valid(_world):
+		_world.refresh_terrain_scar_tint()
+
+
+## Find an empty passable tile near center for building.
+## Allows tiles with clearable features (TREE, FERTILE_SOIL, ORE_VEIN, RUIN)
+## since set_feature overwrites them on build completion.
+
+
+## Post walls in a connected rectangular ring around a settlement center.
+## Leaves a 1-tile gap on the south side for a door. Returns walls posted.
+func _post_wall_ring_jobs(center: Vector2i, ring_radius: int, max_walls: int, max_jobs: int) -> int:
+	if _world == null or _world.data == null or _world.pathfinder == null:
+		return 0
+	var main_component: int = _world.pathfinder.largest_component_id()
+	var posted_walls: int = 0
+	var total_jobs: int = 0
+	var reserved_tiles: Array[Vector2i] = []
+	# Iterate all 4 sides of the rectangular ring
+	for side in range(4):
+		if posted_walls >= max_walls or total_jobs >= max_jobs:
+			break
+		for i in range(-ring_radius, ring_radius + 1):
+			if posted_walls >= max_walls or total_jobs >= max_jobs:
+				break
+			# Leave a 2-tile gap on the south side (side==1) for the door
+			if side == 1 and abs(i) <= 0:
+				continue
+			var dx: int = 0
+			var dy: int = 0
+			match side:
+				0: dx = i; dy = -ring_radius   # top
+				1: dx = i; dy = ring_radius     # bottom
+				2: dx = -ring_radius; dy = i    # left
+				3: dx = ring_radius; dy = i     # right
+			var t: Vector2i = center + Vector2i(dx, dy)
+			var work_tile: Vector2i = _find_main_component_neighbor(t, main_component)
+			if work_tile.x < 0 or not _is_valid_build_site(t, main_component):
+				continue
+			if JobManager.has_job_at(t):
+				continue
+			var job: Job = _post_seeded_job(Job.Type.BUILD_WALL, t, BUILD_WALL_PRIORITY, BUILD_WALL_WORK_TICKS, "perimeter_wall", "settlement")
+			if job != null:
+				job.work_tile = work_tile
+				reserved_tiles.append(t)
+				posted_walls += 1
+				total_jobs += 1
+	if not reserved_tiles.is_empty():
+		_world.pathfinder.set_job_construction_reservations_batch(reserved_tiles, true, _world.data, "settlement_wall_ring")
+		for wt in reserved_tiles:
+			_world.kick_occupants_off_reserved_build_tile(wt.x, wt.y)
+		# Defer nav notification — caller batches it at end of seed pass
+		_nav_dirty = true
+	return posted_walls
+
+
+func _post_house_blueprint_jobs(center: Vector2i, needed_beds: int, max_jobs: int) -> int:
+	if _world == null or _world.data == null or JobManager == null:
+		return 0
+	if max_jobs <= 0 or needed_beds <= 0:
+		return 0
+	var anchor: Vector2i = _find_build_tile_near(center + Vector2i(1, 1), 4)
+	if anchor.x < 0:
+		return 0
+	var posted: int = 0
+	var interior: Array[Vector2i] = [
+		anchor,
+		anchor + Vector2i(1, 0),
+		anchor + Vector2i(0, 1),
+		anchor + Vector2i(1, 1),
+	]
+	for i in range(mini(needed_beds, interior.size())):
+		if posted >= max_jobs:
+			return posted
+		var bt: Vector2i = interior[i]
+		if _world.data.in_bounds(bt.x, bt.y) and not JobManager.has_job_at(bt):
+			# Household-driven: beds post because resident households lack
+			# sleeping capacity (housing pressure), not on a generic timer.
+			var bj: Job = _post_seeded_job(Job.Type.BUILD_BED, bt, 8, 8, "household_housing")
+			if bj != null:
+				posted += 1
+	if posted >= max_jobs:
+		return posted
+	var hearth_tile: Vector2i = anchor + Vector2i(2, 1)
+	if _world.data.in_bounds(hearth_tile.x, hearth_tile.y) and not JobManager.has_job_at(hearth_tile):
+		# The dwelling's own hearth: household cooking/heating access, part of
+		# the home cluster rather than a scattered extra fire pit.
+		var hj: Job = _post_seeded_job(Job.Type.BUILD_FIRE_PIT, hearth_tile, 7, 12, "household_hearth")
+		if hj != null:
+			posted += 1
+	if posted >= max_jobs:
+		return posted
+	var wall_tiles: Array[Vector2i] = [
+		anchor + Vector2i(-1, -1), anchor + Vector2i(0, -1), anchor + Vector2i(1, -1), anchor + Vector2i(2, -1),
+		anchor + Vector2i(-1, 0), anchor + Vector2i(2, 0),
+		anchor + Vector2i(-1, 1), anchor + Vector2i(2, 1),
+		anchor + Vector2i(-1, 2), anchor + Vector2i(0, 2), anchor + Vector2i(2, 2),
+	]
+	var wall_budget: int = mini(max_jobs - posted, 3)
+	posted += _post_wall_tiles_batch(wall_tiles, wall_budget)
+	var door_tile: Vector2i = anchor + Vector2i(1, 2)
+	if posted < max_jobs and _world.data.in_bounds(door_tile.x, door_tile.y) and not JobManager.has_job_at(door_tile):
+		var dj: Job = _post_seeded_job(Job.Type.BUILD_DOOR, door_tile, 7, 6, "household_dwelling")
+		if dj != null:
+			posted += 1
+	return posted
+
+
+func _post_wall_tiles_batch(tiles: Array[Vector2i], max_jobs: int) -> int:
+	if _world == null or _world.data == null or _world.pathfinder == null:
+		return 0
+	var main_component: int = _world.pathfinder.largest_component_id()
+	var reserved_tiles: Array[Vector2i] = []
+	for t in tiles:
+		if reserved_tiles.size() >= max_jobs:
+			break
+		var work_tile: Vector2i = _find_main_component_neighbor(t, main_component)
+		if work_tile.x < 0 or not _is_valid_build_site(t, main_component):
+			continue
+		if JobManager.has_job_at(t):
+			continue
+		var job: Job = _post_seeded_job(Job.Type.BUILD_WALL, t, BUILD_WALL_PRIORITY, BUILD_WALL_WORK_TICKS, "household_dwelling")
+		if job == null:
+			continue
+		job.work_tile = work_tile
+		reserved_tiles.append(t)
+	if not reserved_tiles.is_empty():
+		_world.pathfinder.set_job_construction_reservations_batch(reserved_tiles, true, _world.data, "house_blueprint")
+		for wt in reserved_tiles:
+			_world.kick_occupants_off_reserved_build_tile(wt.x, wt.y)
+		_world.notify_pawns_nav_changed()
+	return reserved_tiles.size()
+
+
+func _post_material_recovery_jobs(center: Vector2i, max_jobs: int) -> int:
+	if max_jobs <= 0 or _world == null or _world.data == null:
+		return 0
+	var posted: int = 0
+	var tree_tile: Vector2i = _find_feature_tile_near(center, TileFeature.Type.TREE, 5)
+	if tree_tile.x >= 0 and not JobManager.has_job_at(tree_tile):
+		if _post_seeded_job(Job.Type.CHOP, tree_tile, 7, CHOP_WORK_TICKS, "material_recovery") != null:
+			posted += 1
+	if posted >= max_jobs:
+		return posted
+	var ore_tile: Vector2i = _find_feature_tile_near(center, TileFeature.Type.ORE_VEIN, 6)
+	if ore_tile.x >= 0 and not JobManager.has_job_at(ore_tile):
+		var work_tile: Vector2i = _world.pathfinder.find_adjacent_passable(ore_tile)
+		if work_tile.x < 0:
+			return posted
+		var mj: Job = _post_seeded_job(Job.Type.MINE, ore_tile, 7, MINE_WORK_TICKS, "material_recovery")
+		if mj != null:
+			mj.work_tile = work_tile
+			posted += 1
+	return posted
+
+
+func _find_feature_tile_near(center: Vector2i, feature_type: int, radius: int) -> Vector2i:
+	if _world == null or _world.data == null:
+		return Vector2i(-1, -1)
+	for r in range(1, radius + 1):
+		for y in range(-r, r + 1):
+			for x in range(-r, r + 1):
+				if abs(x) != r and abs(y) != r:
+					continue
+				var t: Vector2i = center + Vector2i(x, y)
+				if not _world.data.in_bounds(t.x, t.y):
+					continue
+				if int(_world.data.get_feature(t.x, t.y)) == feature_type:
+					return t
+	return Vector2i(-1, -1)
+
+
+## Find an empty passable tile near center for building.
+## Allows tiles with clearable features (TREE, FERTILE_SOIL, ORE_VEIN, RUIN)
+## since set_feature overwrites them on build completion.
+## [param main_component] pathfinder component id; -1 uses largest landmass.
+func _find_build_tile_near(center: Vector2i, radius: int, main_component: int = -1) -> Vector2i:
+	if _world == null or _world.data == null or _world.pathfinder == null:
+		return Vector2i(-1, -1)
+	if main_component < 0:
+		main_component = _world.pathfinder.largest_component_id()
+	# Prefer feature-free tiles first, then allow clearable features
+	for pass_n in range(2):
+		for r in range(1, radius + 1):
+			for y in range(-r, r + 1):
+				for x in range(-r, r + 1):
+					if abs(x) != r and abs(y) != r:
+						continue
+					var t: Vector2i = center + Vector2i(x, y)
+					if not _is_valid_seeder_build_tile(t, main_component, pass_n == 0):
+						continue
+					return t
+	return Vector2i(-1, -1)
+
+
+## Shared predicate for autonomous seeders: walkable on main landmass, no duplicate job,
+## and either empty or clearable (trees/soil/ore) when [param require_empty] is false.
+func _is_valid_seeder_build_tile(t: Vector2i, main_component: int, require_empty: bool) -> bool:
+	if _world == null or _world.data == null or _world.pathfinder == null:
+		return false
+	if not _world.data.in_bounds(t.x, t.y):
+		return false
+	if _tile_covered_by_any_stockpile(t):
+		return false
+	if not _world.pathfinder.is_passable(t):
+		return false
+	if _world.pathfinder.component_of(t) != main_component:
+		return false
+	if JobManager.has_job_at(t):
+		return false
+	if not Biome.is_passable(_world.data.get_biome(t.x, t.y)):
+		return false
+	var feat: int = int(_world.data.get_feature(t.x, t.y))
+	if require_empty:
+		return feat == TileFeature.Type.NONE
+	if feat == TileFeature.Type.NONE:
+		return true
+	if feat == TileFeature.Type.TREE or feat == TileFeature.Type.FERTILE_SOIL \
+			or feat == TileFeature.Type.ORE_VEIN or feat == TileFeature.Type.RUIN:
+		return true
+	return feat != TileFeature.Type.WALL and feat != TileFeature.Type.DOOR \
+		and feat != TileFeature.Type.BED and feat != TileFeature.Type.FIRE_PIT \
+		and feat != TileFeature.Type.STORAGE_HUT and feat != TileFeature.Type.MARKER_STONE \
+		and feat != TileFeature.Type.SHRINE and feat != TileFeature.Type.GRAVE_MARKER \
+		and feat != TileFeature.Type.KNOWLEDGE_STONE and feat != TileFeature.Type.LEDGER_STONE
+
+
+## Find a fertile soil tile near center for planting.
+func _find_fertile_tile_near(center: Vector2i, radius: int) -> Vector2i:
+	if _world == null or _world.data == null:
+		return Vector2i(-1, -1)
+	for r in range(1, radius + 1):
+		for y in range(-r, r + 1):
+			for x in range(-r, r + 1):
+				if abs(x) != r and abs(y) != r:
+					continue
+				var t: Vector2i = center + Vector2i(x, y)
+				if not _world.data.in_bounds(t.x, t.y):
+					continue
+				var feat: int = int(_world.data.get_feature(t.x, t.y))
+				if feat == TileFeature.Type.FERTILE_SOIL:
+					return t
+	return Vector2i(-1, -1)
+
+
+## Find a fire pit / hearth tile near center for cooking.
+func _find_hearth_tile_near(center: Vector2i, radius: int) -> Vector2i:
+	if _world == null or _world.data == null:
+		return Vector2i(-1, -1)
+	for r in range(1, radius + 1):
+		for y in range(-r, r + 1):
+			for x in range(-r, r + 1):
+				if abs(x) != r and abs(y) != r:
+					continue
+				var t: Vector2i = center + Vector2i(x, y)
+				if not _world.data.in_bounds(t.x, t.y):
+					continue
+				var feat: int = int(_world.data.get_feature(t.x, t.y))
+				if feat == TileFeature.Type.FIRE_PIT:
+					return t
+	return Vector2i(-1, -1)
+
+
+## Check if a settlement already has a stockpile zone near its center.
+## Prefer settlement ownership when available so a shifting center does not
+## cause duplicate bootstrap stockpiles for the same camp.
+func _settlement_has_nearby_stockpile(center: Vector2i, settlement_id: int = -1) -> bool:
+	for z in StockpileManager.zones():
+		if z == null or not is_instance_valid(z):
+			continue
+		if settlement_id >= 0 and int(z.settlement_id) == settlement_id:
+			return true
+		if z.chebyshev_distance_from(center) <= 16:
+			return true
+	return false
+
+
+## Create a small (2x2) stockpile zone near a settlement center.
+func _ensure_settlement_stockpile(center: Vector2i) -> void:
+	if _world == null or _world.pathfinder == null:
+		return
+	var rk: int = _WM._region_key(center.x, center.y)
+	# Stable identity: stockpile ownership is the center_region key, never the
+	# churn-prone array index. -1 means genuinely unowned (bootstrap), and
+	# _has_local_stockpile treats proximity as fallback so sid=-1 zones still
+	# count while owned ones compare exactly.
+	var sid: int = SettlementMemory.get_stable_settlement_id_for_region(rk)
+	if _settlement_has_nearby_stockpile(center, sid):
+		return
+	var main_component: int = _world.pathfinder.largest_component_id()
+	var t: Vector2i = _find_build_tile_near(center, 4, main_component)
+	if t.x < 0:
+		return
+	# Try 2x2 rect anchored at the found tile
+	var rect: Rect2i = Rect2i(t.x, t.y, 2, 2)
+	if _count_passable_in_rect(rect) < 2:
+		# Fall back to 1x1
+		rect = Rect2i(t.x, t.y, 1, 1)
+	# Check no overlap with existing zones
+	for z in StockpileManager.zones():
+		if z != null and is_instance_valid(z) and z.contains_tile(t):
+			return
+	var sp: Stockpile = STOCKPILE_SCENE.instantiate()
+	sp.set_filter(Stockpile.Filter.ALL)
+	sp.set_rect_tiles(rect)
+	sp.position = _world.tile_to_world(rect.position)
+	# Assign settlement ownership so pawns prefer their own stockpile
+	if sid >= 0:
+		sp.settlement_id = sid
+	add_child(sp)
+	StockpileManager.register(sp)
+	if _world.pathfinder != null and _world.data != null:
+		_world.pathfinder.flush_component_dirty(_world.data)
+	# Bootstrap supplies for new settlement stockpile — enough to start building
+	sp.add_item(Item.Type.BERRY, 10)
+	sp.add_item(Item.Type.WOOD, 5)
+	sp.add_item(Item.Type.STONE, 3)
+	sp.add_item(Item.Type.FLINT, 2)
+	if OS.is_debug_build():
+		print("[Main] Auto-created stockpile zone at %s for settlement near %s (sid=%d)" % [rect.position, center, sid])
+
+
+## Find the tile with highest organic pile pressure near the center.
+## Returns Vector2i(-1, -1) if no tile has significant pressure.
+func _find_highest_pressure_pile_location(center: Vector2i, radius: int) -> Vector2i:
+	if HearthMemory == null:
+		return Vector2i(-1, -1)
+	var best_tile: Vector2i = Vector2i(-1, -1)
+	var best_level: int = 0
+	for dy in range(-radius, radius + 1):
+		for dx in range(-radius, radius + 1):
+			var tx: int = center.x + dx
+			var ty: int = center.y + dy
+			if tx < 0 or ty < 0 or tx >= WorldData.WIDTH or ty >= WorldData.HEIGHT:
+				continue
+			var level: int = HearthMemory.get_pile_level(tx, ty)
+			if level > best_level:
+				best_level = level
+				best_tile = Vector2i(tx, ty)
+	if best_level >= 1:
+		return best_tile
+	return Vector2i(-1, -1)
+
+
+## Create an organic pile at the given tile.
+## Similar to _ensure_settlement_stockpile but for organic pile formation.
+func _ensure_organic_pile(center: Vector2i) -> void:
+	if _world == null or _world.pathfinder == null:
+		return
+	var rk: int = _WM._region_key(center.x, center.y)
+	var sid: int = SettlementMemory.get_stable_settlement_id_for_region(rk)
+	if _settlement_has_nearby_stockpile(center, sid):
+		return
+	var main_component: int = _world.pathfinder.largest_component_id()
+	var t: Vector2i = _find_build_tile_near(center, 3, main_component)
+	if t.x < 0:
+		return
+	var rect: Rect2i = Rect2i(t.x, t.y, 1, 1)
+	for z in StockpileManager.zones():
+		if z != null and is_instance_valid(z) and z.contains_tile(t):
+			return
+	var sp: Stockpile = STOCKPILE_SCENE.instantiate()
+	sp.set_filter(Stockpile.Filter.ALL)
+	sp.set_rect_tiles(rect)
+	sp.position = _world.tile_to_world(rect.position)
+	if sid >= 0:
+		sp.settlement_id = sid
+	add_child(sp)
+	StockpileManager.register(sp)
+	if _world.pathfinder != null and _world.data != null:
+		_world.pathfinder.flush_component_dirty(_world.data)
+	sp.add_item(Item.Type.BERRY, 3)
+	sp.add_item(Item.Type.WOOD, 2)
+	sp.add_item(Item.Type.STONE, 1)
+	if OS.is_debug_build():
+		print("[Main] Organic pile formed at %s from repeated deposits (sid=%d)" % [rect.position, sid])
 
 
 func _tile_seeded_order_key(tile: Vector2i, stream_name: StringName) -> int:
@@ -4729,7 +8780,7 @@ func _post_wildlife_hunt_jobs_after_stabilization() -> void:
 		if live_now_bootstrap <= _hunt_reserve_for_species(species_bootstrap):
 			continue
 		if _can_post_job_at(t):
-			var hj_boot: Job = JobManager.post(Job.Type.HUNT, t, HUNT_PRIORITY, _hunt_ticks_for(feat2))
+			var hj_boot: Job = _post_seeded_job(Job.Type.HUNT, t, HUNT_PRIORITY, _hunt_ticks_for(feat2), "dynamic_hunt_seed")
 			if hj_boot != null:
 				_set_job_post_cooldown(t)
 				live_bootstrap[species_bootstrap] = maxi(0, live_now_bootstrap - 1)
@@ -4760,7 +8811,9 @@ func _post_hunting_jobs_for_animals() -> void:
 		return
 	var hunt_budget: int = _dynamic_hunt_job_budget(_hunt_live_total_cache)
 	var hunt_jobs_posted: int = 0
-	var live_by_species: Dictionary = _hunt_live_counts_cache.duplicate(true)
+	var live_by_species: Dictionary = {}
+	for k in _hunt_live_counts_cache:
+		live_by_species[k] = _hunt_live_counts_cache[k]
 	var scan_limit: int = maxi(HUNT_CANDIDATE_SCAN_LIMIT_MIN, hunt_budget * 4)
 	var scanned: int = 0
 	while (
@@ -4788,7 +8841,7 @@ func _post_hunting_jobs_for_animals() -> void:
 			continue
 		var work_ticks: int = HUNT_RABBIT_WORK_TICKS if species == Animal.Type.RABBIT else HUNT_DEER_WORK_TICKS
 		if _can_post_job_at(tile):
-			var hj2: Job = JobManager.post(Job.Type.HUNT, tile, HUNT_PRIORITY, work_ticks)
+			var hj2: Job = _post_seeded_job(Job.Type.HUNT, tile, HUNT_PRIORITY, work_ticks, "dynamic_hunt_seed")
 			if hj2 != null:
 				_set_job_post_cooldown(tile)
 				hunt_jobs_posted += 1
@@ -4870,6 +8923,12 @@ func _on_job_completed(job: Job) -> void:
 		job_type == Job.Type.BUILD_BED
 		or job_type == Job.Type.BUILD_WALL
 		or job_type == Job.Type.BUILD_DOOR
+		or job_type == Job.Type.BUILD_FIRE_PIT
+		or job_type == Job.Type.BUILD_STORAGE_HUT
+		or job_type == Job.Type.BUILD_MARKER_STONE
+		or job_type == Job.Type.BUILD_SHRINE
+		or job_type == Job.Type.BUILD_SHELTER
+		or job_type == Job.Type.BUILD_HEARTH
 	)
 	# Nearby-worker counting is only used for build/co-op lore events.
 	# Avoid full pawn scans for every labor completion.
@@ -4900,11 +8959,35 @@ func _on_job_completed(job: Job) -> void:
 		"s": WorldMemory.SCHEMA,
 	})
 	match job.type:
-		Job.Type.BUILD_BED, Job.Type.BUILD_WALL, Job.Type.BUILD_DOOR:
+		Job.Type.BUILD_BED, Job.Type.BUILD_WALL, Job.Type.BUILD_DOOR, \
+		Job.Type.BUILD_FIRE_PIT, Job.Type.BUILD_STORAGE_HUT, \
+		Job.Type.BUILD_MARKER_STONE, Job.Type.BUILD_SHRINE, \
+		Job.Type.BUILD_SHELTER, Job.Type.BUILD_HEARTH:
 			if has_node("WorldTrace") and _world != null:
 				var wt: WorldTrace = $WorldTrace as WorldTrace
 				if wt != null:
 					wt.record_trace(_world.tile_to_world(job.tile), "build")
+			# Get settlement context for the build event
+			var settlement_name: String = ""
+			var housing_pressure: float = 0.0
+			var settlement_id: int = SettlementMemory.get_center_region_for_region(region_key)
+			if settlement_id >= 0:
+				var sd: Variant = SettlementMemory.get_settlement_at_region(region_key)
+				if sd != null and sd is Dictionary:
+					settlement_name = str((sd as Dictionary).get("name", (sd as Dictionary).get("intent", "")))
+				# Housing pressure: ratio of population to beds
+				var local_pop: int = 0
+				var bed_count: int = 0
+				if _pawn_spawner != null:
+					for p in _pawn_spawner.pawns:
+						if p != null and is_instance_valid(p) and p.data != null:
+							var pt: Vector2i = p.data.tile_pos
+							if abs(pt.x - job.tile.x) <= 24 and abs(pt.y - job.tile.y) <= 24:
+								local_pop += 1
+				var feats: Dictionary = HeelKawnianManager._scan_local_features(job.tile, 12)
+				bed_count = int(feats.get("bed", 0))
+				if local_pop > 0:
+					housing_pressure = clampf(float(local_pop) / maxf(1.0, float(bed_count)), 0.0, 10.0)
 			WorldMemory.record_event({
 				"type": "structure_built",
 				"category": "construction",
@@ -4916,6 +8999,8 @@ func _on_job_completed(job: Job) -> void:
 				"nearby_workers": nearby_workers,
 				"region": region_key,
 				"tile": {"x": job.tile.x, "y": job.tile.y},
+				"settlement": settlement_name,
+				"housing_pressure": housing_pressure,
 			})
 			if nearby_workers >= 2:
 				WorldMemory.record_event({
@@ -4929,6 +9014,8 @@ func _on_job_completed(job: Job) -> void:
 					"nearby_workers": nearby_workers,
 					"region": region_key,
 					"tile": {"x": job.tile.x, "y": job.tile.y},
+					"settlement": settlement_name,
+					"housing_pressure": housing_pressure,
 				})
 		Job.Type.MINE, Job.Type.MINE_WALL:
 			_mining_react_pending = true
@@ -4938,7 +9025,7 @@ func _on_job_completed(job: Job) -> void:
 		Job.Type.CHOP:
 			_queue_regrowth(job.tile, TileFeature.Type.TREE, TREE_REGROW_TICKS)
 		Job.Type.HUNT:
-			# By the time we get here Pawn._complete_current_job has already
+			# By the time we get here HeelKawnian._complete_current_job has already
 			# cleared the feature, so we can't read the species off the tile
 			# anymore. We use the job's planned work_ticks_needed as a proxy:
 			# deer hunts are scheduled longer than rabbit hunts, so >= the
@@ -4948,6 +9035,72 @@ func _on_job_completed(job: Job) -> void:
 				if job.work_ticks_needed >= HUNT_DEER_WORK_TICKS \
 				else TileFeature.Type.RABBIT
 			_queue_regrowth(job.tile, species, _regrow_ticks_for(species))
+		Job.Type.FISH:
+			# RIVER tiles persist, cooldown prevents over-fishing
+			_set_job_post_cooldown(job.tile, FISH_COOLDOWN_TICKS)
+			pass
+
+
+# ==================== flood events ====================
+
+## Tick flood events: during rain, rivers can overflow onto adjacent tiles.
+## Flood deposits boost fertility temporarily and fade when dry.
+## Runs every 200 ticks to avoid per-tick cost.
+var _flood_scan_count: int = 0
+
+func _tick_flood_events(tick: int) -> void:
+	if _world == null or _world.data == null:
+		return
+	var wd = _world.data
+	var is_raining: bool = _weather_overlay != null and _weather_overlay._current_weather == "rain"
+	var is_dry: bool = _weather_overlay != null and _weather_overlay._current_weather == "none"
+	
+	# During rain: scan a limited number of river tiles for flood deposit
+	if is_raining:
+		# Only process a few tiles per tick to spread cost
+		var scan_budget: int = 20
+		var scanned: int = 0
+		for y in range(WorldData.HEIGHT):
+			for x in range(WorldData.WIDTH):
+				if scanned >= scan_budget:
+					break
+				var tile: Vector2i = Vector2i(x, y)
+				# Deterministic offset so different tiles get scanned each call
+				var check_x: int = (x + _flood_scan_count) % WorldData.WIDTH
+				var check_y: int = (y + int(_flood_scan_count / WorldData.WIDTH)) % WorldData.HEIGHT
+				if wd.get_feature(check_x, check_y) == TileFeature.Type.RIVER:
+					# Flood adjacent fertile tiles
+					for dx in [-1, 0, 1]:
+						for dy in [-1, 0, 1]:
+							if dx == 0 and dy == 0:
+								continue
+							var nx: int = check_x + dx
+							var ny: int = check_y + dy
+							if not wd.in_bounds(nx, ny):
+								continue
+							# Only flood empty passable tiles (not buildings)
+							var nidx: int = wd.index(nx, ny)
+							if wd.features[nidx] == TileFeature.Type.NONE:
+								if wd.is_passable(nx, ny):
+									wd.features[nidx] = TileFeature.Type.FLOOD_DEPOSIT
+									scanned += 1
+									if scanned >= scan_budget:
+										break
+					if scanned >= scan_budget:
+						break
+			if scanned >= scan_budget:
+				break
+		_flood_scan_count = (_flood_scan_count + 1) % 256
+	else:
+		# Dry weather: gradually fade flood deposits
+		var fade_budget: int = 10
+		for y in range(WorldData.HEIGHT):
+			for x in range(WorldData.WIDTH):
+				if fade_budget <= 0:
+					break
+				if wd.get_feature(x, y) == TileFeature.Type.FLOOD_DEPOSIT:
+					wd.features[wd.index(x, y)] = TileFeature.Type.NONE
+					fade_budget -= 1
 
 
 # ==================== regrowth ====================
@@ -4967,12 +9120,6 @@ func _process_regrowth(tick: int) -> void:
 	if _regrow_due_ticks.is_empty():
 		return
 	var restore_budget: int = REGROWTH_RESTORE_BUDGET_PER_TICK
-	if GameManager != null:
-		var gs: float = GameManager.game_speed
-		if gs >= 100.0:
-			restore_budget = 1
-		elif gs >= 50.0:
-			restore_budget = 2
 	var main_component: int = _world.pathfinder.largest_component_id()
 	var restored: int = 0
 	while restored < restore_budget and not _regrow_due_ticks.is_empty():
@@ -5031,7 +9178,7 @@ func _restore_feature(tile: Vector2i, feature: int, main_component: int = -1) ->
 	match feature:
 		TileFeature.Type.FERTILE_SOIL:
 			if _can_post_job_at(tile):
-				var rfj: Job = JobManager.post(Job.Type.FORAGE, tile, FORAGE_PRIORITY, FORAGE_WORK_TICKS)
+				var rfj: Job = _post_seeded_job(Job.Type.FORAGE, tile, FORAGE_PRIORITY, FORAGE_WORK_TICKS, "resource_reseed")
 				if rfj != null:
 					_set_job_post_cooldown(tile)
 			else:
@@ -5042,7 +9189,7 @@ func _restore_feature(tile: Vector2i, feature: int, main_component: int = -1) ->
 					print("[JobCooldown] Suppressed %s at tile %s (cooldown remaining: %d)" % [Job.describe_type(Job.Type.FORAGE), tile, rem_rgf])
 		TileFeature.Type.TREE:
 			if _can_post_job_at(tile):
-				var rcj: Job = JobManager.post(Job.Type.CHOP, tile, CHOP_PRIORITY, CHOP_WORK_TICKS)
+				var rcj: Job = _post_seeded_job(Job.Type.CHOP, tile, CHOP_PRIORITY, CHOP_WORK_TICKS, "resource_reseed")
 				if rcj != null:
 					_set_job_post_cooldown(tile)
 			else:
@@ -5058,7 +9205,7 @@ func _restore_feature(tile: Vector2i, feature: int, main_component: int = -1) ->
 			):
 				return
 			if _can_post_job_at(tile):
-				var rhj: Job = JobManager.post(Job.Type.HUNT, tile, HUNT_PRIORITY, _hunt_ticks_for(feature))
+				var rhj: Job = _post_seeded_job(Job.Type.HUNT, tile, HUNT_PRIORITY, _hunt_ticks_for(feature), "resource_reseed")
 				if rhj != null:
 					_set_job_post_cooldown(tile)
 			else:
@@ -5086,6 +9233,10 @@ static func _is_biome_compatible(feature: int, biome: int) -> bool:
 ##   2. If we have headroom, post one more MINE_WALL aimed at the closest
 ##      still-sealed ore vein, so colonies autonomously dig toward resources.
 func _react_to_mining_progress_step() -> bool:
+	# OPTIMIZATION: Check frame budget at entry
+	var mining_start: int = Time.get_ticks_usec()
+	const MINING_BUDGET_USEC: int = 2_000  # 2ms budget for mining react
+	
 	var pf: PathFinder = _world.pathfinder
 	var main_component: int = pf.largest_component_id()
 	if main_component < 0:
@@ -5107,6 +9258,13 @@ func _react_to_mining_progress_step() -> bool:
 	var y_end: int = mini(WorldData.HEIGHT, y_start + rows_step)
 	for y in range(y_start, y_end):
 		for x in range(WorldData.WIDTH):
+			# OPTIMIZATION: Check frame budget every 32 tiles
+			if _mining_react_work_used % 32 == 0:
+				if Time.get_ticks_usec() - mining_start > MINING_BUDGET_USEC:
+					_mining_react_in_progress = true
+					_mining_react_scan_y_cursor = y
+					return false  # Defer rest to next tick
+
 			# Budgeting: count a cheap unit per tile checked. If we exceed
 			# the per-tick budget, pause the scan and continue next tick.
 			_mining_react_work_used += 1
@@ -5120,7 +9278,12 @@ func _react_to_mining_progress_step() -> bool:
 			var ore_tile := Vector2i(x, y)
 			if JobManager.has_job_at(ore_tile):
 				continue
+			# find_adjacent_passable is expensive — check budget after each call
 			var work_tile: Vector2i = pf.find_adjacent_passable(ore_tile)
+			if Time.get_ticks_usec() - mining_start > MINING_BUDGET_USEC:
+				_mining_react_in_progress = true
+				_mining_react_scan_y_cursor = y
+				return false
 			if work_tile.x < 0 or pf.component_of(work_tile) != main_component:
 				continue
 			if not _can_post_job_at(ore_tile):
@@ -5130,7 +9293,7 @@ func _react_to_mining_progress_step() -> bool:
 					var rem_mr: int = expiry_mr - GameManager.tick_count
 					print("[JobCooldown] Suppressed %s at tile %s (cooldown remaining: %d)" % [Job.describe_type(Job.Type.MINE), ore_tile, rem_mr])
 				continue
-			var job: Job = JobManager.post(Job.Type.MINE, ore_tile, MINE_PRIORITY, MINE_WORK_TICKS)
+			var job: Job = _post_seeded_job(Job.Type.MINE, ore_tile, MINE_PRIORITY, MINE_WORK_TICKS, "resource_reseed")
 			if job == null:
 				continue
 			job.work_tile = work_tile
@@ -5147,11 +9310,16 @@ func _react_to_mining_progress_step() -> bool:
 	if active_walls < MAX_ACTIVE_MINE_WALL_JOBS:
 		var wall_tile: Vector2i = _find_next_tunnel_target_cached(main_component)
 		if wall_tile.x >= 0:
+			# OPTIMIZATION: Check frame budget before expensive BFS
+			if Time.get_ticks_usec() - mining_start > MINING_BUDGET_USEC:
+				_mining_react_in_progress = true
+				return false  # Defer wall posting to next tick
+			
 			# work_tile = a passable main-component neighbor of the wall tile.
 			var work_tile: Vector2i = _find_main_component_neighbor(wall_tile, main_component)
 			if work_tile.x >= 0:
 				if _can_post_job_at(wall_tile):
-					var job: Job = JobManager.post(Job.Type.MINE_WALL, wall_tile, MINE_WALL_PRIORITY, MINE_WALL_WORK_TICKS)
+					var job: Job = _post_seeded_job(Job.Type.MINE_WALL, wall_tile, MINE_WALL_PRIORITY, MINE_WALL_WORK_TICKS, "resource_reseed")
 					if job != null:
 						job.work_tile = work_tile
 						_set_job_post_cooldown(wall_tile)
@@ -5180,20 +9348,12 @@ func _react_to_mining_progress_step() -> bool:
 
 func _mining_react_budget_for_speed() -> int:
 	var row_safe_minimum: int = WorldData.WIDTH + 1
-	if GameManager == null:
-		return maxi(row_safe_minimum, MINING_REACT_WORK_BUDGET_PER_TICK)
-	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return maxi(row_safe_minimum, 256)
-	if gs >= 50.0:
-		return maxi(row_safe_minimum, 384)
-	if gs >= 26.0:
-		return maxi(row_safe_minimum, 512)
-	if gs >= 12.0:
-		return maxi(row_safe_minimum, 768)
-	if gs >= 3.0:
-		return maxi(row_safe_minimum, 1024)
 	return maxi(row_safe_minimum, MINING_REACT_WORK_BUDGET_PER_TICK)
+
+
+## At high speed, skip N ticks between mining react steps to spread load.
+func _mining_react_step_skip_for_speed() -> int:
+	return 0
 
 
 ## Full react pass (legacy callers). Tick loop should prefer `_react_to_mining_progress_step`.
@@ -5252,8 +9412,15 @@ func _rebuild_tunnel_frontier_cache(main_component: int) -> void:
 	var visited: PackedByteArray = PackedByteArray()
 	visited.resize(WorldData.TILE_COUNT)
 	var queue: Array[Vector2i] = []
+	var rebuild_start: int = Time.get_ticks_usec()
+	const REBUILD_BUDGET_USEC: int = 2_000  # 2ms max for cache rebuild
 	for y in range(height):
 		for x in range(width):
+			# Budget check: don't let cache rebuild monopolize the frame
+			if (y * width + x) % 2048 == 0:
+				if Time.get_ticks_usec() - rebuild_start > REBUILD_BUDGET_USEC:
+					_tunnel_frontier_cache_built_tick = GameManager.tick_count
+					return  # Partial rebuild — will retry next refresh
 			var idx: int = y * width + x
 			if _world.data.features[idx] != TileFeature.Type.ORE_VEIN:
 				continue
@@ -5407,10 +9574,11 @@ func _designate_beds_near_stockpile() -> void:
 	for c in candidates:
 		if posted >= BEDS_PER_DESIGNATION:
 			break
-		var job: Job = JobManager.post(Job.Type.BUILD_BED, c.tile,
-			BUILD_BED_PRIORITY, BUILD_BED_WORK_TICKS)
+		var job: Job = _post_seeded_job(Job.Type.BUILD_BED, c.tile,
+			BUILD_BED_PRIORITY, BUILD_BED_WORK_TICKS, "player_bed_batch", "all")
 		if job == null:
 			continue
+		_stamp_player_designation_job(job)
 		posted += 1
 	if posted == 0:
 		if OS.is_debug_build():
@@ -5422,7 +9590,7 @@ func _designate_beds_near_stockpile() -> void:
 		if OS.is_debug_build():
 			print(
 					"[Main] B: designated %d new bed site(s) near (%d,%d). Pawns will fetch wood (%d each) and build." %
-					[posted, center.x, center.y, Pawn.BED_WOOD_COST]
+					[posted, center.x, center.y, HeelKawnian.BED_WOOD_COST]
 			)
 
 
@@ -5458,7 +9626,7 @@ func settlement_planner_count_pawns_in_regions(regions: PackedInt32Array) -> int
 	for p in _pawn_spawner.pawns:
 		if p == null or not is_instance_valid(p) or not p.has_method("get_pawn_data"):
 			continue
-		var pd: PawnData = p.get_pawn_data() as PawnData
+		var pd: HeelKawnianData = p.get_pawn_data() as HeelKawnianData
 		if pd == null:
 			continue
 		var rk: int = _WM._region_key(pd.tile_pos.x, pd.tile_pos.y)
@@ -5479,28 +9647,109 @@ func settlement_planner_is_valid_door_site(t: Vector2i) -> bool:
 	return _is_valid_door_site(t, _world.pathfinder.largest_component_id())
 
 
+const SETTLEMENT_PLANNER_BUILD_COOLDOWN_TICKS: int = 1000
+var _settlement_planner_build_cooldowns: Dictionary = {}
+
+
+func _planner_settlement_build_key(settlement_id: int, job_type: int) -> int:
+	return settlement_id * 10000 + job_type
+
+
+func _planner_settlement_build_on_cooldown(settlement_id: int, job_type: int) -> bool:
+	if settlement_id < 0 or GameManager == null:
+		return false
+	var expiry: int = int(_settlement_planner_build_cooldowns.get(_planner_settlement_build_key(settlement_id, job_type), 0))
+	return expiry > GameManager.tick_count
+
+
+func _planner_mark_settlement_build_posted(settlement_id: int, job_type: int) -> void:
+	if settlement_id < 0 or GameManager == null:
+		return
+	_settlement_planner_build_cooldowns[_planner_settlement_build_key(settlement_id, job_type)] = (
+			GameManager.tick_count + SETTLEMENT_PLANNER_BUILD_COOLDOWN_TICKS
+	)
+
+
+func _planner_pressure_allows_build(job_type: int, center_rk: int) -> bool:
+	if ColonySimServices == null:
+		return true
+	match job_type:
+		Job.Type.BUILD_BED, Job.Type.BUILD_SHELTER:
+			return ColonySimServices.get_housing_pressure() > 0.20
+		Job.Type.BUILD_FIRE_PIT, Job.Type.BUILD_HEARTH:
+			return ColonySimServices.get_warmth_pressure(center_rk) > 0.12
+		Job.Type.BUILD_STORAGE_HUT, Job.Type.BUILD_CELLAR:
+			return ColonySimServices.get_storage_pressure() > 0.15
+		Job.Type.BUILD_GRANARY, Job.Type.PLANT_SEEDS, Job.Type.GROW_FOOD, \
+		Job.Type.BUILD_FARM_WHEAT, Job.Type.BUILD_FARM_CORN, Job.Type.BUILD_FARM_VEGETABLES, \
+		Job.Type.BUILD_HERB_GARDEN:
+			return ColonySimServices.get_food_pressure() > 0.25
+		Job.Type.BUILD_WALL, Job.Type.BUILD_DOOR, Job.Type.PROTECT, Job.Type.DEFEND, \
+		Job.Type.BUILD_BARRACKS, Job.Type.BUILD_WATCHTOWER, Job.Type.BUILD_WORKSHOP, \
+		Job.Type.BUILD_LIBRARY, Job.Type.BUILD_MARKET, Job.Type.BUILD_ROAD, \
+		Job.Type.BUILD_BOATYARD, Job.Type.BUILD_APOTHECARY:
+			return _seeder_survival_needs_met(center_rk)
+		_:
+			return _seeder_survival_needs_met(center_rk)
+
+
+func _planner_can_post_settlement_build(tile: Vector2i, job_type: int) -> bool:
+	if WorldMemory == null or SettlementMemory == null or JobManager == null:
+		return true
+	var center_rk: int = WorldMemory._region_key(tile.x, tile.y)
+	var sid: int = SettlementMemory.get_stable_settlement_id_for_region(center_rk)
+	if sid < 0:
+		return true
+	if JobManager.has_pending_for_settlement(sid, job_type):
+		return false
+	if _planner_settlement_build_on_cooldown(sid, job_type):
+		return false
+	if not _planner_pressure_allows_build(job_type, center_rk):
+		return false
+	return true
+
+
+func _planner_note_settlement_build_posted(tile: Vector2i, job_type: int) -> void:
+	if WorldMemory == null or SettlementMemory == null:
+		return
+	var sid: int = SettlementMemory.get_stable_settlement_id_for_region(WorldMemory._region_key(tile.x, tile.y))
+	if sid < 0:
+		return
+	_planner_mark_settlement_build_posted(sid, job_type)
+
+
 func settlement_planner_post_bed(t: Vector2i) -> bool:
+	if not _planner_can_post_settlement_build(t, Job.Type.BUILD_BED):
+		return false
 	if not _is_valid_bed_site(t, _world.pathfinder.largest_component_id()):
 		return false
-	return JobManager.post(Job.Type.BUILD_BED, t, BUILD_BED_PRIORITY, BUILD_BED_WORK_TICKS) != null
+	var job: Job = _post_seeded_job(Job.Type.BUILD_BED, t, BUILD_BED_PRIORITY, BUILD_BED_WORK_TICKS, "settlement_planner", "settlement")
+	if job != null:
+		_planner_note_settlement_build_posted(t, Job.Type.BUILD_BED)
+	return job != null
 
 
 func settlement_planner_post_wall(t: Vector2i) -> bool:
+	if not _planner_can_post_settlement_build(t, Job.Type.BUILD_WALL):
+		return false
 	var main_component: int = _world.pathfinder.largest_component_id()
 	var work_tile: Vector2i = _find_main_component_neighbor(t, main_component)
 	if work_tile.x < 0 or not _is_valid_build_site(t, main_component):
 		return false
-	var job: Job = JobManager.post(Job.Type.BUILD_WALL, t, BUILD_WALL_PRIORITY, BUILD_WALL_WORK_TICKS)
+	var job: Job = _post_seeded_job(Job.Type.BUILD_WALL, t, BUILD_WALL_PRIORITY, BUILD_WALL_WORK_TICKS, "settlement_planner", "settlement")
 	if job == null:
 		return false
 	job.work_tile = work_tile
 	_world.pathfinder.set_job_construction_reservation(t.x, t.y, true, _world.data)
 	_world.kick_occupants_off_reserved_build_tile(t.x, t.y)
 	_world.notify_pawns_nav_changed()
+	_planner_note_settlement_build_posted(t, Job.Type.BUILD_WALL)
 	return true
 
 
 func settlement_planner_post_door(t: Vector2i) -> bool:
+	if not _planner_can_post_settlement_build(t, Job.Type.BUILD_DOOR):
+		return false
 	var main_component2: int = _world.pathfinder.largest_component_id()
 	if not _is_valid_door_site(t, main_component2):
 		return false
@@ -5512,10 +9761,11 @@ func settlement_planner_post_door(t: Vector2i) -> bool:
 			return false
 	else:
 		wtd = t
-	var jdoor: Job = JobManager.post(Job.Type.BUILD_DOOR, t, BUILD_DOOR_PRIORITY, BUILD_DOOR_WORK_TICKS)
+	var jdoor: Job = _post_seeded_job(Job.Type.BUILD_DOOR, t, BUILD_DOOR_PRIORITY, BUILD_DOOR_WORK_TICKS, "settlement_planner", "settlement")
 	if jdoor == null:
 		return false
 	jdoor.work_tile = wtd
+	_planner_note_settlement_build_posted(t, Job.Type.BUILD_DOOR)
 	return true
 
 
@@ -5537,6 +9787,106 @@ func settlement_planner_post_zone_rect(rect: Rect2i) -> bool:
 	add_child(sp)
 	StockpileManager.register(sp)
 	return true
+
+
+func settlement_planner_post_fire_pit(t: Vector2i) -> bool:
+	if not _planner_can_post_settlement_build(t, Job.Type.BUILD_FIRE_PIT):
+		return false
+	if not _world.data.in_bounds(t.x, t.y):
+		return false
+	if _world.data.get_feature(t.x, t.y) != TileFeature.Type.NONE:
+		return false
+	if not _world.data.is_passable(t.x, t.y):
+		return false
+	if StockpileManager.total_count_of(Item.Type.WOOD) < 1:
+		return false
+	var center_rk: int = WorldMemory._region_key(t.x, t.y) if WorldMemory != null else -1
+	if ColonySimServices != null and center_rk >= 0:
+		var features: Dictionary = HeelKawnianManager._scan_local_features(t, 8)
+		var hearths: int = int(features.get("hearth", 0))
+		var needed: int = ColonySimServices.regional_hearths_needed(center_rk)
+		if not ColonySimServices.can_seed_fire_pit(center_rk, t, hearths, needed):
+			return false
+		if not ColonySimServices.try_consume_settlement_build_slot(center_rk, 4):
+			return false
+	var job: Job = _post_seeded_job(Job.Type.BUILD_FIRE_PIT, t, 5, 35, "settlement_planner", "settlement", center_rk)
+	if job != null:
+		_planner_note_settlement_build_posted(t, Job.Type.BUILD_FIRE_PIT)
+	return job != null
+
+
+func settlement_planner_post_storage_hut(t: Vector2i) -> bool:
+	if not _planner_can_post_settlement_build(t, Job.Type.BUILD_STORAGE_HUT):
+		return false
+	if not _world.data.in_bounds(t.x, t.y):
+		return false
+	if _world.data.get_feature(t.x, t.y) != TileFeature.Type.NONE:
+		return false
+	if not _world.data.is_passable(t.x, t.y):
+		return false
+	if StockpileManager.total_count_of(Item.Type.WOOD) < 2:
+		return false
+	var center_rk: int = WorldMemory._region_key(t.x, t.y) if WorldMemory != null else -1
+	if ColonySimServices != null and center_rk >= 0:
+		if not ColonySimServices.try_consume_settlement_build_slot(center_rk, 4):
+			return false
+	var job: Job = _post_seeded_job(Job.Type.BUILD_STORAGE_HUT, t, 5, 40, "settlement_planner", "settlement", center_rk)
+	if job != null:
+		_planner_note_settlement_build_posted(t, Job.Type.BUILD_STORAGE_HUT)
+	return job != null
+
+
+func settlement_planner_post_protect(t: Vector2i) -> bool:
+	if not _planner_can_post_settlement_build(t, Job.Type.PROTECT):
+		return false
+	if not _world.data.in_bounds(t.x, t.y):
+		return false
+	if not _world.data.is_passable(t.x, t.y):
+		return false
+	var job: Job = JobManager.post_stamped(Job.Type.PROTECT, t, 6, 60, "settlement_planner", "settlement")
+	if job != null:
+		_stamp_seeder_job(job, "settlement_planner")
+		_planner_note_settlement_build_posted(t, Job.Type.PROTECT)
+	return job != null
+
+
+func settlement_planner_post_defend(t: Vector2i) -> bool:
+	if not _planner_can_post_settlement_build(t, Job.Type.DEFEND):
+		return false
+	if not _world.data.in_bounds(t.x, t.y):
+		return false
+	if not _world.data.is_passable(t.x, t.y):
+		return false
+	var job: Job = JobManager.post_stamped(Job.Type.DEFEND, t, 7, 80, "settlement_planner", "settlement")
+	if job != null:
+		_stamp_seeder_job(job, "settlement_planner")
+		_planner_note_settlement_build_posted(t, Job.Type.DEFEND)
+	return job != null
+
+
+## Generic job posting for Phase 6 buildings via BuildingRegistry.
+## Posts a build job of any type at the given tile.
+func settlement_planner_post_job(t: Vector2i, job_type: int) -> bool:
+	if not _planner_can_post_settlement_build(t, job_type):
+		return false
+	if not _world.data.in_bounds(t.x, t.y):
+		return false
+	if not _world.data.is_passable(t.x, t.y):
+		return false
+	# Look up work ticks from BuildingRegistry
+	var work_ticks: int = 30
+	if BuildingRegistry != null:
+		var building: Dictionary = BuildingRegistry.get_building_by_job_type(job_type)
+		if not building.is_empty():
+			work_ticks = int(building.get("work_ticks", 30))
+	var center_rk: int = WorldMemory._region_key(t.x, t.y) if WorldMemory != null else -1
+	if ColonySimServices != null and center_rk >= 0:
+		if not ColonySimServices.try_consume_settlement_build_slot(center_rk, 4):
+			return false
+	var job: Job = _post_seeded_job(job_type, t, 5, work_ticks, "settlement_planner", "settlement", center_rk)
+	if job != null:
+		_planner_note_settlement_build_posted(t, job_type)
+	return job != null
 
 
 func _print_stockpile() -> void:
@@ -5575,7 +9925,35 @@ func _print_stockpile() -> void:
 # the editor Remote Inspector on the Main node when you need a quick encoding check without
 # applying load (full F5→F8 smoke test remains manual in-editor).
 
+## Canonical playtest no-save predicate. True when the command line contains
+## `--playtest-no-save`. Godot splits user args at a literal `--`, so the token
+## may appear in either `get_cmdline_user_args()` or `get_cmdline_args()`.
+func _compute_save_writes_disabled() -> bool:
+	# Explicit force-disable always wins.
+	if _cmdline_has_flag("--playtest-no-save"):
+		return true
+	# Explicit allow overrides the debug default.
+	if _cmdline_has_flag("--allow-save-writes"):
+		return false
+	# DEBUG development builds default to save-safe: normal world saves are
+	# fenced unless explicitly allowed. RELEASE builds behave normally.
+	return OS.is_debug_build()
+
+
+func _cmdline_has_flag(flag: String) -> bool:
+	for a in OS.get_cmdline_user_args():
+		if str(a) == flag:
+			return true
+	for a in OS.get_cmdline_args():
+		if str(a) == flag:
+			return true
+	return false
+
+
 func _colony_save() -> void:
+	if _save_writes_disabled_for_playtest:
+		print("[Main] Save skipped (save writes disabled)")
+		return
 	var snapshot: Dictionary = _build_save_dict()
 	if OS.is_debug_build():
 		if not verify_save_roundtrip(snapshot):
@@ -5612,6 +9990,95 @@ func _colony_load() -> void:
 		print("[Main] Loaded colony from %s" % GameSave.get_save_path())
 
 
+func _on_structure_type_selected(type: String) -> void:
+	if PlayerBuilding == null:
+		return
+	
+	# Mapping display types to DesignationMode if necessary, 
+	# but player placement in HeelKawn follows a "Ghost Preview" pattern.
+	# For now, we'll log it and set the mode to WALL or similar as a proxy.
+	if OS.is_debug_build():
+		print("[Main] Player selected structure: %s" % type)
+	
+	# If Foundation/Wall/Door, use existing modes
+	match type:
+		"foundation":
+			_set_designation_mode(DesignationMode.BUILD_BED) # Proxy for foundation in v1
+		"wall", "wall_wood", "wall_stone":
+			_set_designation_mode(DesignationMode.BUILD_WALL)
+		"door", "door_wood":
+			_set_designation_mode(DesignationMode.BUILD_DOOR)
+		_:
+			# For other types, we might need a general "STAMP" mode in the future.
+			pass
+
+
+func _on_save_slot(slot: int) -> void:
+	if _save_writes_disabled_for_playtest:
+		print("[Main] Save slot %d skipped (save writes disabled)" % slot)
+		return
+	var snapshot: Dictionary = _build_save_dict()
+	var err: Error = GameSave.write_file(GameSave.get_save_path(slot), snapshot)
+	if err == OK:
+		if OS.is_debug_build():
+			print("[Main] Saved colony to slot %d -> %s" % [slot, GameSave.get_save_path(slot)])
+	else:
+		push_error("[Main] Save slot %d failed (code %d)" % [slot, err])
+
+
+func _on_load_slot(slot: int) -> void:
+	var d: Dictionary = GameSave.read_file(GameSave.get_save_path(slot))
+	if d.is_empty():
+		if OS.is_debug_build():
+			print("[Main] No save at slot %d" % slot)
+		return
+	var save_v: int = int(d.get("v", 0))
+	if save_v < 1 or save_v > GameSave.SAVE_VERSION:
+		if OS.is_debug_build():
+			print("[Main] Save version mismatch at slot %d: got v=%d, supported 1..%d" % [slot, save_v, GameSave.SAVE_VERSION])
+		return
+	_apply_save_dict(d)
+	_reset_job_cooldown_telemetry()
+	if OS.is_debug_build():
+		print("[Main] Loaded colony from slot %d" % slot)
+
+
+func _on_new_game() -> void:
+	if _seed_gallery != null:
+		_seed_gallery.show_gallery(WorldRNG.current_seed() if WorldRNG != null else 0)
+		if _main_menu != null:
+			_main_menu.hide_menu()
+		return
+	if OS.is_debug_build():
+		_reroll_world()
+	_set_player_mode(PlayerMode.OBSERVER)
+	_update_hud_mode_badge()
+	if _main_menu != null:
+		_main_menu.hide_menu()
+
+
+## "Play" button: start in spectator, then open incarnation picker
+func _on_play_mode() -> void:
+	if OS.is_debug_build():
+		_reroll_world()
+	_set_player_mode(PlayerMode.OBSERVER)
+	_update_hud_mode_badge()
+	if _main_menu != null:
+		_main_menu.hide_menu()
+	# Open incarnation picker after a short delay so the world is ready
+	_open_incarnation_picker()
+
+
+## "Observer" button: start directly in Observer mode (full command authority)
+func _on_observer_mode_start() -> void:
+	if OS.is_debug_build():
+		_reroll_world()
+	_set_player_mode(PlayerMode.OBSERVER)
+	_update_hud_mode_badge()
+	if _main_menu != null:
+		_main_menu.hide_menu()
+
+
 ## Debug/editor: ensures `_build_save_dict()` survives `var_to_bytes` → `bytes_to_var` (same
 ## family as [member FileAccess.store_var]). Does not read disk and does not run `_apply_save_dict`.
 ## In running game: Remote Inspector → select [Main] → call [method verify_save_load_state].
@@ -5639,7 +10106,16 @@ func _build_save_dict() -> Dictionary:
 	var pawns_s: Array = []
 	for p in _pawn_spawner.pawns:
 		if p != null and is_instance_valid(p):
-			pawns_s.append(p.data.to_save_dict())
+			# Corpses are transient (mourning window, then removed): death facts
+			# already persist in WorldMemory/MemorialSystem, so the node itself
+			# is never saved and can never resurrect on load.
+			if p.data != null and bool(p.data.is_dead):
+				continue
+			var pdict: Dictionary = p.data.to_save_dict()
+			# If pawn has a live AgentBayesTree, serialize it into the save payload
+			if p._agent_bayes != null and p._agent_bayes.has_method("to_dict"):
+				pdict["agent_bayes"] = p._agent_bayes.to_dict()
+			pawns_s.append(pdict)
 	return {
 		"v": GameSave.SAVE_VERSION,
 		"tick": GameManager.tick_count,
@@ -5653,18 +10129,35 @@ func _build_save_dict() -> Dictionary:
 		"regrow": _save_regrow_queue(),
 		"zone_filter": _zone_next_filter,
 		"world_memory": WorldMemory.to_save_dict(),
-		"bloodline_system": BloodlineSystem.to_save_dict(),
+		"colony_bayes_tree": ColonyBayesTree.to_save_dict(),
+		"bloodline_system": SocialManager.get_bloodline_system().to_save_dict(),
 		"settlement_registry": SettlementRegistry.to_save_dict(),
 		"settlement_memory": SettlementMemory.to_save_dict(),
 		"world_persistence": WorldPersistence.to_save_dict(),
-		"myth": MythMemory.to_save_dict(),
-		"sacred": SacredMemory.to_save_dict(),
+		"myth": MemoryManager.get_myth_memory().to_save_dict(),
+		"sacred": MemoryManager.get_sacred_memory().to_save_dict(),
 		"chronicle": ChronicleLog.to_save_dict(),
 		"cultural_memory": CulturalMemory.to_save_dict(),
 		"player_intent_queue": PlayerIntentQueue.to_save_dict(),
-		"faction_registry": FactionRegistry.to_save_dict(),
+		"faction_registry": FactionManager.get_faction_registry().to_save_dict() if FactionManager != null and is_instance_valid(FactionManager) else {},
+		"grudge_manager": SocialManager.grudges_to_save_dict(),
+		"gossip_manager": SocialManager.gossip_to_save_dict(),
+		"myth_age": MythAge.to_save_dict(),
 		"last_generation_tick": _last_generation_tick,
+		# Metadata for save/load menu
+		"settlement_name": _get_primary_settlement_name(),
+		"pawn_count": pawns_s.size(),
+		"timestamp": Time.get_datetime_string_from_system(),
 	}
+
+
+func _get_primary_settlement_name() -> String:
+	if SettlementMemory != null:
+		var settlements: Array = SettlementMemory.get_formal_settlements()
+		if not settlements.is_empty():
+			var s: Dictionary = settlements[0] as Dictionary
+			return str(s.get("name", s.get("intent", "Settlement")))
+	return "Settlement"
 
 
 func _save_stockpiles_to_array() -> Array:
@@ -5704,17 +10197,22 @@ func _apply_save_dict(s: Dictionary) -> void:
 		return
 
 	JobManager.clear_all()
-	if KinshipSystem != null and KinshipSystem.has_method("clear"):
-		KinshipSystem.clear()
-	if BloodlineSystem != null and BloodlineSystem.has_method("clear"):
-		BloodlineSystem.clear()
-	TradeMemory.clear()
-	RemnantMemory.clear()
-	IntentMemory.clear()
-	AgeMemory.clear()
-	SacredMemory.clear()
+	if SocialManager.get_kinship_system() != null and SocialManager.get_kinship_system().has_method("clear"):
+		SocialManager.get_kinship_system().clear()
+	if SocialManager.has_method("clear_bloodline"):
+		SocialManager.clear_bloodline()
+	EconomyManager.clear_trade_memory()
+	MemoryManager.get_remnant_memory().clear()
+	MemoryManager.get_intent_memory().clear()
+	MemoryManager.get_age_memory().clear()
+	MemoryManager.get_sacred_memory().clear()
 	PlayerIntentQueue.clear()
-	FactionRegistry.clear()
+	MemoryManager.footpath_clear()
+	if BuildingUsageTracker != null and BuildingUsageTracker.has_method("clear"):
+		BuildingUsageTracker.clear()
+	# SnowAccumulation and TimeLapseRecorder removed during autoload consolidation
+	if FactionManager != null and is_instance_valid(FactionManager):
+		FactionManager.get_faction_registry().clear()
 	ChronicleLog.clear()
 	_set_designation_mode(DesignationMode.NONE)
 	_cancel_drag()
@@ -5751,29 +10249,38 @@ func _apply_save_dict(s: Dictionary) -> void:
 	_last_generation_tick = int(s.get("last_generation_tick", loaded_tick))
 	_zone_next_filter = int(s.get("zone_filter", 0))
 	WorldMemory.from_save_dict(s.get("world_memory", {}))
-	BloodlineSystem.from_save_dict(s.get("bloodline_system", {}))
+	ColonyBayesTree.from_save_dict(s.get("colony_bayes_tree", {}))
+	SocialManager.get_bloodline_system().from_save_dict(s.get("bloodline_system", {}))
 	SettlementRegistry.from_save_dict(s.get("settlement_registry", {}))
 	SettlementMemory.from_save_dict(s.get("settlement_memory", {}))
-	MythMemory.from_save_dict(s.get("myth", {}))
-	SacredMemory.from_save_dict(s.get("sacred", {}))
+	MemoryManager.get_myth_memory().from_save_dict(s.get("myth", {}))
+	MemoryManager.get_sacred_memory().from_save_dict(s.get("sacred", {}))
 	ChronicleLog.from_save_dict(s.get("chronicle", {}))
 	CulturalMemory.from_save_dict(s.get("cultural_memory", {}))
 	WorldMeaning.recompute()
 	WorldPersistence.from_save_dict(s.get("world_persistence", {}))
 	WorldPersistence.recompute()
+	if SocialManager.has_method("grudges_from_save_dict"):
+		SocialManager.grudges_from_save_dict(s.get("grudge_manager", {}))
+	if SocialManager.has_method("gossip_from_save_dict"):
+		SocialManager.gossip_from_save_dict(s.get("gossip_manager", {}))
+	MythAge.from_save_dict(s.get("myth_age", {}))
 	_push_zone_filter_label_to_toolbar()
 	var zlist: Array = s.get("zones", [])
 	if zlist is Array and not zlist.is_empty():
 		_restore_stockpiles_from_save(zlist)
 	else:
-		_place_stockpile(_world.pathfinder.largest_component_id())
-	PawnData._next_id = 1
+		# ORGANIC_CIVILIZATION: if save has no zones, let organic piles form
+		# instead of forcing a seed stockpile
+		if not ORGANIC_CIVILIZATION_ENABLED:
+			_place_stockpile(_world.pathfinder.largest_component_id())
+	HeelKawnianData._next_id = 1
 	for pd in s.get("pawns", []):
 		if pd is Dictionary:
-			var pdat: PawnData = PawnData.from_save_dict(pd)
+			var pdat: HeelKawnianData = HeelKawnianData.from_save_dict(pd)
 			_pawn_spawner.spawn_from_data(pdat, _world)
-	if KinshipSystem != null and KinshipSystem.has_method("rebuild_from_pawn_spawner"):
-		KinshipSystem.call("rebuild_from_pawn_spawner", _pawn_spawner)
+	if SocialManager.get_kinship_system() != null and SocialManager.get_kinship_system().has_method("rebuild_from_pawn_spawner"):
+		SocialManager.get_kinship_system().call("rebuild_from_pawn_spawner", _pawn_spawner)
 	_restore_player_state(saved_player_mode, saved_player_pawn_id)
 	_world.set_meta("animal_spawner", _animal_spawner)
 	if is_instance_valid(_world):
@@ -5781,23 +10288,26 @@ func _apply_save_dict(s: Dictionary) -> void:
 		CulturalMemory.recompute(_world)
 		SettlementMemory.recompute(_world)
 		_ensure_validation_session_seed_stockpile_overlaps_settlement()
-		MythMemory.recompute(_world)
-		SacredMemory.sync_permanent_ruins_from_settlements()
+		MemoryManager.get_myth_memory().recompute(_world)
+		MemoryManager.get_sacred_memory().sync_permanent_ruins_from_settlements()
 		PlayerIntentQueue.from_save_dict(s.get("player_intent_queue", {}))
 		_reset_player_intent_observer_routing()
-		FactionRegistry.from_save_dict(s.get("faction_registry", {}))
-		FactionRegistry.sync_from_settlements()
-		IntentMemory.recompute(_world)
+		if FactionManager != null and is_instance_valid(FactionManager):
+			FactionManager.get_faction_registry().from_save_dict(s.get("faction_registry", {}))
+			FactionManager.get_faction_registry().sync_from_settlements()
+		MemoryManager.recompute_intent(_world)
 		_run_heavy_refresh_once_per_tick(func() -> void:
 			if is_instance_valid(_world):
 				_world.refresh_terrain_scar_tint()
 				_world.refresh_pawn_historic_path_weights()
 		)
-		SettlementPlanner.plan(_world, self, true)
-		TradePlanner.plan(_world, self, true)
-		RoadMemory.flush_dirty_tiles(_world)
+		SettlementManager.plan(_world, self, true)
+		EconomyManager.plan_trade_routes(_world, self, true)
+		MemoryManager.flush_dirty_tiles(_world)
 		_sync_pawn_inherited_cultural_reputation()
-		RemnantMemory.seed_births_from_current_world(_world)
+		MemoryManager.seed_births_from_current_world(_world)
+		_refresh_visual_structure_layers()
+		_refresh_visual_territory_layers()
 	_regrow_due_buckets.clear()
 	_regrow_due_ticks.clear()
 	for e in s.get("regrow", []):
@@ -5837,7 +10347,11 @@ func _restore_stockpiles_from_save(zones_data: Array) -> void:
 		if inv is Dictionary:
 			for key in inv:
 				sp.inventory[int(key)] = int(inv[key])
-		add_child(sp)
+		var viewport: Node = _world.get_parent() if _world != null else null
+		if viewport != null:
+			viewport.add_child(sp)
+		else:
+			add_child(sp)
 		if _world.stockpile == null:
 			_world.stockpile = sp
 		StockpileManager.register(sp)
@@ -5849,6 +10363,9 @@ func _restore_stockpiles_from_save(zones_data: Array) -> void:
 func _on_enemy_tick(tick: int, spawner: EnemySpawner) -> void:
 	if spawner == null:
 		return
+	# Skip enemy processing entirely when no enemies exist
+	if spawner.enemies.is_empty():
+		return
 	spawner.process_tick(_world, tick)
 	if spawner.get_enemy_count() > 0 and tick % 100 == 0 and OS.is_debug_build():
 		print("[Combat] %s" % spawner.describe())
@@ -5859,7 +10376,317 @@ func trigger_war_battle_spawn(src_settlement_id: int, target_settlement_id: int,
 		return false
 	if _enemy_spawner.get_enemy_count() > 0:
 		return false
-	return bool(_enemy_spawner.spawn_war_forces(_world, src_settlement_id, target_settlement_id, strength))
+	var ok: bool = bool(_enemy_spawner.spawn_war_forces(_world, src_settlement_id, target_settlement_id, strength))
+	if ok:
+		_record_skirmish_started(src_settlement_id, target_settlement_id, "war_mobilization")
+	return ok
+
+
+func _record_skirmish_started(faction_a: int, faction_b: int, reason: String = "border_clash") -> void:
+	if WorldMemory == null or SettlementMemory == null:
+		return
+	var tile: Vector2i = Vector2i.ZERO
+	var pawn_count: int = 0
+	var name_a: String = _settlement_label_for_skirmish(faction_a)
+	var name_b: String = _settlement_label_for_skirmish(faction_b)
+	for s_any in SettlementMemory.get_formal_settlements():
+		if s_any is not Dictionary:
+			continue
+		var st: Dictionary = s_any as Dictionary
+		var cr: int = int(st.get("center_region", -1))
+		if cr == faction_a or cr == faction_b:
+			pawn_count += int(st.get("population", 0))
+			if tile == Vector2i.ZERO:
+				var cv: Variant = st.get("center_tile")
+				if cv is Dictionary:
+					tile = Vector2i(int(cv.get("x", 0)), int(cv.get("y", 0)))
+				elif cv is Vector2i:
+					tile = cv as Vector2i
+	if tile == Vector2i.ZERO:
+		tile = Vector2i(int(WorldData.WIDTH / 2), int(WorldData.HEIGHT / 2))
+	var tick_now: int = GameManager.tick_count if GameManager != null else 0
+	var plan_a: String = _pick_skirmish_battle_plan(faction_a, faction_b, tick_now, 0)
+	var plan_b: String = _pick_skirmish_battle_plan(faction_b, faction_a, tick_now, 1)
+	WorldMemory.record_event({
+		"type": "skirmish_started",
+		"k": WorldMemory.Kind.CONFLICT_EVENT,
+		"r": WorldMemory._region_key(tile.x, tile.y),
+		"tick": tick_now,
+		"tile": {"x": tile.x, "y": tile.y},
+		"faction_a_id": faction_a,
+		"faction_b_id": faction_b,
+		"faction_a_name": name_a,
+		"faction_b_name": name_b,
+		"pawn_count": pawn_count,
+		"reason": reason,
+		"battle_plan_a": plan_a,
+		"battle_plan_b": plan_b,
+		"narrative": "%s (%s) faces %s (%s) at the border." % [
+			name_a, plan_a.replace("_", " "), name_b, plan_b.replace("_", " "),
+		],
+	})
+	_pending_skirmishes.append({
+		"faction_a_id": faction_a,
+		"faction_b_id": faction_b,
+		"faction_a_name": name_a,
+		"faction_b_name": name_b,
+		"tile": tile,
+		"start_tick": tick_now,
+		"resolve_tick": tick_now + SKIRMISH_RESOLVE_TICKS,
+		"reason": reason,
+		"battle_plan_a": plan_a,
+		"battle_plan_b": plan_b,
+	})
+	var overlay: Node = get_node_or_null("WorldViewport/TerritoryOverlay")
+	if overlay != null and overlay.has_method("flash_skirmish_tile"):
+		overlay.call("flash_skirmish_tile", tile)
+
+
+func _pick_skirmish_battle_plan(faction_id: int, enemy_id: int, tick: int, salt: int) -> String:
+	var stream: StringName = StringName("skirmish_plan:%d:%d:%d" % [faction_id, enemy_id, tick])
+	if _SKIRMISH_BATTLE_PLANS.is_empty():
+		return "hold_the_line"
+	var idx: int = WorldRNG.index_for(stream, _SKIRMISH_BATTLE_PLANS.size(), salt)
+	return _SKIRMISH_BATTLE_PLANS[idx]
+
+
+func _skirmish_plan_casualty_bonus(plan: String, is_winner: bool) -> int:
+	if not is_winner:
+		return 0
+	match plan:
+		"flank_at_dawn":
+			return 1
+		"feint_and_charge":
+			return 1
+		"shield_wall":
+			return 1
+		_:
+			return 0
+
+
+func _resolve_pending_skirmishes(tick: int) -> void:
+	if _pending_skirmishes.is_empty() or WorldMemory == null:
+		return
+	var remaining: Array[Dictionary] = []
+	for sk_any in _pending_skirmishes:
+		if sk_any is not Dictionary:
+			continue
+		var sk: Dictionary = sk_any as Dictionary
+		if tick < int(sk.get("resolve_tick", tick + 1)):
+			remaining.append(sk)
+			continue
+		_apply_skirmish_resolution(sk, tick)
+	_pending_skirmishes = remaining
+
+
+func _pawn_ids_in_center_region(center_rk: int) -> Array[int]:
+	var ids: Array[int] = []
+	if center_rk < 0 or _pawn_spawner == null or SettlementMemory == null:
+		return ids
+	var regions: PackedInt32Array = PackedInt32Array()
+	for st_any in SettlementMemory.settlements:
+		if st_any is Dictionary and int((st_any as Dictionary).get("center_region", -1)) == center_rk:
+			var rv: Variant = (st_any as Dictionary).get("regions", null)
+			if rv is PackedInt32Array:
+				regions = rv as PackedInt32Array
+			break
+	if regions.is_empty():
+		regions = PackedInt32Array([center_rk])
+	var region_set: Dictionary = {}
+	for rk in regions:
+		region_set[int(rk)] = true
+	for p in _pawn_spawner.pawns:
+		if p == null or not is_instance_valid(p) or not ("data" in p):
+			continue
+		var pd = p.data
+		if pd == null:
+			continue
+		var prk: int = WorldMemory._region_key(int(pd.tile_pos.x), int(pd.tile_pos.y))
+		if region_set.has(prk):
+			ids.append(int(pd.id))
+	return ids
+
+
+func _apply_skirmish_resolution(sk: Dictionary, tick: int) -> void:
+	var fa: int = int(sk.get("faction_a_id", -1))
+	var fb: int = int(sk.get("faction_b_id", -1))
+	var tile: Vector2i = sk.get("tile", Vector2i.ZERO) as Vector2i
+	var ids_a: Array[int] = _pawn_ids_in_center_region(fa)
+	var ids_b: Array[int] = _pawn_ids_in_center_region(fb)
+	var stream: StringName = StringName("skirmish_resolve:%d:%d:%d" % [fa, fb, int(sk.get("start_tick", tick))])
+	var max_casualties: int = mini(3, maxi(1, (ids_a.size() + ids_b.size()) / 8))
+	var casualties_a: int = 0
+	var casualties_b: int = 0
+	var wounded_ids: Array[int] = []
+	var plan_a: String = str(sk.get("battle_plan_a", "hold_the_line"))
+	var plan_b: String = str(sk.get("battle_plan_b", "hold_the_line"))
+	for side_idx in range(max_casualties):
+		var pick_a: bool = WorldRNG.chance_for(stream, 0.5, side_idx * 2)
+		var pool: Array[int] = ids_a if pick_a else ids_b
+		if pool.is_empty():
+			pool = ids_b if pick_a else ids_a
+		if pool.is_empty():
+			continue
+		var pick_i: int = WorldRNG.index_for(stream, pool.size(), side_idx * 2 + 1)
+		var victim_id: int = int(pool[pick_i])
+		wounded_ids.append(victim_id)
+		if pick_a:
+			casualties_a += 1
+		else:
+			casualties_b += 1
+		_apply_skirmish_casualty_to_pawn(victim_id, stream, side_idx)
+	var winner_is_a: bool = casualties_a <= casualties_b
+	var bonus_a: int = _skirmish_plan_casualty_bonus(plan_a, winner_is_a)
+	var bonus_b: int = _skirmish_plan_casualty_bonus(plan_b, not winner_is_a)
+	casualties_a = maxi(0, casualties_a - bonus_a)
+	casualties_b = maxi(0, casualties_b - bonus_b)
+	WorldMemory.record_event({
+		"type": "battle_resolved",
+		"k": WorldMemory.Kind.CONFLICT_EVENT,
+		"r": WorldMemory._region_key(tile.x, tile.y),
+		"tick": tick,
+		"tile": {"x": tile.x, "y": tile.y},
+		"faction_a_id": fa,
+		"faction_b_id": fb,
+		"faction_a_name": str(sk.get("faction_a_name", "")),
+		"faction_b_name": str(sk.get("faction_b_name", "")),
+		"casualties_a": casualties_a,
+		"casualties_b": casualties_b,
+		"wounded_pawn_ids": wounded_ids,
+		"reason": str(sk.get("reason", "border_clash")),
+		"battle_plan_a": plan_a,
+		"battle_plan_b": plan_b,
+		"winner_name": str(sk.get("faction_a_name", "")) if winner_is_a else str(sk.get("faction_b_name", "")),
+	})
+	_promote_skirmish_veteran(ids_a, ids_b, casualties_a, casualties_b, sk, tick)
+
+
+const _MILITARY_RANKS: Array = [
+	"grunt", "sarj", "captain", "commander", "battlemaster",
+]
+
+
+func _promote_skirmish_veteran(
+		ids_a: Array[int],
+		ids_b: Array[int],
+		casualties_a: int,
+		casualties_b: int,
+		sk: Dictionary,
+		tick: int,
+) -> void:
+	if _pawn_spawner == null:
+		return
+	var winner_ids: Array[int] = ids_a if casualties_a <= casualties_b else ids_b
+	if winner_ids.is_empty():
+		winner_ids = ids_b if casualties_b < casualties_a else ids_a
+	if winner_ids.is_empty():
+		return
+	var best_pawn: HeelKawnian = null
+	var best_score: float = -1.0
+	for pid in winner_ids:
+		for p in _pawn_spawner.pawns:
+			if p == null or not is_instance_valid(p) or not (p is HeelKawnian):
+				continue
+			var hk: HeelKawnian = p as HeelKawnian
+			if hk.data == null or int(hk.data.id) != pid:
+				continue
+			var score: float = float(hk.data.affinities.get("combat", 0.5)) * 100.0 \
+					+ float(hk.data.influence) \
+					+ float(hk.data.military_rank) * 8.0
+			if score > best_score:
+				best_score = score
+				best_pawn = hk
+			break
+	if best_pawn == null or best_pawn.data == null:
+		return
+	var old_rank: String = str(best_pawn.data.military_rank_legacy)
+	var rank_idx: int = _MILITARY_RANKS.find(old_rank)
+	if rank_idx < 0:
+		rank_idx = 0
+	if rank_idx >= _MILITARY_RANKS.size() - 1:
+		return
+	var new_rank: String = _MILITARY_RANKS[rank_idx + 1]
+	best_pawn.data.military_rank_legacy = new_rank
+	best_pawn.data.military_rank = rank_idx + 1
+	if WorldMemory != null:
+		WorldMemory.record_event({
+			"type": "officer_promoted",
+			"k": WorldMemory.Kind.CONFLICT_EVENT,
+			"tick": tick,
+			"pawn_id": int(best_pawn.data.id),
+			"pawn_name": str(best_pawn.data.display_name),
+			"old_rank": old_rank,
+			"new_rank": new_rank,
+			"faction_a_name": str(sk.get("faction_a_name", "")),
+			"faction_b_name": str(sk.get("faction_b_name", "")),
+		})
+
+
+func _apply_skirmish_casualty_to_pawn(pawn_id: int, stream: StringName, salt: int) -> void:
+	if _pawn_spawner == null:
+		return
+	for p in _pawn_spawner.pawns:
+		if p == null or not is_instance_valid(p) or not ("data" in p):
+			continue
+		if int(p.data.id) != pawn_id:
+			continue
+		var lethal: bool = WorldRNG.chance_for(stream, 0.22, salt + 900)
+		if lethal and p.has_method("die"):
+			p.call("die", "skirmish")
+			return
+		if "data" in p and p.data != null:
+			var dmg: float = WorldRNG.range_for(stream, 12.0, 28.0, salt + 901)
+			p.data.health = maxf(1.0, float(p.data.health) - dmg)
+			if BodyRiskManager != null:
+				BodyRiskManager.apply_injury(p, BodyRiskManager.InjuryType.BLUNT, dmg, "skirmish")
+		return
+
+
+func _settlement_label_for_skirmish(center_region: int) -> String:
+	if center_region < 0 or SettlementMemory == null:
+		return "unknown"
+	for s_any in SettlementMemory.settlements:
+		if s_any is Dictionary and int((s_any as Dictionary).get("center_region", -1)) == center_region:
+			var st: Dictionary = s_any as Dictionary
+			var nm: String = str(st.get("polity_display_name", st.get("name", ""))).strip_edges()
+			return nm if not nm.is_empty() else "camp %d" % center_region
+	return "camp %d" % center_region
+
+
+func _maybe_record_regional_skirmish(tick: int) -> void:
+	if tick % 120 != 0 or SettlementMemory == null or FactionSystem == null:
+		return
+	var formal: Array = SettlementMemory.get_formal_settlements()
+	if formal.size() < 2:
+		return
+	for i in range(formal.size()):
+		var sa: Dictionary = formal[i] as Dictionary
+		var id_a: int = int(sa.get("center_region", -1))
+		if id_a < 0:
+			continue
+		for j in range(i + 1, formal.size()):
+			var sb: Dictionary = formal[j] as Dictionary
+			var id_b: int = int(sb.get("center_region", -1))
+			if id_b < 0:
+				continue
+			var rel: String = FactionSystem.get_relation(id_a, id_b)
+			if rel != "war" and rel != "hostile":
+				continue
+			var regs_a: PackedInt32Array = sa.get("regions", PackedInt32Array()) as PackedInt32Array
+			var regs_b: PackedInt32Array = sb.get("regions", PackedInt32Array()) as PackedInt32Array
+			var adjacent: bool = false
+			for ra in regs_a:
+				for rb in regs_b:
+					var dx: int = absi((int(ra) & 0xFFFF) - (int(rb) & 0xFFFF))
+					var dy: int = absi(((int(ra) >> 16) & 0xFFFF) - ((int(rb) >> 16) & 0xFFFF))
+					if dx <= 1 and dy <= 1:
+						adjacent = true
+						break
+				if adjacent:
+					break
+			if adjacent:
+				_record_skirmish_started(id_a, id_b, "hostile_neighbors")
+				return
 
 
 func _living_pawn_count() -> int:
@@ -5879,8 +10706,7 @@ func register_enemy_kill(enemy_name: String, attacker_name: String, tile: Vector
 
 func register_pawn_death(_pawn_id: int) -> void:
 	_kill_count += 1
-	if BloodlineSystem != null and BloodlineSystem.has_method("record_pawn_death"):
-		BloodlineSystem.call("record_pawn_death", int(_pawn_id))
+	SocialManager.record_pawn_death(int(_pawn_id))
 
 
 func get_kill_count() -> int:
@@ -5905,6 +10731,12 @@ func _toggle_focus_inspector() -> void:
 		_focus_inspector.apply_snapshot(_build_focus_snapshot(GameManager.tick_count))
 
 
+func _toggle_performance_monitor() -> void:
+	if _performance_monitor == null:
+		return
+	_performance_monitor.toggle()
+
+
 func _build_focus_snapshot(tick: int) -> Dictionary:
 	return ObservationAPI.build_focus_snapshot_from_focus(_resolve_focus_target(), tick)
 
@@ -5913,7 +10745,7 @@ func _resolve_focus_target() -> Dictionary:
 	if _world == null:
 		return {"type": "NONE", "source": "none"}
 	var mouse_world: Vector2 = get_global_mouse_position()
-	var mouse_pawn: Pawn = _focus_pawn_under_world_pos(mouse_world)
+	var mouse_pawn: HeelKawnian = _focus_pawn_under_world_pos(mouse_world)
 	if mouse_pawn != null and mouse_pawn.data != null:
 		return {"type": "PAWN", "source": "mouse_pawn", "pawn": mouse_pawn}
 	var mouse_tile: Vector2i = _world.world_to_tile(mouse_world)
@@ -5928,10 +10760,10 @@ func _resolve_focus_target() -> Dictionary:
 	return {"type": "NONE", "source": "none"}
 
 
-func _focus_pawn_under_world_pos(world_pos: Vector2) -> Pawn:
+func _focus_pawn_under_world_pos(world_pos: Vector2) -> HeelKawnian:
 	if _pawn_spawner == null:
 		return null
-	var best: Pawn = null
+	var best: HeelKawnian = null
 	var best_d_sq: float = SELECT_PICK_RADIUS_PX * SELECT_PICK_RADIUS_PX
 	for p in _pawn_spawner.pawns:
 		if p == null or not is_instance_valid(p) or p.data == null:
@@ -5945,10 +10777,10 @@ func _focus_pawn_under_world_pos(world_pos: Vector2) -> Pawn:
 
 func _focus_lines_for_pawn(focus: Dictionary) -> PackedStringArray:
 	var out: PackedStringArray = PackedStringArray()
-	var p: Pawn = focus.get("pawn", null) as Pawn
+	var p: HeelKawnian = focus.get("pawn", null) as HeelKawnian
 	if p == null or p.data == null:
 		return PackedStringArray(["NO FOCUS", "Move cursor over a pawn, settlement, or tile"])
-	var d: PawnData = p.data
+	var d: HeelKawnianData = p.data
 	var rk: int = _WM._region_key(d.tile_pos.x, d.tile_pos.y)
 	var gov: Dictionary = SettlementMemory.get_governance_profile_for_region(rk)
 	var role: String = _pawn_governance_role(d, gov)
@@ -6138,10 +10970,11 @@ func _tradition_narrative_tooltip_line(tradition: Dictionary) -> String:
 
 ## FactionRegistry: deterministic house line for settlement zone (focus / observer readout).
 func _focus_append_house_stub_lines(out: PackedStringArray, center_region: int) -> void:
-	FactionRegistry.append_focus_house_lines(out, center_region)
+	if FactionManager != null and is_instance_valid(FactionManager):
+		FactionManager.get_faction_registry().append_focus_house_lines(out, center_region)
 
 
-func _pawn_governance_role(d: PawnData, gov: Dictionary) -> String:
+func _pawn_governance_role(d: HeelKawnianData, gov: Dictionary) -> String:
 	var pid: int = int(d.id)
 	if int(gov.get("ruler_id", -1)) == pid:
 		return "Ruler"
@@ -6182,9 +11015,11 @@ func _pawn_counts_by_region_key() -> Dictionary:
 func _build_realm_crown_view_text() -> String:
 	## Macro strip: settlements × proto-houses × myth/sacred tone (read-only facts).
 	var max_settlements: int = _realm_crown_max_settlements
-	FactionRegistry.sync_from_settlements()
+	var proto_sites: int = SettlementMemory.get_proto_sites().size()
+	if FactionManager != null and is_instance_valid(FactionManager):
+		FactionManager.get_faction_registry().sync_from_settlements()
 	var rows: Array = []
-	for st_any in SettlementMemory.settlements:
+	for st_any in SettlementMemory.get_formal_settlements():
 		if not (st_any is Dictionary):
 			continue
 		var st: Dictionary = st_any
@@ -6240,21 +11075,21 @@ func _build_realm_crown_view_text() -> String:
 					continue
 				seen_rk[rk] = true
 				pop += int(pop_by_rk.get(rk, 0))
-		var house: Dictionary = FactionRegistry.get_house_for_zone(zid)
+		var house: Dictionary = FactionManager.get_faction_registry().get_house_for_zone(zid) if FactionManager != null and is_instance_valid(FactionManager) else {}
 		var house_disp: String = str(house.get("house_display", "—"))
 		var rel: Dictionary = ReligionLens.describe_settlement_zone(zid)
 		var st_state: String = str(rel.get("state", ""))
 		var voice: String = str(rel.get("voice", ""))
 		lines.append("• %s — pop %d · %s · %s · %s" % [nm, pop, house_disp, st_state, voice])
 		listed += 1
-	var houses_n: int = FactionRegistry.get_synced_house_count()
-	var sac_n: int = SacredMemory.site_count() if SacredMemory != null else 0
+	var houses_n: int = FactionManager.get_faction_registry().get_synced_house_count() if FactionManager != null and is_instance_valid(FactionManager) else 0
+	var sac_n: int = MemoryManager.site_count()
 	var harm: float = ReligionLens.get_harmony_index() if ReligionLens != null else 0.0
 	var total_pawns: int = _observer_total_pawns()
 	var head: String = (
 			"[b]REALM (crown view)[/b]\n"
-			+ "Places %d · Heelkawnians %d · Houses %d · Sacred sites %d · Harmony %.2f\n"
-			% [place_count, total_pawns, houses_n, sac_n, harm]
+			+ "Formal settlements %d · Proto sites %d · Heelkawnians %d · Houses %d · Sacred sites %d · Harmony %.2f\n"
+			% [place_count, proto_sites, total_pawns, houses_n, sac_n, harm]
 	)
 	if place_count == 0:
 		return (
@@ -6615,14 +11450,16 @@ func _observer_intent_summary() -> String:
 	var grow: int = 0
 	var hold: int = 0
 	var abandon: int = 0
-	for v in IntentMemory.settlement_intent.values():
-		match int(v):
-			IntentMemory.INTENT_GROW:
-				grow += 1
-			IntentMemory.INTENT_ABANDON:
-				abandon += 1
-			_:
-				hold += 1
+	var intent_grow: int = MemoryManager.get_intent_grow()
+	var intent_abandon: int = MemoryManager.get_intent_abandon()
+	for v in MemoryManager.get_settlement_intent().values():
+		var iv: int = int(v)
+		if iv == intent_grow:
+			grow += 1
+		elif iv == intent_abandon:
+			abandon += 1
+		else:
+			hold += 1
 	return "Grow %d | Hold %d | Abandon %d" % [grow, hold, abandon]
 
 
@@ -6787,7 +11624,7 @@ func _toggle_draft_mode() -> void:
 		_drafted_pawns.clear()
 
 
-func _handle_draft_click(pawn: Pawn) -> void:
+func _handle_draft_click(pawn: HeelKawnian) -> void:
 	if not _draft_mode_active or pawn == null:
 		return
 	

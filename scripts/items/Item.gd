@@ -23,6 +23,32 @@ enum Type {
 	DRIED_MEAT,      # preserved: long shelf life, moderate hunger
 	SEEDS,           # planting: future food production
 	COOKED_BERRIES,  # cooked berries: better nutrition
+	PAPER,
+	LEATHER,
+	INK,
+	PEN,
+	BOOK,
+	WRITTEN_BOOK,
+	# --- Fishing ---
+	FISH,            # caught by FISH job; good hunger restore
+	COOKED_FISH,     # cooked fish: better nutrition
+	# --- Ammo & crafting materials ---
+	BONE,            # hunting byproduct (crafting material)
+	STONE_ARROW,     # crafted: flint + stick → basic ranged ammo
+	BONE_ARROW,      # crafted: bone + stick → better ranged ammo
+	# --- Harvest byproducts (chance drops) ---
+	RESIN,           # rare: chopping trees may yield resin (crafting, waterproofing, torches)
+	GEM,             # rare: mining may yield gem (jewelry, trade, cultural value)
+	HIDE,            # hunting byproduct: used for leather, armor, clothing
+	# --- Alcohol & brewing ---
+	MEAD,            # brewed: honey + water = mead (mood boost, intoxication)
+	ALE,             # brewed: grain + water = ale (mood boost, intoxication)
+	# --- Resources ---
+	FOOD,            # generic food item
+	RAW_FOOD,        # unprepared food ingredient
+	COAL,            # fuel for smelting, forging
+	IRON_ORE,        # raw iron for smelting
+	GOLD_ORE,        # raw gold for smelting
 }
 
 ## Display color for the carry-indicator above a pawn and for the stockpile icon.
@@ -42,6 +68,22 @@ const COLORS: Dictionary = {
 	Type.DRIED_MEAT:   Color8(160,  90,  50),  # tan dried meat
 	Type.SEEDS:        Color8(180, 160,  80),  # golden seed color
 	Type.COOKED_BERRIES:Color8(180,  40,  60), # deep cooked berry
+	Type.PAPER: Color8(255, 255, 240), # off-white paper
+	Type.LEATHER: Color8(139, 69, 19), # saddle brown
+	Type.INK: Color8(25, 25, 112), # midnight blue
+	Type.PEN: Color8(210, 180, 140), # tan feather shaft
+	Type.BOOK: Color8(101, 67, 33), # saddle brown cover
+	Type.WRITTEN_BOOK: Color8(101, 67, 33), # same as book
+	Type.FISH: Color8( 70, 130, 180), # steel blue
+	Type.COOKED_FISH: Color8(210, 140,  80), # cooked golden
+	Type.BONE: Color8(220, 210, 190), # off-white bone
+	Type.STONE_ARROW: Color8(140, 140, 150), # gray arrowhead
+	Type.BONE_ARROW: Color8(200, 185, 165), # bone arrowhead
+	Type.RESIN: Color8(200, 160, 30),  # amber gold
+	Type.GEM: Color8(100, 200, 255),   # crystal blue
+	Type.HIDE: Color8(160, 120, 80),   # tanned leather
+	Type.MEAD: Color8(218, 165, 32),   # golden honey
+	Type.ALE: Color8(180, 120, 40),    # amber ale
 }
 
 const NAMES: Dictionary = {
@@ -60,6 +102,22 @@ const NAMES: Dictionary = {
 	Type.DRIED_MEAT:   "Dried Meat",
 	Type.SEEDS:        "Seeds",
 	Type.COOKED_BERRIES:"Cooked Berries",
+	Type.PAPER: "Paper",
+	Type.LEATHER: "Leather",
+	Type.INK: "Ink",
+	Type.PEN: "Pen",
+	Type.BOOK: "Book",
+	Type.WRITTEN_BOOK: "Written Book",
+	Type.FISH: "Fish",
+	Type.COOKED_FISH: "Cooked Fish",
+	Type.BONE: "Bone",
+	Type.STONE_ARROW: "Stone Arrow",
+	Type.BONE_ARROW: "Bone Arrow",
+	Type.RESIN: "Resin",
+	Type.GEM: "Gem",
+	Type.HIDE: "Hide",
+	Type.MEAD: "Mead",
+	Type.ALE: "Ale",
 }
 
 ## Short single-letter label used in the stockpile's inventory readout.
@@ -79,6 +137,20 @@ const LABELS: Dictionary = {
 	Type.DRIED_MEAT:   "D",
 	Type.SEEDS:        "E",
 	Type.COOKED_BERRIES:"K",
+	Type.PAPER: "P",
+	Type.LEATHER: "L",
+	Type.INK: "I",
+	Type.PEN: "N",
+	Type.BOOK: "B",
+	Type.WRITTEN_BOOK: "W",
+	Type.FISH: "F",
+	Type.COOKED_FISH: "C",
+	Type.BONE: "B",
+	Type.STONE_ARROW: "a",
+	Type.BONE_ARROW: "b",
+	Type.RESIN: "R",
+	Type.GEM: "G",
+	Type.HIDE: "H",
 }
 
 ## Hunger restored per unit when a pawn consumes this item. Non-food items
@@ -101,6 +173,26 @@ const HUNGER_RESTORE: Dictionary = {
 	Type.DRIED_MEAT:   95.0,   # preserved, slightly better than raw
 	Type.SEEDS:        0.0,    # not eaten (unless famine)
 	Type.COOKED_BERRIES:75.0,  # better than raw berries
+	Type.PAPER: 0,
+	Type.LEATHER: 0,
+	Type.INK: 0,
+	Type.PEN: 0,
+	Type.BOOK: 0,
+	Type.WRITTEN_BOOK: 0,
+	Type.FISH: 75.0,       # raw fish, between berry and meat
+	Type.COOKED_FISH: 110.0, # cooked, close to cooked meat
+	Type.BONE: 0.0,
+	Type.STONE_ARROW: 0.0,
+	Type.BONE_ARROW: 0.0,
+	Type.RESIN: 0.0,
+	Type.GEM: 0.0,
+	Type.HIDE: 0.0,
+	Type.MEAD: 40.0,    # mild food value, main benefit is mood
+	Type.ALE: 35.0,     # mild food value, main benefit is mood
+	Type.FOOD: 50.0,    # generic field rations (military food_pack): edible.
+	# RAW_FOOD stays 0 (unprepared ingredient, like SEEDS): counted as stock,
+	# not as edible. is_food() derives from this table, so StockpileManager,
+	# ColonySimServices pressure, hauling, and pawn eating all agree.
 }
 
 
@@ -118,6 +210,28 @@ static func label_for(t: int) -> String:
 
 static func hunger_restore(t: int) -> float:
 	return HUNGER_RESTORE.get(t, 0.0)
+
+
+## Uncooked harvestables — always edible but less nourishing (see effective_hunger_restore).
+static func is_raw_food(t: int) -> bool:
+	return t == Type.MEAT or t == Type.BERRY or t == Type.FISH
+
+
+static func is_cooked_food(t: int) -> bool:
+	return t == Type.COOKED_MEAT or t == Type.COOKED_BERRIES or t == Type.COOKED_FISH \
+			or t == Type.DRIED_MEAT
+
+
+const RAW_FOOD_NUTRITION_MULT: float = 0.62
+const RAW_FOOD_MOOD_PENALTY: float = 8.0
+const RAW_FOOD_SICKNESS_CHANCE: float = 0.14
+
+
+static func effective_hunger_restore(t: int) -> float:
+	var base: float = hunger_restore(t)
+	if is_raw_food(t):
+		return base * RAW_FOOD_NUTRITION_MULT
+	return base
 
 
 static func is_food(t: int) -> bool:
@@ -139,6 +253,20 @@ const IS_TOOL: Dictionary = {
 	Type.TORCH:       true,
 	Type.FLINT_PICK:  true,
 	Type.WOODEN_SPEAR:true,
+	Type.PAPER: false,
+	Type.LEATHER: false,
+	Type.INK: false,
+	Type.PEN: false,
+	Type.BOOK: false,
+	Type.WRITTEN_BOOK: false,
+	Type.FISH: false,
+	Type.COOKED_FISH: false,
+	Type.BONE: false,
+	Type.STONE_ARROW: false,
+	Type.BONE_ARROW: false,
+	Type.RESIN: false,
+	Type.GEM: false,
+	Type.HIDE: false,
 }
 
 ## Durability: max uses before the tool breaks. Each job completion consumes 1 use.
@@ -154,6 +282,20 @@ const TOOL_DURABILITY: Dictionary = {
 	Type.TORCH:       40,
 	Type.FLINT_PICK:  30,
 	Type.WOODEN_SPEAR:20,
+	Type.PAPER: 0,
+	Type.LEATHER: 0,
+	Type.INK: 0,
+	Type.PEN: 0,
+	Type.BOOK: 0,
+	Type.WRITTEN_BOOK: 0,
+	Type.FISH: 0,
+	Type.COOKED_FISH: 0,
+	Type.BONE: 0,
+	Type.STONE_ARROW: 0,
+	Type.BONE_ARROW: 0,
+	Type.RESIN: 0,
+	Type.GEM: 0,
+	Type.HIDE: 0,
 }
 
 ## Job efficacy multiplier per tool type. Maps Job.Type -> multiplier.
@@ -196,6 +338,39 @@ const CRAFTING_RECIPES: Dictionary = {
 		{"type": Type.STICK, "qty": 2},
 		{"type": Type.WOOD,  "qty": 1},
 	],
+	Type.PAPER: [
+		{"type": Type.STICK, "qty": 3},  # plant fibers proxy
+	],
+	Type.LEATHER: [
+		{"type": Type.HIDE, "qty": 2},
+		{"type": Type.WOOD, "qty": 1},  # tanning rack/fuel
+	],
+	Type.INK: [
+		{"type": Type.BERRY, "qty": 1},
+		{"type": Type.STONE, "qty": 1},  # coal proxy
+	],
+	Type.PEN: [
+		{"type": Type.STICK, "qty": 1},  # feather proxy
+		{"type": Type.WOOD, "qty": 1},
+		{"type": Type.MEAT, "qty": 1},  # leather strip proxy
+	],
+	Type.BOOK: [
+		{"type": Type.PAPER, "qty": 5},
+		{"type": Type.LEATHER, "qty": 2},
+		{"type": Type.INK, "qty": 1},
+	],
+	# WRITTEN_BOOK crafted post-placement/write
+	Type.BONE: [
+		{"type": Type.MEAT, "qty": 1},  # bones from meat processing
+	],
+	Type.STONE_ARROW: [
+		{"type": Type.FLINT, "qty": 1},
+		{"type": Type.STICK, "qty": 1},
+	],
+	Type.BONE_ARROW: [
+		{"type": Type.BONE, "qty": 1},
+		{"type": Type.STICK, "qty": 1},
+	],
 }
 
 
@@ -227,15 +402,23 @@ static func get_recipe(t: int) -> Array:
 # --- Food chain properties ---
 
 ## Spoilage rate: ticks until the item spoils (becomes unusable). 0 = never spoils.
-## Raw meat spoils quickly; cooked/dried lasts much longer.
+## DISABLED: Stockpile items must not spoil per user requirement.
 const FOOD_SPOILAGE_TICKS: Dictionary = {
 	Type.NONE:         0,
-	Type.BERRY:        8000,   # berries last a while
-	Type.MEAT:         3000,   # raw meat spoils fast
-	Type.COOKED_MEAT:  12000,  # cooking extends life significantly
-	Type.DRIED_MEAT:   20000,  # drying extends life even more
-	Type.COOKED_BERRIES:10000, # slightly better than raw
-	Type.SEEDS:        50000,  # seeds last longest (meant for planting)
+	Type.BERRY:        0,   # disabled: no spoilage
+	Type.MEAT:         0,   # disabled: no spoilage
+	Type.COOKED_MEAT:  0,   # disabled: no spoilage
+	Type.DRIED_MEAT:   0,   # disabled: no spoilage
+	Type.COOKED_BERRIES:0,  # disabled: no spoilage
+	Type.SEEDS:        0,   # disabled: no spoilage
+	Type.FISH:         0,   # disabled: no spoilage
+	Type.COOKED_FISH:  0,   # disabled: no spoilage
+	Type.BONE:         0,
+	Type.STONE_ARROW:  0,
+	Type.BONE_ARROW:   0,
+	Type.RESIN:        0,
+	Type.GEM:          0,
+	Type.HIDE:         0,   # disabled: no spoilage
 }
 
 ## Cooking recipes: output_type -> [{input_type, qty}, ...]
@@ -252,6 +435,10 @@ const COOKING_RECIPES: Dictionary = {
 	Type.DRIED_MEAT: [
 		{"type": Type.MEAT, "qty": 2},
 		{"type": Type.WOOD, "qty": 1},  # fuel for smoking
+	],
+	Type.COOKED_FISH: [
+		{"type": Type.FISH, "qty": 1},
+		{"type": Type.WOOD, "qty": 1},  # fuel
 	],
 }
 

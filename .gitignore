@@ -1,35 +1,81 @@
-# Godot
-.import/
-.export/
-.export_presets.cfg
+# Godot editor cache (regenerated on import)
+.godot/
 
-# Mono / C#
-.mono/
-.vs/
+# Agent tooling (local, never commit)
+.agentscope-heelkawn/
+.letta/
+temp_test/
+.aider*
 
-# OS
+# Compiled and build artifacts
+*.pyc
+__pycache__/
+*.o
+*.obj
+*.class
+*.exe
+*.dll
+*.so
+*.a
+*.out
+
+# Dependencies
+node_modules/
+venv/
+.venv/
+.env
+.env.local
+.env.*
+
+# Build directories
+dist/
+build/
+target/
+.gradle/
+
+# Logs and temp files
+*.log
+*.tmp
+*.swp
+*.swo
+
+# Editors
+.vscode/
+.idea/
+
+# System files
 .DS_Store
 Thumbs.db
 
-# Logs
-*.log
-# Observer/automation artifacts (machine-readable + human-readable reports)
-logs/
-logs/**
+# Coverage
+coverage/
+htmlcov/
+.coverage
 
-# Godot editor cache
-.godot/
-export/
-!scripts/export/
-!scripts/export/**
-*.pck
+# Python specific
+.mypy_cache/
+.pytest_cache/
+
+# Archives
 *.zip
-.vscode/*
-!.vscode/settings.json
-
-# Local addon secrets
-addons/godotassistant/config.cfg
-
-# Portable Godot (see tools/Download-GodotPortable.ps1); do not commit engine binaries.
-/tools/godot/*.exe
-.aider*
+*.gz
+*.tar
+*.tgz
+*.bz2
+*.xz
+*.7z
+*.rar
+*.zst
+*.lz4
+*.lzh
+*.cab
+*.arj
+*.rpm
+*.deb
+*.Z
+*.lz
+*.lzo
+*.tar.gz
+*.tar.bz2
+*.tar.xz
+*.tar.zst

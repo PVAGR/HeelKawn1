@@ -66,8 +66,28 @@ var _agent_update_cursor: int = 0
 var _last_world_ai_update_tick: int = -1
 var _last_settlement_ai_update_tick: int = -1
 
+# Performance optimization variables
+var _last_neural_update: int = 0
+var _last_pattern_update: int = 0
+var _last_prediction_update: int = 0
+var _neural_update_interval: int = 60  # Only update neural networks every 60 ticks
+var _pattern_update_interval: int = 120  # Only update patterns every 120 ticks
+var _prediction_update_interval: int = 180  # Only update predictions every 180 ticks
+
+
+func _neural_interval_for_speed(base_interval: int) -> int:
+	return base_interval
+
+# Pre-allocated arrays for performance
+var _agent_keys_cache: Array = []
+var _agent_keys_cache_dirty: bool = true
+var _layer_names_cache: Array[String] = ["input", "hidden1", "hidden2", "output"]
+var _feature_cache: Array[float] = []
+
 func _ready() -> void:
 	add_to_group("tickable")
+	if TickManager != null:
+		TickManager.mark_tickable_cache_dirty()
 	## TickManager will call _on_world_tick() directly on "tickable" nodes
 	## No need to connect to signal - avoids double-processing
 	## Fallback: use GameManager for backward compatibility (if TickManager not available)
@@ -98,10 +118,10 @@ func _initialize_neural_network_matrix() -> void:
 	# Core neural network matrix structure
 	neural_matrix = {
 		"layers": {
-			"input": {"size": 64, "neurons": []},
-			"hidden1": {"size": 128, "neurons": []},
-			"hidden2": {"size": 64, "neurons": []},
-			"output": {"size": 32, "neurons": []}
+			"input": {"size": 16, "neurons": []},  # Reduced from 64 to 16
+			"hidden1": {"size": 32, "neurons": []},  # Reduced from 128 to 32
+			"hidden2": {"size": 16, "neurons": []},  # Reduced from 64 to 16
+			"output": {"size": 8, "neurons": []}  # Reduced from 32 to 8
 		},
 		"connections": {},
 		"weights": {},
@@ -254,45 +274,70 @@ func _initialize_collective_intelligence() -> void:
 
 # === Neural Network Processing ===
 
+## Clamp invalid float values to zero and keep the manager stable.
+func _sanitize_float(value: Variant, label: String = "") -> float:
+	var result: float = float(value)
+	if is_nan(result) or is_inf(result):
+		if OS.is_debug_build():
+			push_warning("[AIAgentManager] Invalid float%s sanitized to 0.0" % (" for %s" % label if label != "" else ""))
+		return 0.0
+	return result
+
 func process_neural_network(input_data: Array[float]) -> Array[float]:
-	# Forward propagation through neural network
-	var current_values = input_data.duplicate()
-	
-	var layer_names = neural_matrix.layers.keys()
-	for i in range(layer_names.size()):
-		var layer_name = layer_names[i]
-		var layer = neural_matrix.layers[layer_name]
+	# Deterministic 4-layer forward propagation through the matrix.
+	var current_values: Array[float] = []
+	var input_layer: Dictionary = neural_matrix.layers.get("input", {})
+	var input_size: int = int(input_layer.get("size", input_data.size()))
+	current_values.resize(input_size)
+	for i in range(input_size):
+		current_values[i] = _sanitize_float(input_data[i] if i < input_data.size() else 0.0, "input[%d]" % i)
+
+	for i in range(_layer_names_cache.size()):
+		var layer_name: String = _layer_names_cache[i]
+		if not neural_matrix.layers.has(layer_name):
+			continue
+		var layer: Dictionary = neural_matrix.layers[layer_name]
+		var layer_size: int = int(layer.get("size", 0))
 		var next_values: Array[float] = []
-		
-		for neuron in layer.neurons:
-			var neuron_value = 0.0
-			
-			# Calculate weighted sum from previous layer
-			if i == 0:  # Input layer
-				var neuron_index = layer.neurons.find(neuron)
-				if neuron_index < current_values.size():
-					neuron_value = current_values[neuron_index]
-			else:
-				# Process connections from previous layer
-				var prev_layer_name = layer_names[i - 1]
-				var connection_key = prev_layer_name + "_to_" + layer_name
-				
-				if neural_matrix.connections.has(connection_key):
-					for connection_id in neural_matrix.connections[connection_key]:
-						var connection = neural_matrix.connections[connection_id]
-						if connection.source in current_values:
-							neuron_value += current_values[current_values.find(connection.source)] * connection.weight
-			
-			# Apply activation function
-			neuron.activation = _apply_activation_function(neuron_value, i)
-			next_values.append(neuron.activation)
-		
+		next_values.resize(layer_size)
+
+		if i == 0:
+			for neuron_idx in range(layer_size):
+				next_values[neuron_idx] = _sanitize_float(current_values[neuron_idx] if neuron_idx < current_values.size() else 0.0, "input_layer_%d" % neuron_idx)
+		else:
+			var prev_layer_name: String = _layer_names_cache[i - 1]
+			var prev_layer: Dictionary = neural_matrix.layers.get(prev_layer_name, {})
+			var prev_neurons: Array = prev_layer.get("neurons", [])
+			var layer_neurons: Array = layer.get("neurons", [])
+			var connection_key: String = "%s_to_%s" % [prev_layer_name, layer_name]
+			var layer_connections: Dictionary = neural_matrix.connections.get(connection_key, {})
+
+			for neuron_idx in range(layer_neurons.size()):
+				var neuron: Dictionary = layer_neurons[neuron_idx]
+				var neuron_value: float = 0.0
+				var target_id: String = str(neuron.get("id", ""))
+				for source_idx in range(prev_neurons.size()):
+					var source_neuron: Dictionary = prev_neurons[source_idx]
+					var source_id: String = str(source_neuron.get("id", ""))
+					var conn_id: String = "%s_%s" % [source_id, target_id]
+					var conn_v: Variant = layer_connections.get(conn_id, null)
+					if conn_v is Dictionary:
+						var source_value: float = _sanitize_float(current_values[source_idx] if source_idx < current_values.size() else 0.0, "source_%s" % source_id)
+						var weight: float = _sanitize_float((conn_v as Dictionary).get("weight", 0.0), "weight_%s" % conn_id)
+						neuron_value += source_value * weight
+				neuron.activation = _apply_activation_function(neuron_value, i)
+				next_values[neuron_idx] = _sanitize_float(neuron.activation, "activation_%s" % target_id)
+
 		current_values = next_values
-	
+
 	return current_values
 
 
 func _apply_activation_function(value: float, layer_index: int) -> float:
+	if is_nan(value) or is_inf(value):
+		if OS.is_debug_build():
+			push_warning("[AIAgentManager] Activation received invalid input at layer %d" % layer_index)
+		return 0.0
 	var activation_functions = neural_matrix.activation_functions
 	var func_index = layer_index % activation_functions.size()
 	
@@ -300,15 +345,21 @@ func _apply_activation_function(value: float, layer_index: int) -> float:
 		"relu":
 			return max(0.0, value)
 		"sigmoid":
-			return 1.0 / (1.0 + exp(-value))
+			return _sanitize_float(1.0 / (1.0 + exp(-value)), "sigmoid")
 		"tanh":
-			return tanh(value)
+			return _sanitize_float(tanh(value), "tanh")
 		_:
 			return value
 
 
 func train_neural_network(input_data: Array[float], target_output: Array[float]) -> void:
-	# Backpropagation training
+	# Backpropagation training - now only runs periodically
+	var current_tick = GameManager.tick_count if GameManager != null else 0
+	if current_tick - _last_neural_update < _neural_interval_for_speed(_neural_update_interval):
+		return  # Skip training if not enough time has passed
+	
+	_last_neural_update = current_tick
+	
 	var predicted_output = process_neural_network(input_data)
 	var error = _calculate_error(predicted_output, target_output)
 	
@@ -329,14 +380,17 @@ func _calculate_error(predicted: Array[float], target: Array[float]) -> Array[fl
 
 func _backpropagate_error(error: Array[float]) -> void:
 	# Simplified backpropagation
+	if error.is_empty():
+		return
 	var learning_rate = learning_algorithms.backpropagation.learning_rate
+	var error_val: float = error[0]
 	
 	for connection_key in neural_matrix.connections:
 		var connections = neural_matrix.connections[connection_key]
 		for connection_id in connections:
 			var connection = connections[connection_id]
 			# Update weights based on error gradient
-			connection.weight += learning_rate * error[0] * connection.strength
+			connection.weight += learning_rate * error_val * connection.strength
 			# Apply weight decay
 			connection.weight *= (1.0 - learning_algorithms.backpropagation.decay)
 
@@ -373,6 +427,13 @@ func _calculate_accuracy(predicted: Array[float], target: Array[float]) -> float
 # === Pattern Recognition ===
 
 func recognize_patterns(world_state: Dictionary) -> Dictionary:
+	# Only run pattern recognition periodically
+	var current_tick = GameManager.tick_count if GameManager != null else 0
+	if current_tick - _last_pattern_update < _neural_interval_for_speed(_pattern_update_interval):
+		# Return cached patterns if not enough time has passed
+		return pattern_recognition.get("cached_results", {})
+	
+	_last_pattern_update = current_tick
 	var recognized_patterns: Dictionary = {}
 	
 	# Analyze resource cycles
@@ -390,6 +451,8 @@ func recognize_patterns(world_state: Dictionary) -> Dictionary:
 	if cultural_pattern.confidence >= pattern_threshold:
 		recognized_patterns.cultural_shift = cultural_pattern
 	
+	# Cache results for performance
+	pattern_recognition.cached_results = recognized_patterns
 	return recognized_patterns
 
 
@@ -574,6 +637,13 @@ func _calculate_cultural_trend(historical: Array, current: Dictionary) -> Dictio
 # === Predictive Modeling ===
 
 func generate_predictions(world_state: Dictionary) -> Dictionary:
+	# Only run predictions periodically
+	var current_tick = GameManager.tick_count if GameManager != null else 0
+	if current_tick - _last_prediction_update < _neural_interval_for_speed(_prediction_update_interval):
+		# Return cached predictions if not enough time has passed
+		return predictive_models.get("cached_predictions", {})
+	
+	_last_prediction_update = current_tick
 	var predictions: Dictionary = {}
 	
 	# Resource predictions
@@ -588,6 +658,8 @@ func generate_predictions(world_state: Dictionary) -> Dictionary:
 	if predictive_models.world_events.enabled:
 		predictions.events = _predict_world_events(world_state)
 	
+	# Cache results for performance
+	predictive_models.cached_predictions = predictions
 	return predictions
 
 
@@ -618,30 +690,30 @@ func _predict_resources(world_state: Dictionary) -> Dictionary:
 
 
 func _extract_resource_features(world_state: Dictionary) -> Array[float]:
-	var features: Array[float] = []
+	_feature_cache.resize(0)  # Clear the cache
 	
 	# Population
-	features.append(world_state.get("population", 0) / 100.0)
+	_feature_cache.append(world_state.get("population", 0) / 100.0)
 	
 	# Technology level
-	features.append(world_state.get("technology", 0) / 10.0)
+	_feature_cache.append(world_state.get("technology", 0) / 10.0)
 	
 	# Environmental factors
-	features.append(world_state.get("environment", {}).get("fertility", 0.5))
-	features.append(world_state.get("environment", {}).get("climate", 0.5))
+	_feature_cache.append(world_state.get("environment", {}).get("fertility", 0.5))
+	_feature_cache.append(world_state.get("environment", {}).get("climate", 0.5))
 	
 	# Current resource levels
 	var resources = world_state.get("resources", {})
-	features.append(resources.get("food", 0) / 1000.0)
-	features.append(resources.get("wood", 0) / 1000.0)
-	features.append(resources.get("stone", 0) / 1000.0)
-	features.append(resources.get("ore", 0) / 1000.0)
+	_feature_cache.append(resources.get("food", 0) / 1000.0)
+	_feature_cache.append(resources.get("wood", 0) / 1000.0)
+	_feature_cache.append(resources.get("stone", 0) / 1000.0)
+	_feature_cache.append(resources.get("ore", 0) / 1000.0)
 	
-	# Pad to match input layer size
-	while features.size() < 64:
-		features.append(0.0)
+	# Pad to match input layer size (now 16)
+	while _feature_cache.size() < 16:
+		_feature_cache.append(0.0)
 	
-	return features
+	return _feature_cache.duplicate()
 
 
 func _predict_settlement_growth(world_state: Dictionary) -> Dictionary:
@@ -697,155 +769,125 @@ func _predict_world_events(world_state: Dictionary) -> Dictionary:
 
 
 func _extract_settlement_features(world_state: Dictionary) -> Array[float]:
-	var features: Array[float] = []
+	_feature_cache.resize(0)  # Clear the cache
 	
 	# Population and settlement data
-	features.append(world_state.get("population", 0) / 100.0)
-	features.append(world_state.get("settlement_count", 0) / 20.0)
+	_feature_cache.append(world_state.get("population", 0) / 100.0)
+	_feature_cache.append(world_state.get("settlement_count", 0) / 20.0)
 	
 	# Economic factors
-	features.append(world_state.get("prosperity", 0.0))
-	features.append(world_state.get("trade_activity", 0.0))
+	_feature_cache.append(world_state.get("prosperity", 0.0))
+	_feature_cache.append(world_state.get("trade_activity", 0.0))
 	
 	# Environmental factors
-	features.append(world_state.get("environment", {}).get("fertility", 0.5))
-	features.append(world_state.get("environment", {}).get("resources", 0.5))
+	_feature_cache.append(world_state.get("environment", {}).get("fertility", 0.5))
+	_feature_cache.append(world_state.get("environment", {}).get("resources", 0.5))
 	
 	# Social factors
-	features.append(world_state.get("social_stability", 0.5))
-	features.append(world_state.get("cultural_development", 0.0))
+	_feature_cache.append(world_state.get("social_stability", 0.5))
+	_feature_cache.append(world_state.get("cultural_development", 0.0))
 	
 	# Technology and infrastructure
-	features.append(world_state.get("technology_level", 0) / 10.0)
-	features.append(world_state.get("infrastructure", 0.0))
+	_feature_cache.append(world_state.get("technology_level", 0) / 10.0)
+	_feature_cache.append(world_state.get("infrastructure", 0.0))
 	
-	# Pad to match input layer size
-	while features.size() < 64:
-		features.append(0.0)
+	# Pad to match input layer size (now 16)
+	while _feature_cache.size() < 16:
+		_feature_cache.append(0.0)
 	
-	return features
+	return _feature_cache.duplicate()
 
 
 func _extract_event_features(world_state: Dictionary) -> Array[float]:
-	var features: Array[float] = []
+	_feature_cache.resize(0)  # Clear the cache
 	
 	# World state factors
-	features.append(world_state.get("population", 0) / 100.0)
-	features.append(world_state.get("technology_level", 0) / 10.0)
-	features.append(world_state.get("social_stability", 0.5))
-	features.append(world_state.get("resource_pressure", 0.0))
+	_feature_cache.append(world_state.get("population", 0) / 100.0)
+	_feature_cache.append(world_state.get("technology_level", 0) / 10.0)
+	_feature_cache.append(world_state.get("social_stability", 0.5))
+	_feature_cache.append(world_state.get("resource_pressure", 0.0))
 	
 	# Environmental factors
-	features.append(world_state.get("environment", {}).get("stability", 0.5))
-	features.append(world_state.get("climate_stress", 0.0))
+	_feature_cache.append(world_state.get("environment", {}).get("stability", 0.5))
+	_feature_cache.append(world_state.get("climate_stress", 0.0))
 	
 	# Historical factors
-	features.append(world_state.get("recent_events", 0) / 10.0)
-	features.append(world_state.get("conflict_level", 0.0))
+	_feature_cache.append(world_state.get("recent_events", 0) / 10.0)
+	_feature_cache.append(world_state.get("conflict_level", 0.0))
 	
 	# Cultural factors
-	features.append(world_state.get("cultural_tension", 0.0))
-	features.append(world_state.get("innovation_rate", 0.0))
+	_feature_cache.append(world_state.get("cultural_tension", 0.0))
+	_feature_cache.append(world_state.get("innovation_rate", 0.0))
 	
-	# Pad to match input layer size
-	while features.size() < 64:
-		features.append(0.0)
+	# Pad to match input layer size (now 16)
+	while _feature_cache.size() < 16:
+		_feature_cache.append(0.0)
 	
-	return features
+	return _feature_cache.duplicate()
 
 
 func _on_world_tick(tick: int) -> void:
 	if not enabled:
 		return
-	
-	var stride: int = 1
-	if GameManager.game_speed >= 26.0:
-		stride = 4
-	elif GameManager.game_speed >= 12.0:
-		stride = 2
-	
-	# Update enhanced AI systems on a cadence tuned for frame pacing.
-	if civilization_mode and tick % stride == 0:
-		var world_ai_interval: int = _world_ai_interval_for_speed() * stride
+	var _profiler_start: int = Time.get_ticks_usec() if OS.is_debug_build() else 0
+	var _p_cat: int = _profiler_start
+	# Speed-aware cadence for heavy strategic AI systems.
+	if civilization_mode:
+		var world_ai_interval: int = _world_ai_interval_for_speed()
 		if world_ai and (_last_world_ai_update_tick < 0 or tick - _last_world_ai_update_tick >= world_ai_interval):
 			world_ai.update()
 			_last_world_ai_update_tick = tick
-		var settlement_ai_interval: int = _settlement_ai_interval_for_speed() * stride
+		if OS.is_debug_build() and TickProfiler != null:
+			TickProfiler.record_ai_subcategory("world_ai", Time.get_ticks_usec() - _p_cat)
+			_p_cat = Time.get_ticks_usec()
+		var settlement_ai_interval: int = _settlement_ai_interval_for_speed()
 		if _last_settlement_ai_update_tick < 0 or tick - _last_settlement_ai_update_tick >= settlement_ai_interval:
 			for settlement_id in settlement_ai_system:
 				var settlement = settlement_ai_system[settlement_id]
 				if settlement != null:
 					settlement.update()
 			_last_settlement_ai_update_tick = tick
-	
+		if OS.is_debug_build() and TickProfiler != null:
+			TickProfiler.record_ai_subcategory("settlement_ai", Time.get_ticks_usec() - _p_cat)
+			_p_cat = Time.get_ticks_usec()
 	# Update agents at specified frequency
-	if tick - last_update_tick >= update_frequency * stride:
+	var _stride: int = 1
+	if tick - last_update_tick >= update_frequency * _stride:
 		_update_all_agents()
 		last_update_tick = tick
-	
+	if OS.is_debug_build() and TickProfiler != null:
+		TickProfiler.record_ai_subcategory("agent_update", Time.get_ticks_usec() - _p_cat)
+		_p_cat = Time.get_ticks_usec()
 	# Spawn new agents if under limit and conditions are met
-	if tick % (600 * stride) == 0:  # Check every 600 ticks at base cadence
+	if tick % 600 == 0:
 		_maintain_agent_population()
+	if OS.is_debug_build() and TickProfiler != null:
+		TickProfiler.record_ai_subcategory("maintenance", Time.get_ticks_usec() - _p_cat)
+		TickProfiler.record_ai_agent(Time.get_ticks_usec() - _profiler_start)
 
 
 func _world_ai_interval_for_speed() -> int:
-	if GameManager == null:
-		return 10
-	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return 48
-	if gs >= 50.0:
-		return 32
-	if gs >= 26.0:
-		return 24
-	if gs >= 12.0:
-		return 16
-	if gs >= 6.0:
-		return 12
-	if gs >= 3.0:
-		return 8
+	var speed_idx: int = TickManager.get_speed_index() if TickManager != null else 0
+	if speed_idx >= 4:  # 100x, 200x
+		return 40
+	elif speed_idx >= 2:  # 26x+
+		return 20
 	return 10
 
 
 func _settlement_ai_interval_for_speed() -> int:
-	if GameManager == null:
-		return 16
-	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return 72
-	if gs >= 50.0:
-		return 48
-	if gs >= 26.0:
-		return 36
-	if gs >= 12.0:
-		return 24
-	if gs >= 6.0:
-		return 18
 	return 16
 
 
 func _agent_update_budget_for_speed(total_agents: int) -> int:
-	if total_agents <= 1:
-		return total_agents
-	if GameManager == null:
-		return total_agents
-	var gs: float = GameManager.game_speed
-	var divisor: int = 1
-	if gs >= 100.0:
-		divisor = 6
-	elif gs >= 50.0:
-		divisor = 5
-	elif gs >= 26.0:
-		divisor = 4
-	elif gs >= 12.0:
-		divisor = 3
-	elif gs >= 6.0:
-		divisor = 3
-	elif gs >= 3.0:
-		divisor = 2
-	else:
-		divisor = 2
-	return maxi(1, int(ceil(float(total_agents) / float(divisor))))
+	# At high speeds, process a fraction per call to avoid frame spikes.
+	# The cadence (update_frequency=3) already limits call rate.
+	var speed_idx: int = TickManager.get_speed_index() if TickManager != null else 0
+	if speed_idx >= 4:  # 100x, 200x
+		return mini(total_agents, 8)
+	elif speed_idx >= 3:  # 50x
+		return mini(total_agents, 16)
+	return total_agents
 
 func _spawn_initial_agents() -> void:
 	var AIAgentClass = preload("res://scripts/ai/AIAgent.gd")
@@ -870,6 +912,7 @@ func _spawn_agent(agent_type: AIAgent.AgentType) -> int:
 	var agent: AIAgent = AIAgent.new(agent_id, agent_type)
 	
 	agents[agent_id] = agent
+	_agent_keys_cache_dirty = true  # OPTIMIZATION: invalidate sorted keys cache
 	agent_spawned.emit(agent_id, agent_type)
 	
 	# Enhanced AI agent spawning
@@ -885,6 +928,7 @@ func _spawn_agent(agent_type: AIAgent.AgentType) -> int:
 func _remove_agent(agent_id: int) -> void:
 	if agents.has(agent_id):
 		agents.erase(agent_id)
+		_agent_keys_cache_dirty = true  # OPTIMIZATION: invalidate sorted keys cache
 		agent_text_overlays.erase(agent_id)
 		
 		# Remove enhanced AI agent if exists
@@ -992,13 +1036,17 @@ func _update_all_agents() -> void:
 	var total: int = agents.size()
 	if total <= 0:
 		return
-	var agent_ids: Array = agents.keys()
-	agent_ids.sort()
+	# OPTIMIZATION: only rebuild sorted keys when agents are added/removed
+	if _agent_keys_cache_dirty or _agent_keys_cache.size() != total:
+		_agent_keys_cache.clear()
+		_agent_keys_cache.assign(agents.keys())
+		_agent_keys_cache.sort()
+		_agent_keys_cache_dirty = false
 	var budget: int = mini(total, _agent_update_budget_for_speed(total))
 	var start: int = posmod(_agent_update_cursor, total)
 	for step in range(budget):
 		var idx: int = posmod(start + step, total)
-		var agent_id: int = int(agent_ids[idx])
+		var agent_id: int = int(_agent_keys_cache[idx])
 		var agent: AIAgent = agents.get(agent_id, null)
 		if agent == null:
 			continue
@@ -1019,6 +1067,11 @@ func _maintain_agent_population() -> void:
 		var agent: AIAgent = agents[agent_id]
 		if agent.controlled_pawn_id >= 0:
 			var pawn_obs: Dictionary = ObservationAPI.observe_pawn(agent.controlled_pawn_id)
+			if pawn_obs.has("error"):
+				# Bound pawn is gone (died/removed): release to spectator mode
+				# instead of keeping a dangling controlled id.
+				agent.set_controlled_pawn(-1)
+				continue
 			if not pawn_obs.has("error"):
 				var pawn_health: float = pawn_obs.get("health", 0.0)
 				if pawn_health <= 0.0:
@@ -1091,6 +1144,7 @@ func spawn_agent(agent_type: AIAgent.AgentType) -> int:
 func remove_agent(agent_id: int) -> bool:
 	if agents.has(agent_id):
 		agents.erase(agent_id)
+		_agent_keys_cache_dirty = true
 		return true
 	return false
 
@@ -1118,13 +1172,29 @@ func force_spawn_agent(agent_type: AIAgent.AgentType) -> int:
 func force_incarnate_agent(agent_id: int, pawn_id: int) -> bool:
 	if not agents.has(agent_id):
 		return false
-	
+
 	var agent: AIAgent = agents[agent_id]
 	if _is_pawn_controlled(pawn_id):
 		return false
-	
+	# Bind only to a REAL LIVING pawn: incarnating onto a corpse or a missing
+	# id creates exactly the detached-agent contradiction (controlled id set,
+	# no person behind it) the coherence snapshot flags.
+	if PawnAccess != null and PawnAccess.has_method("find_pawn_by_id"):
+		var target = PawnAccess.find_pawn_by_id(pawn_id)
+		if target == null or not is_instance_valid(target) or target.data == null or bool(target.data.is_dead):
+			return false
+
 	agent.set_controlled_pawn(pawn_id)
 	return true
+
+
+## Count agents currently incarnated onto a verified living pawn.
+func bound_agent_count() -> int:
+	var n: int = 0
+	for agent in agents.values():
+		if agent != null and int(agent.controlled_pawn_id) >= 0:
+			n += 1
+	return n
 
 func get_agent_memory(agent_id: int) -> AIAgent.Memory:
 	if agents.has(agent_id):

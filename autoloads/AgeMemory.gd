@@ -40,8 +40,14 @@ func clear() -> void:
 	age_signature = {}
 
 
-func get_current_age_index() -> int:
-	return current_age_index
+static func get_current_age_index() -> int:
+	var main_loop: MainLoop = Engine.get_main_loop()
+	if main_loop is SceneTree:
+		var tree: SceneTree = main_loop as SceneTree
+		var inst_v: Variant = tree.get_root().get_node_or_null("AgeMemory")
+		if inst_v is AgeMemory:
+			return (inst_v as AgeMemory).current_age_index
+	return 0
 
 
 ## 0..~0.1 — multiply into a gray lerp at end of world tint stack (very subtle per Age).
@@ -56,7 +62,7 @@ func get_ambient_freq_shift() -> float:
 
 ## [recompute] may advance the Age, refresh terrain, and rebuild [age_signature].
 func recompute() -> void:
-	TradeMemory.update_t2_collapse_cursor()
+	# TradeMemory.update_t2_collapse_cursor() - REMOVED: function doesn't exist
 	var tick: int = GameManager.tick_count
 	if age_start_tick == 0:
 		age_start_tick = tick
@@ -79,7 +85,7 @@ func _all_transition_conditions(_tick: int) -> bool:
 func _cond_settlement_stagnation() -> bool:
 	var n: int = 0
 	var da: int = 0
-	for s_any in SettlementMemory.get_settlements():
+	for s_any in SettlementMemory.get_formal_settlements():
 		if not (s_any is Dictionary):
 			continue
 		var s: Dictionary = s_any as Dictionary
@@ -94,9 +100,9 @@ func _cond_settlement_stagnation() -> bool:
 
 
 func _cond_trade_collapsed() -> bool:
-	if TradeMemory.count_t2_tiles() > 0:
+	if EconomyManager.count_t2_trade_tiles() > 0:
 		return false
-	var last_e: int = TradeMemory.get_last_tick_t2_existed()
+	var last_e: int = EconomyManager.get_last_tick_trade_t2_existed()
 	if last_e < 0:
 		# No major route tier has ever been observed this session; not a "collapse".
 		return false
@@ -110,14 +116,14 @@ func _cond_pressure() -> bool:
 func _cond_myth_feared_dominant() -> bool:
 	var feared: int = 0
 	var revered: int = 0
-	for s_any2 in SettlementMemory.get_settlements():
+	for s_any2 in SettlementMemory.get_formal_settlements():
 		if not (s_any2 is Dictionary):
 			continue
 		var s2: Dictionary = s_any2 as Dictionary
 		var ckr: int = int(s2.get("center_region", -1))
 		if ckr < 0:
 			continue
-		var m: int = MythMemory.get_region_myth_state(ckr)
+		var m: int = MemoryManager.get_region_myth_state(ckr)
 		if m == 1:
 			feared += 1
 		elif m == -1:
@@ -151,7 +157,7 @@ func _build_signature() -> void:
 	var nopen: int = 0
 	var ncau: int = 0
 	var ndef: int = 0
-	for s3_any in SettlementMemory.get_settlements():
+	for s3_any in SettlementMemory.get_formal_settlements():
 		if not (s3_any is Dictionary):
 			continue
 		var s3: Dictionary = s3_any as Dictionary
@@ -175,7 +181,7 @@ func _build_signature() -> void:
 		dom = DC_OPEN
 	if ndef >= nopen and ndef >= ncau:
 		dom = DC_DEF
-	var tdm: int = _classify_trade_density(TradeMemory.count_route_tiles())
+	var tdm: int = _classify_trade_density(EconomyManager.count_trade_route_tiles())
 	age_signature = {
 		SIG_SA: alive,
 		SIG_SD: dead,

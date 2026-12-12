@@ -1,7 +1,8 @@
 class_name World
 extends Node2D
 
-@onready var _age_memory := get_node("/root/AgeMemory")
+# Try to get AgeMemory node via scene tree path; fallback to singleton
+@onready var _age_memory: Node = get_node_or_null("/root/AgeMemory")
 
 ## Pixels of screen space per tile. The world is rendered as a 256x256 Image
 ## baked into an ImageTexture, then scaled up so each source pixel = TILE_PIXELS.
@@ -23,7 +24,7 @@ var stockpile: Stockpile = null
 ## All tiles with a BED feature, in placement order. Pawns scan this when
 ## they want to sleep. Kept in sync via register_bed / unregister_bed.
 var _bed_tiles: Array[Vector2i] = []
-## bed tile -> Pawn currently sleeping (or walking to) it. A bed is "free"
+## bed tile -> HeelKawnian currently sleeping (or walking to) it. A bed is "free"
 ## if not present in this dict OR mapped to null.
 var _bed_occupants: Dictionary = {}
 
@@ -47,12 +48,29 @@ var _region_culture_tint_cache: Dictionary = {}
 ## Off-Main autoloads: coalesce at most one end-of-idle full [refresh_terrain_scar_tint] + [refresh_pawn_historic_path_weights] per [GameManager] tick.
 var _off_main_terrain_raster_defer_at_tick: int = -1
 
+## Texture upload dedup: at most one deferred full ImageTexture.update per frame.
+var _texture_update_pending: bool = false
+
+# Track last-maintained tick for built features
+var _feature_last_touched: Dictionary = {}  # "x,y" -> tick
+
+# Footpath wearing: tile_key -> traffic count
+var _foot_traffic: Dictionary = {}  # "x,y" -> int traffic_count
+
+var _building_usage: Dictionary = {}  # "x,y" -> usage_count
+
+var _blood_stains: Dictionary = {}  # "x,y" -> { tick, intensity }
+
+var _door_open_tiles: Dictionary = {}  # "x,y" -> open_until_tick
+
 
 func _ready() -> void:
 	_sprite.centered = true
 	_sprite.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	_sprite.scale = Vector2(TILE_PIXELS, TILE_PIXELS)
 	add_to_group("colony_world")
+	if _age_memory == null:
+		_age_memory = Engine.get_singleton("AgeMemory") as Node
 	pathfinder = PathFinder.new()
 	generate(_initial_world_seed())
 
@@ -68,6 +86,7 @@ func _initial_world_seed() -> int:
 func load_world_data(new_data: WorldData) -> void:
 	_off_main_terrain_raster_defer_at_tick = -1
 	data = new_data
+	WorldData.current = new_data
 	WorldRNG.configure_from_seed(int(new_data.world_seed))
 	pathfinder.rebuild(data)
 	_render()
@@ -81,6 +100,7 @@ func generate(world_seed: int) -> void:
 	_off_main_terrain_raster_defer_at_tick = -1
 	var t0: int = Time.get_ticks_msec()
 	data = WorldGenerator.generate(world_seed)
+	WorldData.current = data
 	WorldRNG.configure_from_seed(world_seed)
 	var t_gen: int = Time.get_ticks_msec() - t0
 	pathfinder.rebuild(data)
@@ -140,7 +160,7 @@ func refresh_terrain_scar_tint() -> void:
 		return
 	_rebuild_player_meaning_region_state()
 	_refresh_terrain_image_pixels()
-	_texture.update(_image)
+	_queue_texture_update()
 
 
 ## After [WorldPersistence.recompute], refresh A* point weights for pawn-only historic scar aversion.
@@ -175,19 +195,24 @@ func _tile_color(x: int, y: int) -> Color:
 	var base: Color
 	if feature != TileFeature.Type.NONE:
 		base = TileFeature.color_for(feature)
-		if (
-				feature == TileFeature.Type.WALL
-				or feature == TileFeature.Type.DOOR
-				or feature == TileFeature.Type.BED
-				or feature == TileFeature.Type.FIRE_PIT
-				or feature == TileFeature.Type.STORAGE_HUT
-				or feature == TileFeature.Type.MARKER_STONE
-				or feature == TileFeature.Type.SHRINE
-		):
-			var rk_ct: int = WorldMemory._region_key(x, y)
+		# Phase 6: all built features (not wildlife/natural) get culture tints
+		var is_built_feature: bool = (
+			feature != TileFeature.Type.NONE
+			and feature != TileFeature.Type.ORE_VEIN
+			and feature != TileFeature.Type.FERTILE_SOIL
+			and feature != TileFeature.Type.RUIN
+			and feature != TileFeature.Type.TREE
+			and feature != TileFeature.Type.RABBIT
+			and feature != TileFeature.Type.DEER
+			and feature != TileFeature.Type.RIVER
+			and feature != TileFeature.Type.FORD
+			and feature != TileFeature.Type.FLOOD_DEPOSIT
+		)
+		if is_built_feature:
+			var rk_ct: int = WorldMemory._region_key(x, y) if WorldMemory != null else 0
 			if _region_culture_tint_cache.has(rk_ct):
 				# Landmark buildings get stronger cultural tint
-				if feature == TileFeature.Type.FIRE_PIT or feature == TileFeature.Type.SHRINE or feature == TileFeature.Type.MARKER_STONE:
+				if feature == TileFeature.Type.FIRE_PIT or feature == TileFeature.Type.SHRINE or feature == TileFeature.Type.MARKER_STONE or feature == TileFeature.Type.BARRACKS or feature == TileFeature.Type.WATCHTOWER or feature == TileFeature.Type.LIBRARY or feature == TileFeature.Type.MARKET:
 					base = TileFeature.apply_culture_landmark_tint(
 							base, int(_region_culture_tint_cache[rk_ct])
 					)
@@ -200,12 +225,60 @@ func _tile_color(x: int, y: int) -> Color:
 				var settlement_state: String = SettlementMemory.get_state_for_region(rk_ct)
 				if not settlement_state.is_empty():
 					base = TileFeature.apply_settlement_state_tint(base, settlement_state)
+		# Crop growth stages for farm tiles
+		if feature in [TileFeature.Type.FARM_WHEAT, TileFeature.Type.FARM_CORN, TileFeature.Type.FARM_VEGETABLES, TileFeature.Type.HERB_GARDEN]:
+			var _fs: Node = get_node_or_null("/root/FarmingSystem")
+			var stage: int = -1
+			if _fs != null and _fs.has_method("get_growth_stage"):
+				stage = int(_fs.call("get_growth_stage", Vector2i(x, y)))
+			match stage:
+				0:
+					base = Color8(180, 160, 80, 200)
+				1:
+					base = Color8(100, 180, 60, 200)
+				2:
+					base = Color8(200, 180, 40, 220)
+		# Door open animation: lighter when open
+		if feature == TileFeature.Type.DOOR:
+			var door_key: String = "%d,%d" % [x, y]
+			if _door_open_tiles.has(door_key):
+				base = base.lightened(0.3)
 		if feature == TileFeature.Type.RUIN:
 			# Further desaturate / drain rubble; land-recovery v1: ruin tint still uses max scar, not recovery_stage.
 			var g: float = (base.r + base.g + base.b) * 0.33
 			base = base.lerp(Color(g, g * 0.95, g * 0.9, 1.0), 0.22)
 	else:
-		base = Biome.color_for(data.biomes[i])
+		base = Biome.color_for_season(data.biomes[i], Biome.season_for_tick(GameManager.tick_count))
+		# Terrain noise: deterministic per-tile color variation for visual richness
+		var noise_hash: int = (x * 19349663 + y * 73856093) & 0xFF
+		var noise_val: float = float(noise_hash) / 255.0  # 0..1
+		var biome: int = data.biomes[i]
+		if biome == Biome.Type.WATER:
+			# Water shimmer: subtle blue channel shift
+			var shimmer: float = sin(float(GameManager.tick_count) * 0.01 + noise_val * TAU) * 0.05
+			base = Color(base.r + shimmer * 0.3, base.g + shimmer * 0.5, base.b + shimmer, 1.0)
+			# Water reflection: reflect adjacent built features
+			var reflect_color: Color = Color.TRANSPARENT
+			for dx in [-1, 0, 1]:
+				for dy in [-1, 0, 1]:
+					if dx == 0 and dy == 0:
+						continue
+					var nx: int = x + dx
+					var ny: int = y + dy
+					if data.in_bounds(nx, ny):
+						var feat: int = data.get_feature(nx, ny)
+						if feat != TileFeature.Type.NONE and feat != TileFeature.Type.RIVER:
+							reflect_color = _tile_color_for_feature(feat, nx, ny)
+							break
+				if reflect_color.a > 0:
+					break
+			if reflect_color.a > 0:
+				reflect_color.a = 0.3
+				base = base.lerp(reflect_color, 0.2)
+		else:
+			# All other biomes: ±8% color variation
+			var variation: float = 0.92 + noise_val * 0.16  # 0.92..1.08
+			base = Color(base.r * variation, base.g * variation, base.b * variation, 1.0)
 	# RUIN: full historical scar; meaning; road; trade; local Remnant patina; then epochal Age.
 	return _apply_age_tint(
 			_apply_remnant_patina(
@@ -230,6 +303,16 @@ func _tile_color(x: int, y: int) -> Color:
 	)
 
 
+func _tile_color_for_feature(feat: int, x: int, y: int) -> Color:
+	if feat in [TileFeature.Type.WALL, TileFeature.Type.STORAGE_HUT]:
+		return Color8(120, 100, 80)
+	if feat in [TileFeature.Type.BED]:
+		return Color8(180, 120, 80)
+	if feat in [TileFeature.Type.DOOR]:
+		return Color8(100, 80, 60)
+	return Color8(150, 130, 110)
+
+
 ## Per-tile prior-Age desat + deterministic micro-shift (v1; read-only; after road/trade).
 func _apply_remnant_patina(c: Color, x: int, y: int) -> Color:
 	var d: int = RemnantMemory.get_tile_rem_delta(x, y, self)
@@ -248,6 +331,8 @@ func _apply_remnant_patina(c: Color, x: int, y: int) -> Color:
 
 ## Global slow desaturation with Age index (v1; read-only; no world reset).
 func _apply_age_tint(c: Color) -> Color:
+	if _age_memory == null or not _age_memory.has_method("get_global_age_tint_strength"):
+		return c
 	var w: float = _age_memory.get_global_age_tint_strength()
 	if w <= 0.0001:
 		return c
@@ -260,8 +345,22 @@ func _apply_age_tint(c: Color) -> Color:
 ## Land uses `recovery_stage` (0..scar_level); ruins use `scar_level` so they never "heal" visually in v1.
 ## Does not change biome or walkability; visual only.
 func _apply_scar_visual_to_color(c: Color, x: int, y: int, use_max_scar: bool) -> Color:
-	var rk: int = WorldMemory._region_key(x, y)
-	var p: Dictionary = WorldPersistence.get_region_persistence(rk)
+	# Calculate region key - handle case where singletons aren't ready yet
+	var rk: int
+	if WorldMemory != null:
+		rk = WorldMemory._region_key(x, y)
+	else:
+		# Fallback calculation: region key from tile coordinates (16x16 tiles per region)
+		var rx: int = int(x) >> 4
+		var ry: int = int(y) >> 4
+		rk = (rx & 0xFFFF) | ((ry & 0xFFFF) << 16)
+	
+	var p: Dictionary
+	if WorldPersistence != null:
+		p = WorldPersistence.get_region_persistence(rk)
+	else:
+		p = {}  # Empty dictionary as fallback
+		
 	var sl: int = int(p.get("scar_level", 0))
 	var tier: int
 	if use_max_scar:
@@ -303,7 +402,7 @@ func _rebuild_player_meaning_region_state() -> void:
 		if not SettlementMemory.is_collapsed_state(st) and st != "revivable":
 			continue
 		var ckr: int = int(d.get("center_region", -1))
-		var intent: int = int(IntentMemory.settlement_intent.get(ckr, IntentMemory.INTENT_HOLD))
+		var intent: int = int(MemoryManager.get_settlement_intent().get(ckr, MemoryManager.INTENT_HOLD))
 		var reg1: Variant = d.get("regions", null)
 		if not (reg1 is PackedInt32Array):
 			continue
@@ -319,6 +418,9 @@ func _rebuild_player_meaning_region_state() -> void:
 
 ## Stacks on scar; deterministic per 16x16 region (settlement state only).
 func _apply_player_meaning_tint(c: Color, x: int, y: int) -> Color:
+	# Handle case where WorldMemory isn't ready yet
+	if WorldMemory == null:
+		return c
 	var rk: int = WorldMemory._region_key(x, y)
 	if not _player_meaning_region_state.has(rk):
 		return c
@@ -364,18 +466,18 @@ func _apply_road_tint(c: Color, x: int, y: int) -> Color:
 	if t < RoadMemory.ROAD_T1:
 		return c
 	if t < RoadMemory.ROAD_T2:
-		return c.lerp(c * Color(1.05, 1.045, 1.04, 1.0), 0.1)
-	return c.lerp(c * Color(1.1, 1.08, 1.05, 1.0), 0.16)
+		return c.lerp(c * Color(1.08, 1.06, 1.03, 1.0), 0.2)
+	return c.lerp(c * Color(1.15, 1.12, 1.06, 1.0), 0.3)
 
 
 ## Recurring inter-settlement trade routes from [TradeMemory] (derived; stacks on roads / scar / meaning).
 func _apply_trade_route_tint(c: Color, x: int, y: int) -> Color:
-	var tr: int = TradeMemory.get_route_tier_at(x, y)
-	if tr == TradeMemory.TIER_NONE:
+	var tr: int = EconomyManager.get_trade_route_tier_at(x, y)
+	if tr == EconomyManager.TIER_NONE:
 		return c
-	if tr == TradeMemory.TIER_ROUTE_1:
-		return c.lerp(c * Color(1.06, 1.055, 1.04, 1.0), 0.1)
-	return c.lerp(c * Color(1.14, 1.09, 0.97, 1.0), 0.17)
+	if tr == EconomyManager.TIER_ROUTE_1:
+		return c.lerp(c * Color(1.08, 1.07, 1.05, 1.0), 0.15)
+	return c.lerp(c * Color(1.18, 1.12, 0.95, 1.0), 0.25)
 
 
 ## Single-tile update after a traversal increment (pawns only).
@@ -384,7 +486,7 @@ func patch_road_tile_at(x: int, y: int) -> void:
 		return
 	_image.set_pixel(x, y, _tile_color(x, y))
 	if _texture != null:
-		_texture.update(_image)
+		_queue_texture_update()
 
 
 ## Index form of [method patch_road_tile_at] for batch road-memory updates.
@@ -401,7 +503,7 @@ func refresh_road_memory_terrain() -> void:
 	if _image == null or data == null or _texture == null:
 		return
 	_refresh_terrain_image_pixels()
-	_texture.update(_image)
+	_queue_texture_update()
 
 
 ## Full re-raster after [TradeMemory] route tiles change (same cost as road refresh).
@@ -409,7 +511,44 @@ func refresh_trade_memory_terrain() -> void:
 	if _image == null or data == null or _texture == null:
 		return
 	_refresh_terrain_image_pixels()
-	_texture.update(_image)
+	_queue_texture_update()
+
+
+func _tick_erosion(tick: int) -> void:
+	if tick % 2000 != 0:
+		return
+	var decay_count: int = 0
+	for key in _feature_last_touched.keys():
+		var last_tick: int = _feature_last_touched[key]
+		if tick - last_tick > 10000:
+			var parts: Array = key.split(",")
+			if parts.size() != 2:
+				continue
+			var x: int = int(parts[0])
+			var y: int = int(parts[1])
+			var feat: int = data.get_feature(x, y)
+			if feat in [TileFeature.Type.WALL, TileFeature.Type.DOOR, TileFeature.Type.FIRE_PIT,
+					TileFeature.Type.STORAGE_HUT]:
+				clear_feature(x, y)
+				decay_count += 1
+				if decay_count >= 5:
+					break
+	if decay_count > 0:
+		_cleanup_erosion_tracking()
+
+
+func _cleanup_erosion_tracking() -> void:
+	var to_remove: Array[String] = []
+	for key in _feature_last_touched.keys():
+		var parts: Array = key.split(",")
+		if parts.size() != 2:
+			continue
+		var x: int = int(parts[0])
+		var y: int = int(parts[1])
+		if data.get_feature(x, y) == TileFeature.Type.NONE:
+			to_remove.append(key)
+	for key in to_remove:
+		_feature_last_touched.erase(key)
 
 
 ## Deterministic ruins (v1): built structures in death-scarred, unoccupied
@@ -418,18 +557,14 @@ func refresh_trade_memory_terrain() -> void:
 func apply_ruins_from_persistence() -> void:
 	if data == null:
 		return
-	var tree: SceneTree = get_tree()
-	if tree == null:
-		return
 	var region_has_pawn: Dictionary = {}
-	for node in tree.get_nodes_in_group("pawns"):
-		if not is_instance_valid(node) or not (node is Pawn):
+	for p in PawnAccess.find_pawns():
+		if not is_instance_valid(p):
 			continue
-		var p: Pawn = node
 		if p.data == null:
 			continue
 		var tp: Vector2i = p.data.tile_pos
-		var rpk: int = WorldMemory._region_key(tp.x, tp.y)
+		var rpk: int = WorldMemory._region_key(tp.x, tp.y) if WorldMemory != null else 0
 		region_has_pawn[rpk] = true
 	var any_change: bool = false
 	for y in range(WorldData.HEIGHT):
@@ -437,9 +572,11 @@ func apply_ruins_from_persistence() -> void:
 			var f: int = data.get_feature(x, y)
 			if f != TileFeature.Type.BED and f != TileFeature.Type.WALL and f != TileFeature.Type.DOOR:
 				continue
-			var rk: int = WorldMemory._region_key(x, y)
+			var rk: int = WorldMemory._region_key(x, y) if WorldMemory != null else 0
 			# Only ruinize structures in collapsed settlements.
 			if not SettlementMemory.is_region_in_collapsed_settlement(rk):
+				continue
+			if WorldPersistence == null:
 				continue
 			if int(WorldPersistence.get_region_persistence(rk).get("scar_level", 0)) < 2:
 				continue
@@ -454,9 +591,15 @@ func apply_ruins_from_persistence() -> void:
 			if _image != null:
 				_image.set_pixel(x, y, _tile_color(x, y))
 	if any_change and _texture != null:
-		_texture.update(_image)
+		_queue_texture_update()
+		# Use dirty flag system instead of full rebuild for performance
 		if pathfinder != null:
-			pathfinder.rebuild(data)
+			# Sync tiles that were changed to RUIN feature
+			for y in range(WorldData.HEIGHT):
+				for x in range(WorldData.WIDTH):
+					var f: int = data.get_feature(x, y)
+					if f == TileFeature.Type.RUIN:
+						pathfinder.sync_tile_from_data(x, y, data)
 		notify_pawns_nav_changed()
 
 
@@ -476,11 +619,32 @@ func set_feature(x: int, y: int, feature: int) -> bool:
 	var i: int = data.index(x, y)
 	if data.features[i] == feature:
 		return false
+	# Bed registry truth: every feature mutation funnels through here, so keep
+	# _bed_tiles in sync or destroyed/overwritten beds linger as phantoms and
+	# housing pressure reads 0 while no usable bed exists.
+	var old_feature: int = int(data.features[i])
+	if old_feature == TileFeature.Type.BED and feature != TileFeature.Type.BED:
+		unregister_bed(Vector2i(x, y))
+	elif old_feature != TileFeature.Type.BED and feature == TileFeature.Type.BED:
+		register_bed(Vector2i(x, y))
 	data.features[i] = feature
 	RemnantMemory.on_feature_set(self, x, y, feature)
+	# Track for erosion
+	if feature != TileFeature.Type.NONE and feature != TileFeature.Type.RIVER:
+		_feature_last_touched["%d,%d" % [x, y]] = GameManager.tick_count if GameManager != null else 0
+	# DORMANT WORLD: Unlock gates when HeelKawnians build key structures
+	if DiscoveryGate != null:
+		if feature == TileFeature.Type.FIRE_PIT:
+			DiscoveryGate.unlock("first_fire")
+		elif feature == TileFeature.Type.BED:
+			DiscoveryGate.unlock("first_shelter")
 	if _image != null:
 		_image.set_pixel(x, y, _tile_color(x, y))
-		_texture.update(_image)
+		_queue_texture_update()
+	# Notify WorldOverlay to redraw building sprites
+	var overlay: Node = get_node_or_null("WorldOverlay")
+	if overlay != null and overlay.has_method("mark_dirty"):
+		overlay.mark_dirty()
 	return true
 
 
@@ -503,6 +667,7 @@ func build_wall(x: int, y: int) -> bool:
 	# from `data` as non-walkable.
 	if pathfinder != null:
 		pathfinder.set_job_construction_reservation(x, y, false, data)
+		pathfinder.sync_tile_from_data(x, y, data)
 	_bump_occupants_off_tile(x, y)
 	notify_pawns_nav_changed()
 	return true
@@ -517,23 +682,134 @@ func nudge_occupants_off_tile_for_construction(x: int, y: int) -> void:
 	var here := Vector2i(x, y)
 	for _i in range(4):
 		var any: bool = false
-		for node in scene_tree.get_nodes_in_group("pawns"):
-			if node is Pawn:
-				var p: Pawn = node
-				if p.data != null and p.data.tile_pos == here:
-					p.evict_to_neighbor_of_tile(here)
-					any = true
+		for p in PawnAccess.find_pawns():
+			if p.data != null and p.data.tile_pos == here:
+				p.evict_to_neighbor_of_tile(here)
+				any = true
 		if not any:
 			break
 
 
 func notify_pawns_nav_changed() -> void:
-	var scene_tree: SceneTree = get_tree()
-	if scene_tree == null:
+	for p in PawnAccess.find_pawns():
+		p.on_world_nav_changed()
+
+
+# ==================== Footpath wearing ====================
+
+func record_footstep(tile: Vector2i) -> void:
+	var key: String = "%d,%d" % [tile.x, tile.y]
+	var count: int = int(_foot_traffic.get(key, 0))
+	_foot_traffic[key] = mini(count + 1, 100)
+	if count % 5 == 0 and count > 0:
+		_update_path_appearance(tile, count)
+
+
+func _update_path_appearance(tile: Vector2i, traffic: int) -> void:
+	if _image == null:
 		return
-	for node in scene_tree.get_nodes_in_group("pawns"):
-		if node is Pawn:
-			(node as Pawn).on_world_nav_changed()
+	var c: Color = _image.get_pixel(tile.x, tile.y)
+	var wear: float = mini(1.0, float(traffic) / 100.0)
+	var worn: Color = Color8(140, 120, 100)
+	c = c.lerp(worn, wear * 0.3)
+	_image.set_pixel(tile.x, tile.y, c)
+	_queue_texture_update()
+
+
+# ==================== Building wear ====================
+
+func record_building_usage(tile: Vector2i) -> void:
+	var key: String = "%d,%d" % [tile.x, tile.y]
+	var count: int = int(_building_usage.get(key, 0))
+	_building_usage[key] = mini(count + 1, 200)
+	_update_building_appearance(tile, _building_usage[key])
+
+
+func _update_building_appearance(tile: Vector2i, usage: int) -> void:
+	if _image == null:
+		return
+	var c: Color = _image.get_pixel(tile.x, tile.y)
+	var wear: float = mini(1.0, float(usage) / 200.0)
+	var soot: Color = Color8(60, 50, 40)
+	c = c.lerp(soot, wear * 0.15)
+	if BuildingUsageTracker != null and BuildingUsageTracker.has_method("get_visual_state"):
+		var state: String = str(BuildingUsageTracker.get_visual_state(tile))
+		if state == "worn":
+			c = c.lerp(Color8(190, 168, 55), 0.18)
+		elif state == "damaged":
+			c = c.lerp(Color8(156, 104, 50), 0.30)
+		elif state == "ruin":
+			c = c.lerp(Color8(95, 82, 72), 0.45)
+	_image.set_pixel(tile.x, tile.y, c)
+	_queue_texture_update()
+
+
+# ==================== Blood stains ====================
+
+func add_blood_stain(tile: Vector2i, intensity: float = 0.5) -> void:
+	if not data.in_bounds(tile.x, tile.y):
+		return
+	var key: String = "%d,%d" % [tile.x, tile.y]
+	_blood_stains[key] = {
+		"tick": GameManager.tick_count if GameManager != null else 0,
+		"intensity": clampf(intensity, 0.1, 1.0),
+	}
+	_update_blood_stain(tile, _blood_stains[key])
+
+
+func _tick_blood_stains(tick: int) -> void:
+	if tick % 100 != 0:
+		return
+	var to_remove: Array[String] = []
+	for key in _blood_stains:
+		var bdata: Dictionary = _blood_stains[key]
+		var age: int = tick - int(bdata.get("tick", 0))
+		if age > 500:
+			to_remove.append(key)
+		elif age > 400:
+			var parts: Array = key.split(",")
+			_redraw_tile(int(parts[0]), int(parts[1]))
+	for key in to_remove:
+		_blood_stains.erase(key)
+		var parts: Array = key.split(",")
+		_redraw_tile(int(parts[0]), int(parts[1]))
+
+
+func _update_blood_stain(tile: Vector2i, bdata: Dictionary) -> void:
+	if _image == null:
+		return
+	var c: Color = _image.get_pixel(tile.x, tile.y)
+	var blood: Color = Color8(180, 30, 30)
+	var intensity: float = float(bdata.get("intensity", 0.5))
+	c = c.lerp(blood, intensity * 0.4)
+	_image.set_pixel(tile.x, tile.y, c)
+	_queue_texture_update()
+
+
+func _redraw_tile(x: int, y: int) -> void:
+	if _image == null or not data.in_bounds(x, y):
+		return
+	_image.set_pixel(x, y, _tile_color(x, y))
+	_queue_texture_update()
+
+
+# ==================== Door animation ====================
+
+func open_door(tile: Vector2i, duration_ticks: int = 10) -> void:
+	var key: String = "%d,%d" % [tile.x, tile.y]
+	_door_open_tiles[key] = (GameManager.tick_count if GameManager != null else 0) + duration_ticks
+	_redraw_tile(tile.x, tile.y)
+
+
+func _tick_doors(tick: int) -> void:
+	var to_close: Array[String] = []
+	for key in _door_open_tiles:
+		if int(_door_open_tiles[key]) <= tick:
+			to_close.append(key)
+	for key in to_close:
+		_door_open_tiles.erase(key)
+		var parts: Array = key.split(",")
+		_redraw_tile(int(parts[0]), int(parts[1]))
 
 
 ## `JobManager` only: release path reservations on full job **cancel** (the job
@@ -551,17 +827,12 @@ func on_construction_path_job_ended(job: Job) -> void:
 ## nearest passable neighbor. Re-run a few times if multiple pawns share a tile.
 func _bump_occupants_off_tile(x: int, y: int) -> void:
 	var target: Vector2i = Vector2i(x, y)
-	var scene_tree: SceneTree = get_tree()
-	if scene_tree == null:
-		return
 	for _i in range(8):
 		var any: bool = false
-		for node in scene_tree.get_nodes_in_group("pawns"):
-			if node is Pawn:
-				var pawn: Pawn = node
-				if pawn.data != null and pawn.data.tile_pos == target:
-					pawn.nudge_if_standing_on_solid()
-					any = true
+		for pawn in PawnAccess.find_pawns():
+			if pawn.data != null and pawn.data.tile_pos == target:
+				pawn.nudge_if_standing_on_solid()
+				any = true
 		if not any:
 			break
 
@@ -617,7 +888,7 @@ func mine_out_wall(x: int, y: int) -> bool:
 		data.features[i] = TileFeature.Type.NONE
 	if _image != null:
 		_image.set_pixel(x, y, _tile_color(x, y))
-		_texture.update(_image)
+		_queue_texture_update()
 	# Pathfinder: the tile is now passable; recompute components so anything
 	# that was sealed behind this wall joins the right component.
 	if pathfinder != null:
@@ -681,15 +952,15 @@ func is_bed_free(tile: Vector2i) -> bool:
 
 
 ## True if the bed is currently reserved/occupied by `pawn` specifically. Used
-## by Pawn._decay_needs to grant the bed sleep bonus only to its rightful sleeper.
-func is_bed_owned_by(tile: Vector2i, pawn: Pawn) -> bool:
+## by HeelKawnian._decay_needs to grant the bed sleep bonus only to its rightful sleeper.
+func is_bed_owned_by(tile: Vector2i, pawn: Node) -> bool:
 	return _bed_occupants.get(tile, null) == pawn
 
 
 ## Atomically reserve the given bed for `pawn`. Returns false if it's not a
 ## bed or someone else already holds it. Successful reserve survives the walk
 ## to the bed and the entire sleep, then must be released.
-func reserve_bed(tile: Vector2i, pawn: Pawn) -> bool:
+func reserve_bed(tile: Vector2i, pawn: Node) -> bool:
 	if not _bed_occupants.has(tile):
 		return false
 	var current = _bed_occupants[tile]
@@ -699,7 +970,7 @@ func reserve_bed(tile: Vector2i, pawn: Pawn) -> bool:
 	return true
 
 
-func release_bed(tile: Vector2i, pawn: Pawn) -> void:
+func release_bed(tile: Vector2i, pawn: Node) -> void:
 	if not _bed_occupants.has(tile):
 		return
 	if _bed_occupants[tile] == pawn:
@@ -710,7 +981,7 @@ func release_bed(tile: Vector2i, pawn: Pawn) -> void:
 ## by Chebyshev distance to keep this O(N_beds); reachability uses the connected-
 ## components map so we never propose a bed across an impassable wall. Returns
 ## Vector2i(-1,-1) if no bed qualifies.
-func find_free_bed_for(pawn: Pawn, from_tile: Vector2i) -> Vector2i:
+func find_free_bed_for(pawn: Node, from_tile: Vector2i) -> Vector2i:
 	if _bed_tiles.is_empty() or pathfinder == null:
 		return Vector2i(-1, -1)
 	var my_component: int = pathfinder.component_of(from_tile)
@@ -732,6 +1003,22 @@ func find_free_bed_for(pawn: Pawn, from_tile: Vector2i) -> Vector2i:
 
 func bed_count() -> int:
 	return _bed_tiles.size()
+
+
+## Return a Dictionary mapping each non-NONE TileFeature.Type to its count on the map.
+## Used by the F10 debug panel's structure inventory report.
+func get_feature_counts() -> Dictionary:
+	var counts: Dictionary = {}
+	if data == null:
+		return counts
+	for i in range(WorldData.TILE_COUNT):
+		var f: int = data.features[i]
+		if f == TileFeature.Type.NONE:
+			continue
+		if not counts.has(f):
+			counts[f] = 0
+		counts[f] += 1
+	return counts
 
 
 ## Add loose items on the ground at `tile` (merge stacks). Ignores invalid tiles or NONE type.
@@ -782,6 +1069,31 @@ func has_any_ground_item_at(tile: Vector2i) -> bool:
 	return false
 
 
+## Sum loose wood/food on the ground. [param center_region] < 0 = entire map.
+func sum_ground_resources(center_region: int = -1) -> Dictionary:
+	var wood: int = 0
+	var food: int = 0
+	for tile_v in _ground_items.keys():
+		if not (tile_v is Vector2i):
+			continue
+		var tile: Vector2i = tile_v as Vector2i
+		if center_region >= 0:
+			var rk: int = WorldMemory._region_key(tile.x, tile.y)
+			if SettlementMemory.get_center_region_for_region(rk) != center_region:
+				continue
+		var inv: Dictionary = _ground_items[tile_v]
+		for item_type_v in inv.keys():
+			var item_type: int = int(item_type_v)
+			var qty: int = int(inv[item_type_v])
+			if qty <= 0:
+				continue
+			if item_type == Item.Type.WOOD:
+				wood += qty
+			elif Item.is_food(item_type):
+				food += qty
+	return {"wood": wood, "food": food}
+
+
 ## After loading a world from save (or any bulk feature change), rescan the
 ## map for BED features and repopulate `_bed_tiles` / free slots in
 ## `_bed_occupants`. No occupants carry over a regen, but load keeps data.
@@ -793,3 +1105,19 @@ func resync_beds_from_map() -> void:
 			if data.get_feature(x, y) == TileFeature.Type.BED:
 				var t: Vector2i = Vector2i(x, y)
 				register_bed(t)
+
+
+## Deferred texture update helper: batching expensive ImageTexture.update calls
+func _deferred_update_texture() -> void:
+	_texture_update_pending = false
+	if _texture != null and _image != null:
+		_texture.update(_image)
+
+
+## Queue a deferred full-texture upload, coalescing all tile changes in a frame
+## into a single ImageTexture.update (the image is only read at flush time).
+func _queue_texture_update() -> void:
+	if _texture_update_pending:
+		return
+	_texture_update_pending = true
+	call_deferred("_deferred_update_texture")

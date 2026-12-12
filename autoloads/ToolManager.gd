@@ -45,7 +45,7 @@ func can_craft(tool_type: int, stockpile: Stockpile = null) -> bool:
 
 
 ## Consume materials from stockpile and craft the tool. Returns the crafted item type on success.
-func craft_tool(tool_type: int, pawn: Pawn, stockpile: Stockpile = null) -> bool:
+func craft_tool(tool_type: int, pawn: HeelKawnian, stockpile: Stockpile = null) -> bool:
 	if not Item.is_craftable(tool_type):
 		return false
 	if not can_craft(tool_type, stockpile):
@@ -85,7 +85,7 @@ func craft_tool(tool_type: int, pawn: Pawn, stockpile: Stockpile = null) -> bool
 
 ## Returns tool priority score for a pawn (higher = more desperate for a tool).
 ## Used to decide which pawns should craft first.
-func get_tool_need_score(pawn: Pawn) -> float:
+func get_tool_need_score(pawn: HeelKawnian) -> float:
 	var pd = pawn.get_pawn_data()
 	if pd == null:
 		return 0.0
@@ -118,13 +118,12 @@ func _spawn_tool_jobs_if_needed() -> void:
 	var toolless_count: int = 0
 	var total_pawns: int = 0
 	
-	var pawns = get_tree().get_nodes_in_group("pawns")
+	var pawns: Array[HeelKawnian] = PawnAccess.find_pawns()
 	for p in pawns:
-		if p is Pawn:
-			total_pawns += 1
-			var pd = p.get_pawn_data()
-			if not pd.is_equipped_tool_valid():
-				toolless_count += 1
+		total_pawns += 1
+		var pd = p.get_pawn_data()
+		if not pd.is_equipped_tool_valid():
+			toolless_count += 1
 	
 	if total_pawns == 0:
 		return
@@ -142,13 +141,13 @@ func _spawn_tool_jobs_if_needed() -> void:
 		var sp: Stockpile = _get_primary_stockpile()
 		if sp != null:
 			if sp.count_of(Item.Type.FLINT) >= 1 and sp.count_of(Item.Type.STICK) >= 1:
-				JobManager.post(Job.Type.CRAFT_KNIFE, Vector2i.ZERO, 5, Job.tool_job_work_ticks(Job.Type.CRAFT_KNIFE))
+				JobManager.post_stamped(Job.Type.CRAFT_KNIFE, Vector2i.ZERO, 5, Job.tool_job_work_ticks(Job.Type.CRAFT_KNIFE), "tool_bootstrap", "settlement")
 			if sp.count_of(Item.Type.WOOD) >= 1 and sp.count_of(Item.Type.STICK) >= 1:
-				JobManager.post(Job.Type.CRAFT_TORCH, Vector2i.ZERO, 4, Job.tool_job_work_ticks(Job.Type.CRAFT_TORCH))
+				JobManager.post_stamped(Job.Type.CRAFT_TORCH, Vector2i.ZERO, 4, Job.tool_job_work_ticks(Job.Type.CRAFT_TORCH), "tool_bootstrap", "settlement")
 
 
 ## Spawn gather jobs for flint/stick on appropriate tiles.
-func _spawn_gather_jobs(job_type: int, feature_type: int) -> void:
+func _spawn_gather_jobs(job_type: int, _feature_type: int) -> void:
 	var world: World = _get_world()
 	if world == null or world.data == null:
 		return
@@ -173,7 +172,7 @@ func _spawn_gather_jobs(job_type: int, feature_type: int) -> void:
 		if not world.pathfinder.is_passable(tile):
 			continue
 		
-		JobManager.post(job_type, tile, 3, Job.tool_job_work_ticks(job_type))
+		JobManager.post_stamped(job_type, tile, 3, Job.tool_job_work_ticks(job_type), "tool_gather", "nearby")
 		jobs_spawned += 1
 
 

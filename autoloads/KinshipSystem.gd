@@ -20,6 +20,9 @@ var obligations: Dictionary = {}
 # Inheritance records: inheritance_id -> inheritance data
 var inheritance_records: Dictionary = {}
 
+# Tick connected flag
+var _tick_connected: bool = false
+
 
 func _with_person_id(person_id: int, data: Dictionary) -> Dictionary:
 	var merged: Dictionary = data.duplicate(true)
@@ -74,8 +77,16 @@ func _ensure_household_record(household_id: int, leader_pawn_id: int = -1) -> Di
 	elif leader_pawn_id >= 0 and int(_households[household_id].get("leader_id", -1)) < 0:
 		_households[household_id]["leader_id"] = leader_pawn_id
 	if not household_data.has(household_id):
-		household_data[household_id] = {"food": 0.0, "labor_contribution": 0.0}
-	return _households[household_id]
+		household_data[household_id] = {
+			"food": 0.0, 
+			"labor_contribution": 0.0,
+			"name": "Unnamed Household",
+			"stability": 100.0,
+			"reputation": 50.0,
+			"wealth": 0.0,
+			"active_plan": null
+		}
+	return _households.get(household_id, {})
 
 
 func _add_household_member_record(household_id: int, pawn_id: int) -> bool:
@@ -209,6 +220,18 @@ func get_household_members(household_id: int) -> Array:
 	return _sorted_ids(members)
 
 
+func set_household_name(hhid: int, name: String) -> void:
+	if household_data.has(hhid):
+		household_data[hhid]["name"] = name
+
+
+func get_household_info(hhid: int) -> Dictionary:
+	if household_data.has(hhid):
+		return household_data[hhid].duplicate(true)
+	return {}
+
+
+
 func get_siblings(person_id: int) -> Array:
 	var siblings: Array = []
 	if RelationalGraph == null:
@@ -282,6 +305,38 @@ func add_household_member(person_id: int, household_id: int):
 	var graph_id: String = _household_node_id(household_id)
 	if not _has_relation(person_id, graph_id, "household_member"):
 		add_kinship(person_id, graph_id, "household_member")
+	
+	# UPDATE: Calculate stability and reputation impact
+	_update_household_stats(household_id)
+
+func _update_household_stats(hhid: int) -> void:
+	if not household_data.has(hhid): return
+	
+	var members = get_household_members(hhid)
+	if members.is_empty(): return
+	
+	var total_rep = 0.0
+	var total_stability = 0.0
+	var member_count = 0
+	
+	for mid in members:
+		# We access pawn data via PawnData (the canon registry)
+		var d: HeelKawnianData = PawnData.get_pawn_data(mid)
+		if d:
+			total_rep += float(d.reputation_score)
+			# Stability increases if they have high rapport with other members
+			for other_id in members:
+				if mid == other_id: continue
+				var peer_trust: float = 50.0
+				if d.trust.has(other_id):
+					peer_trust = float(d.trust[other_id])
+				total_stability += peer_trust * 0.1
+			member_count += 1
+	
+	if member_count > 0:
+		household_data[hhid]["reputation"] = total_rep / member_count
+		household_data[hhid]["stability"] = clamp(total_stability / member_count, 0.0, 100.0)
+
 
 
 func rebuild_from_pawn_spawner(spawner) -> void:
@@ -517,3 +572,242 @@ func from_save_dict(d: Dictionary) -> void:
 		obligations = d["obligations"].duplicate(true)
 	if d.has("inheritance_records"):
 		inheritance_records = d["inheritance_records"].duplicate(true)
+
+
+# ============================================================================
+# LINEAGE KEEPER - Kin APIs (deterministic, tick-based mutations)
+# ============================================================================
+
+signal kinship_updated(pawn_id: int)
+
+## parent_id -> [child_ids]
+var _parent_to_children: Dictionary = {}
+
+## child_id -> [parent_ids]
+var _child_to_parents: Dictionary = {}
+
+## Pending births: child_id -> {child_id, mother_id, father_id}
+var _pending_births: Dictionary = {}
+
+
+## Internal tick handler - flushes pending births
+func _on_game_tick(tick: int) -> void:
+	_flush_pending_births(tick)
+
+
+## Queue a birth for processing on next game_tick
+func register_birth(child_id: int, mother_id: int, father_id: int) -> void:
+	# Invalid child_id check
+	if child_id <= 0:
+		return
+	
+	# Idempotent: already registered in graph
+	if _child_to_parents.has(child_id):
+		return
+	
+	# Idempotent: already pending
+	if _pending_births.has(child_id):
+		return
+	
+	# Queue the birth (do not mutate graph immediately)
+	_pending_births[child_id] = {
+		"child_id": child_id,
+		"mother_id": mother_id,
+		"father_id": father_id,
+	}
+
+
+## Get direct children of a pawn (lineage)
+func get_lineage_children(pawn_id: int) -> Array[int]:
+	if pawn_id <= 0:
+		return []
+	
+	var result: Array[int] = []
+	if _parent_to_children.has(pawn_id):
+		for child_id in _parent_to_children[pawn_id]:
+			result.append(int(child_id))
+	
+	# Also check graph if available
+	if RelationalGraph:
+		for e in RelationalGraph.edges:
+			if e.get("type", "") == "parent" and e.get("from") == pawn_id:
+				var cid = int(e.get("to", -1))
+				if cid > 0 and not result.has(cid):
+					result.append(cid)
+			elif e.get("type", "") == "child" and e.get("to") == pawn_id:
+				var cid = int(e.get("from", -1))
+				if cid > 0 and not result.has(cid):
+					result.append(cid)
+	
+	result.sort()
+	return result
+
+
+## Get direct parents of a pawn (lineage)
+func get_lineage_parents(pawn_id: int) -> Array[int]:
+	if pawn_id <= 0:
+		return []
+	
+	var result: Array[int] = []
+	if _child_to_parents.has(pawn_id):
+		for parent_id in _child_to_parents[pawn_id]:
+			result.append(int(parent_id))
+	
+	# Also check graph if available
+	if RelationalGraph:
+		for e in RelationalGraph.edges:
+			if e.get("type", "") == "parent" and e.get("to") == pawn_id:
+				var pid = int(e.get("from", -1))
+				if pid > 0 and not result.has(pid):
+					result.append(pid)
+			elif e.get("type", "") == "child" and e.get("from") == pawn_id:
+				var pid = int(e.get("to", -1))
+				if pid > 0 and not result.has(pid):
+					result.append(pid)
+	
+	result.sort()
+	return result
+
+
+## Get siblings of a pawn (lineage, shares at least one parent, excludes self)
+func get_lineage_siblings(pawn_id: int) -> Array[int]:
+	if pawn_id <= 0:
+		return []
+	
+	var result: Array[int] = []
+	var parents = get_lineage_parents(pawn_id)
+	
+	# Union all children of all parents
+	for parent_id in parents:
+		for child_id in get_lineage_children(parent_id):
+			if int(child_id) != pawn_id and not result.has(int(child_id)):
+				result.append(int(child_id))
+	
+	result.sort()
+	return result
+
+
+## Get ancestors up to specified depth (cap at 10)
+func get_lineage_ancestors(pawn_id: int, depth: int) -> Array[int]:
+	if pawn_id <= 0 or depth <= 0:
+		return []
+	
+	var max_depth = mini(depth, 10)
+	var result: Array[int] = []
+	var visited: Dictionary = {}
+	
+	# BFS by generation
+	var current_gen: Array[int] = [pawn_id]
+	for gen in range(max_depth):
+		var next_gen: Array[int] = []
+		for pid in current_gen:
+			if visited.has(pid):
+				continue
+			visited[pid] = true
+			
+			# Get parents (grandparents at next level)
+			var parents = get_lineage_parents(pid)
+			for parent_id in parents:
+				if not visited.has(parent_id):
+					result.append(parent_id)
+					next_gen.append(parent_id)
+		
+		current_gen = next_gen
+		if current_gen.is_empty():
+			break
+	
+	result.sort()
+	return result
+
+
+## Flush pending births - applies queued births to graph
+func _flush_pending_births(tick: int) -> void:
+	if _pending_births.is_empty():
+		return
+
+	# Sort by child_id for deterministic order
+	var sorted_children = _pending_births.keys()
+	sorted_children.sort()
+
+	var processed: Array[int] = []
+	for child_id in sorted_children:
+		var birth = _pending_births[child_id]
+		var cid = int(birth["child_id"])
+		var mother = int(birth["mother_id"])
+		var father = int(birth["father_id"])
+
+		# Skip if already registered
+		if _child_to_parents.has(cid):
+			continue
+
+		# Build valid parents array
+		var valid_parents: Array[int] = []
+		if mother > 0:
+			valid_parents.append(mother)
+		if father > 0:
+			valid_parents.append(father)
+
+		# Insert into child_to_parents
+		_child_to_parents[cid] = valid_parents.duplicate()
+
+		# Insert into parent_to_children for each valid parent
+		for parent_id in valid_parents:
+			if not _parent_to_children.has(parent_id):
+				_parent_to_children[parent_id] = []
+			var children = _parent_to_children[parent_id]
+			if not children.has(cid):
+				children.append(cid)
+			_parent_to_children[parent_id] = children
+
+		# Record to WorldMemory
+		var world_mem = get_node_or_null("/root/WorldMemory")
+		if world_mem:
+			world_mem.record_event({
+				"type": "birth",
+				"child_id": cid,
+				"mother_id": mother,
+				"father_id": father,
+				"tick": tick,
+			})
+
+		# Phase 5: Inherit grudges from parents
+		var grudge_mgr = get_node_or_null("/root/GrudgeManager")
+		if grudge_mgr and grudge_mgr.has_method("inherit_grudges"):
+			for parent_id in valid_parents:
+				grudge_mgr.inherit_grudges(parent_id, cid, tick)
+
+		# Emit signals
+		kinship_updated.emit(cid)
+		for parent_id in valid_parents:
+			kinship_updated.emit(parent_id)
+
+		processed.append(cid)
+
+	# Clear processed births
+	for cid in processed:
+		_pending_births.erase(cid)
+
+
+## Test helper - flush pending births without game_tick
+func _test_flush_pending_births(tick: int = 0) -> void:
+	_flush_pending_births(tick)
+
+
+# === Territory Color Mapping ===
+
+## Deterministic color for a clan. Uses golden ratio hue spacing for
+## visually distinct colors across clans.
+static func get_color_for_clan(clan_id: int) -> Color:
+	if clan_id < 0:
+		return Color(0.5, 0.5, 0.5, 1.0)
+	var hue: float = fmod(float(abs(clan_id * 2654435761)) * 0.618033988749895, 1.0)
+	return Color.from_hsv(hue, 0.6, 0.85, 1.0)
+
+
+## Deterministic color for a nation/kingdom. Uses a different hash seed
+## than clan so nations and clans don't collide visually.
+static func get_color_for_nation(nation_id: int) -> Color:
+	if nation_id < 0:
+		return Color(0.5, 0.5, 0.5, 1.0)
+	var hue: float = fmod(float(abs(nation_id * 2246822519)) * 0.618033988749895, 1.0)
+	return Color.from_hsv(hue, 0.5, 0.9, 1.0)

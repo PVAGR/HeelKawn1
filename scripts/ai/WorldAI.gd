@@ -22,6 +22,7 @@ signal world_event_dispatched(event: WorldEvent)
 # Autoload references
 @onready var CollapseSystem = get_node_or_null("/root/CollapseSystem")
 @onready var PersistenceSystem = get_node_or_null("/root/PersistenceSystem")
+@onready var FactionManager = get_node_or_null("/root/FactionManager")
 @onready var AuthoritySystem = get_node_or_null("/root/AuthoritySystem")
 @onready var KnowledgeSystem = get_node_or_null("/root/KnowledgeSystem")
 @onready var WorldMeaning = get_node_or_null("/root/WorldMeaning")
@@ -104,14 +105,24 @@ class ClimatePattern extends RefCounted:
 var current_age: WorldAge = WorldAge.PRIMAL
 var technological_tier: TechnologicalTier = TechnologicalTier.STONE
 var world_events: Array[WorldEvent] = []
+const MAX_WORLD_EVENTS: int = 2048  # OPTIMIZATION: cap to prevent unbounded O(N) scans
+const MAX_EMERGENT_PATTERNS: int = 32  # OPTIMIZATION: low cap — patterns at conf=0.00 are noise; _apply_pattern_persistence scans all
 var technological_discoveries: Array[TechnologicalDiscovery] = []
 var climate_patterns: Array[ClimatePattern] = []
 var active_settlements: Dictionary = {}  # settlement_id -> SettlementAI
 var world_population: int = 0
 var total_cultural_influence: float = 0.0
 
+# OPTIMIZATION: tick-stamped pawn count cache to avoid redundant PawnAccess scans
+var _cached_pawn_count: int = 0
+var _cached_pawn_count_tick: int = -1
+
 # Historical tracking
 var major_turning_points: Array[String] = []
+## Causal record of the last age transition (descriptive-label audit).
+## Stores the observed inputs that produced the label so F10/diagnostics can
+## show WHY the age changed instead of implying a scripted threshold fired.
+var _age_last_transition: Dictionary = {}
 var civilization_achievements: Array[String] = []
 var world_ending_events: Array[String] = []
 var golden_ages: Array[Dictionary] = []
@@ -144,6 +155,12 @@ var environmental_neural_network: Dictionary = {}  # Environmental AI
 var cultural_neural_network: Dictionary = {}  # Cultural AI
 var economic_neural_network: Dictionary = {}  # Economic AI
 
+# Forward-propagate weight cache. The per-network weight matrix depends only on
+# (network_type, i, j) via deterministic streams (no tick/salt), so it is constant
+# for the lifetime of the world. Regenerating it on every call costs ~2048 WorldRNG
+# hashes per network (~6ms) — cache it once per network type instead.
+var _forward_weights_cache: Dictionary = {}
+
 # Neural Network Evolution Parameters
 var neural_evolution_rate: float = 0.005  # Rate of neural network evolution (increased for faster learning)
 var pattern_emergence_threshold: float = 0.7  # Threshold for emergent patterns (lowered for more frequent patterns)
@@ -168,12 +185,128 @@ const LEARN_MAX_EVENTS_PER_UPDATE: int = 64
 const LEARN_EVENT_TICK_WINDOW: int = 1000
 var _last_learned_event_eid: int = 0
 var _cached_pawn_spawner: WeakRef = null
-## One full [method get_pawn_neural_state] resolve per pawn per sim tick (forward + matrix + nudge).
-var _pawn_neural_cache_tick: int = -1
+## 02A B1: Deterministic per-pawn neural-state cache.
+## [method get_pawn_neural_state] performs the full per-pawn neural resolve
+## (input vector, forward_propagate, decision-rule context, matrix evaluate,
+## soul/society nudge) — the single most expensive pawn-dispatch function
+## (headless 200x: ~26ms per resolve; ~40-80ms on a mature live world at 1x
+## where every idle pawn rebuilt EVERY tick). All resolve inputs are pure
+## deterministic functions of tick + pawn data, so caching the result across
+## sim ticks and skipping the resolve for bounded-stale, trigger-unchanged
+## reads is deterministic (cache hits skip identical work on every run; the
+## WorldRNG streams rely on the index_for stateless pure-function property so
+## skipped calls cannot reorder later draws). Invariant: a cache HIT must never
+## skip a value whose inputs changed in a way that would change the decision.
+## The signature (_pawn_neural_state_sig / _matches) covers the exact inputs
+## get_pawn_neural_state consumes that a consumer could observe changing:
+## region key, settlement center region, need buckets (hunger/thirst/mood/rest),
+## scar count (drives the soul/society nudge). Pawn id + unique soul id are
+## implicitly stable within a pawn's lifetime. Everything else the resolve
+## reads (ColonySimServices pressures, WorldMeaning tags, founding blend,
+## weather, work toggles, affinities) is macro/slow-moving and bounded by the
+## ever-present tick TTL below, keeping the stale window small.
+const NEURAL_STATE_CACHE_TTL_TICKS: int = 128
 var _pawn_neural_cache: Dictionary = {}
+
+## Gated neural-cache profiler counters (--profile-pawn-dispatch).
+## Inert when profiling is off: no timing, no RNG, no state influence.
+static var _nc_profiling: bool = false
+static var _nc_profiling_checked: bool = false
+var _nc_hits: int = 0
+var _nc_miss_ttl: int = 0
+var _nc_miss_sig: int = 0
+var _nc_compute_count: int = 0
+var _nc_compute_us: int = 0
+
+## Per-phase cache-miss compute split (--profile-pawn-dispatch only).
+var _nc_input_vector_us: int = 0
+var _nc_forward_us: int = 0
+var _nc_rule_context_us: int = 0
+var _nc_rule_eval_us: int = 0
+var _nc_output_nudge_us: int = 0
+var _nc_result_cache_write_us: int = 0
+
+static func _nc_on() -> bool:
+	if not _nc_profiling_checked:
+		_nc_profiling_checked = true
+		_nc_profiling = OS.get_cmdline_args().has("--profile-pawn-dispatch") \
+				or OS.get_cmdline_user_args().has("--profile-pawn-dispatch")
+	return _nc_profiling
+
+func _nc_print() -> void:
+	if not _nc_on():
+		return
+	print("[NEURAL_CACHE_PROFILE] hits=%d miss_ttl=%d miss_sig=%d compute_count=%d compute_total_us=%d" % [
+		_nc_hits, _nc_miss_ttl, _nc_miss_sig, _nc_compute_count, _nc_compute_us])
+	print("[NEURAL_CACHE_SPLIT] input_vector_us=%d forward_us=%d rule_context_us=%d rule_eval_us=%d output_nudge_us=%d result_cache_write_us=%d" % [
+		_nc_input_vector_us, _nc_forward_us, _nc_rule_context_us, _nc_rule_eval_us,
+		_nc_output_nudge_us, _nc_result_cache_write_us])
+	## Reset after print so the next window is clean.
+	_nc_hits = 0
+	_nc_miss_ttl = 0
+	_nc_miss_sig = 0
+	_nc_compute_count = 0
+	_nc_compute_us = 0
+	_nc_input_vector_us = 0
+	_nc_forward_us = 0
+	_nc_rule_context_us = 0
+	_nc_rule_eval_us = 0
+	_nc_output_nudge_us = 0
+	_nc_result_cache_write_us = 0
+func _pawn_neural_state_sig(pd: HeelKawnianData) -> Dictionary:
+	var rk: int = -1
+	if WorldMemory != null:
+		rk = WorldMemory._region_key(int(pd.tile_pos.x), int(pd.tile_pos.y))
+	var center: int = -1
+	if SettlementMemory != null:
+		center = int(SettlementMemory.get_center_region_for_region(rk))
+	return {
+		"region_key": rk,
+		"settlement_center": center,
+		"need_bucket": int(pd.hunger / 12.5) + int(pd.thirst / 12.5) * 13 + int(pd.mood / 12.5) * 169 + int(pd.rest / 12.5) * 2197,
+		"scar_count": pd.physical_scars.size(),
+	}
+func _pawn_neural_state_sig_matches(pd: HeelKawnianData, sig: Dictionary) -> bool:
+	if int(sig.get("scar_count", -1)) != pd.physical_scars.size():
+		return false
+	var rk: int = -1
+	if WorldMemory != null:
+		rk = WorldMemory._region_key(int(pd.tile_pos.x), int(pd.tile_pos.y))
+	if int(sig.get("region_key", -2)) != rk:
+		return false
+	var center: int = -1
+	if SettlementMemory != null:
+		center = int(SettlementMemory.get_center_region_for_region(rk))
+	if int(sig.get("settlement_center", -3)) != center:
+		return false
+	var bucket: int = int(pd.hunger / 12.5) + int(pd.thirst / 12.5) * 13 + int(pd.mood / 12.5) * 169 + int(pd.rest / 12.5) * 2197
+	return int(sig.get("need_bucket", -4)) == bucket
+var _squad_coordinator: Node = null
+
+func _get_squad_coordinator() -> Node:
+	if _squad_coordinator == null:
+		var path: String = "res://autoloads/SquadCoordinator.gd"
+		if FileAccess.file_exists(path):
+			_squad_coordinator = load(path).new()
+			_squad_coordinator.name = "SquadCoordinator"
+			add_child(_squad_coordinator)
+	return _squad_coordinator
+
+func recompute_squads(spawner: Node) -> void:
+	var sc: Node = _get_squad_coordinator()
+	if sc != null and sc.has_method("recompute"):
+		sc.recompute(spawner)
+
+func get_active_squad_count() -> int:
+	var sc: Node = _get_squad_coordinator()
+	if sc != null:
+		return sc.active_squad_count
+	return 0
 
 func _ready():
 	add_to_group("tickable")
+	if TickManager != null:
+		TickManager.mark_tickable_cache_dirty()
 	_initialize_world_state()
 	_setup_initial_discoveries()
 	_initialize_neural_world_matrix()
@@ -181,11 +314,9 @@ func _ready():
 
 
 func _on_world_tick(tick_number: int) -> void:
-	# Forward tick to all SettlementAI instances
-	for settlement_id in active_settlements:
-		var settlement_ai = active_settlements[settlement_id]
-		if settlement_ai != null and settlement_ai.has_method("_on_world_tick"):
-			settlement_ai._on_world_tick(tick_number)
+	# Settlement AI updates are handled by AIAgentManager with proper throttling.
+	# Do NOT double-dispatch here — that was causing double execution every tick.
+	pass
 
 func _world_stream(label: String) -> StringName:
 	return StringName("world_ai:%s" % label)
@@ -215,6 +346,17 @@ func _initialize_neural_world_matrix() -> void:
 		"cultural_neurons": _create_cultural_neurons(),
 		"economic_neurons": _create_economic_neurons(),
 		"religious_neurons": _create_religious_neurons(),
+		# Phase 4 expansions — new neuron groups
+		"military_neurons": _create_military_neurons(),
+		"technology_neurons": _create_technology_neurons(),
+		"migration_neurons": _create_migration_neurons(),
+		"weather_neurons": _create_weather_neurons(),
+		"trade_neurons": _create_trade_neurons(),
+		"social_neurons": _create_social_neurons(),
+		"political_neurons": _create_political_neurons(),
+		"health_neurons": _create_health_neurons(),
+		"infrastructure_neurons": _create_infrastructure_neurons(),
+		"agriculture_neurons": _create_agriculture_neurons(),
 		"interconnections": _create_neural_interconnections(),
 		"learning_rate": neural_evolution_rate,
 		"evolution_cycles": 0
@@ -299,6 +441,98 @@ func _create_religious_neurons() -> Dictionary:
 		"belief_diversity": {"value": 0.0, "activation": 0.0, "connections": []},
 		"sacred_sites": {"value": 0.0, "activation": 0.0, "connections": []},
 		"religious_influence": {"value": 0.0, "activation": 0.0, "connections": []}
+	}
+
+# === Phase 4 Expansion: New Neuron Groups ===
+
+func _create_military_neurons() -> Dictionary:
+	return {
+		"military_strength": {"value": 0.0, "activation": 0.0, "connections": []},
+		"combat_experience": {"value": 0.0, "activation": 0.0, "connections": []},
+		"tactical_awareness": {"value": 0.0, "activation": 0.0, "connections": []},
+		"weapon_quality": {"value": 0.0, "activation": 0.0, "connections": []},
+		"morale": {"value": 0.5, "activation": 0.0, "connections": []},
+	}
+
+func _create_technology_neurons() -> Dictionary:
+	return {
+		"innovation_rate": {"value": 0.0, "activation": 0.0, "connections": []},
+		"tech_adoption": {"value": 0.0, "activation": 0.0, "connections": []},
+		"research_efficiency": {"value": 0.0, "activation": 0.0, "connections": []},
+		"tech_diversity": {"value": 0.0, "activation": 0.0, "connections": []},
+		"innovation_stagnation": {"value": 0.0, "activation": 0.0, "connections": []},
+	}
+
+func _create_migration_neurons() -> Dictionary:
+	return {
+		"migration_pressure": {"value": 0.0, "activation": 0.0, "connections": []},
+		"settlement_capacity": {"value": 0.5, "activation": 0.0, "connections": []},
+		"population_growth": {"value": 0.0, "activation": 0.0, "connections": []},
+		"migration_success": {"value": 0.5, "activation": 0.0, "connections": []},
+		"overcrowding_risk": {"value": 0.0, "activation": 0.0, "connections": []},
+	}
+
+func _create_weather_neurons() -> Dictionary:
+	return {
+		"season_severity": {"value": 0.1, "activation": 0.0, "connections": []},
+		"climate_stability": {"value": 0.8, "activation": 0.0, "connections": []},
+		"disaster_risk": {"value": 0.05, "activation": 0.0, "connections": []},
+		"drought_severity": {"value": 0.0, "activation": 0.0, "connections": []},
+		"flood_risk": {"value": 0.0, "activation": 0.0, "connections": []},
+	}
+
+func _create_trade_neurons() -> Dictionary:
+	return {
+		"trade_volume": {"value": 0.0, "activation": 0.0, "connections": []},
+		"resource_flow": {"value": 0.0, "activation": 0.0, "connections": []},
+		"market_integration": {"value": 0.0, "activation": 0.0, "connections": []},
+		"trade_risk": {"value": 0.1, "activation": 0.0, "connections": []},
+		"economic_interdependence": {"value": 0.0, "activation": 0.0, "connections": []},
+	}
+
+func _create_social_neurons() -> Dictionary:
+	return {
+		"social_cohesion": {"value": 0.5, "activation": 0.0, "connections": []},
+		"class_stratification": {"value": 0.0, "activation": 0.0, "connections": []},
+		"cultural_diversity": {"value": 0.3, "activation": 0.0, "connections": []},
+		"social_mobility": {"value": 0.5, "activation": 0.0, "connections": []},
+		"social_tension": {"value": 0.0, "activation": 0.0, "connections": []},
+	}
+
+func _create_political_neurons() -> Dictionary:
+	return {
+		"political_stability": {"value": 0.7, "activation": 0.0, "connections": []},
+		"faction_power": {"value": 0.0, "activation": 0.0, "connections": []},
+		"diplomatic_reputation": {"value": 0.5, "activation": 0.0, "connections": []},
+		"government_effectiveness": {"value": 0.5, "activation": 0.0, "connections": []},
+		"political_polarization": {"value": 0.0, "activation": 0.0, "connections": []},
+	}
+
+func _create_health_neurons() -> Dictionary:
+	return {
+		"public_health": {"value": 0.8, "activation": 0.0, "connections": []},
+		"disease_resistance": {"value": 0.7, "activation": 0.0, "connections": []},
+		"life_expectancy": {"value": 0.5, "activation": 0.0, "connections": []},
+		"sanitation_level": {"value": 0.3, "activation": 0.0, "connections": []},
+		"healthcare_access": {"value": 0.0, "activation": 0.0, "connections": []},
+	}
+
+func _create_infrastructure_neurons() -> Dictionary:
+	return {
+		"road_network": {"value": 0.0, "activation": 0.0, "connections": []},
+		"irrigation_systems": {"value": 0.0, "activation": 0.0, "connections": []},
+		"fortification_level": {"value": 0.0, "activation": 0.0, "connections": []},
+		"building_quality": {"value": 0.3, "activation": 0.0, "connections": []},
+		"infrastructure_maintenance": {"value": 0.5, "activation": 0.0, "connections": []},
+	}
+
+func _create_agriculture_neurons() -> Dictionary:
+	return {
+		"crop_yield": {"value": 0.3, "activation": 0.0, "connections": []},
+		"food_security": {"value": 0.5, "activation": 0.0, "connections": []},
+		"agricultural_innovation": {"value": 0.0, "activation": 0.0, "connections": []},
+		"soil_health": {"value": 0.7, "activation": 0.0, "connections": []},
+		"famine_risk": {"value": 0.0, "activation": 0.0, "connections": []},
 	}
 
 func _create_neural_interconnections() -> Dictionary:
@@ -424,7 +658,24 @@ func _setup_initial_discoveries() -> void:
 
 # === Main Update Functions ===
 
+## OPTIMIZATION: cached pawn count — avoids O(P) scan per caller per tick
+func _get_cached_pawn_count() -> int:
+	if GameManager != null:
+		var tick: int = GameManager.tick_count
+		if _cached_pawn_count_tick == tick:
+			return _cached_pawn_count
+		_cached_pawn_count_tick = tick
+	var pawns: Array = PawnAccess.find_pawns()
+	_cached_pawn_count = pawns.size()
+	return _cached_pawn_count
+
 func update() -> void:
+	# OPTIMIZATION: cap world_events to prevent unbounded O(N) scans.
+	# Events are appended newest-at-end; resize() keeps oldest (wrong).
+	# Instead, drop the oldest events to preserve the most recent ones.
+	if world_events.size() > MAX_WORLD_EVENTS:
+		var excess: int = world_events.size() - MAX_WORLD_EVENTS
+		world_events = world_events.slice(excess)
 	# Update world state based on neural network processing
 	_update_neural_world_matrix()
 	_process_climate_patterns()
@@ -652,10 +903,7 @@ func _update_world_state_neurons() -> void:
 	world_neurons["environmental_health"].value = biodiversity_index * environmental_stability
 	
 	# Update social complexity
-	var squad_boost: float = 0.0
-	var sq = get_node_or_null("/root/SquadCoordinator")
-	if sq != null:
-		squad_boost = clampf(float(sq.active_squad_count) * 0.03, 0.0, 0.15)
+	var squad_boost: float = clampf(float(get_active_squad_count()) * 0.03, 0.0, 0.15)
 	world_neurons["social_complexity"].value = float(active_settlements.size()) / 20.0 + squad_boost
 	
 	# Update resource abundance
@@ -879,7 +1127,7 @@ func get_teaching_priority_weight() -> float:
 
 
 func get_pawn_obedience_weight(pawn_id: int) -> float:
-	if AuthoritySystem == null:
+	if FactionManager == null:
 		return 1.0
 	if not neural_world_matrix.has("civilization_neurons"):
 		return 1.0
@@ -894,8 +1142,8 @@ func get_pawn_obedience_weight(pawn_id: int) -> float:
 	var military_auth: float = float((military_entry as Dictionary).get("value", 0.0))
 	
 	# Get pawn's authority level
-	var pawn_civil = AuthoritySystem.get_authority_level(pawn_id, AuthoritySystem.AuthorityContext.CIVIL)
-	var pawn_military = AuthoritySystem.get_authority_level(pawn_id, AuthoritySystem.AuthorityContext.MILITARY)
+	var pawn_civil = FactionManager.get_authority_level(pawn_id, FactionManager.AuthorityContext.CIVIL)
+	var pawn_military = FactionManager.get_authority_level(pawn_id, FactionManager.AuthorityContext.MILITARY)
 	
 	# Obedience weight: how much authority this pawn has relative to average
 	# Higher authority = higher obedience from others
@@ -905,7 +1153,7 @@ func get_pawn_obedience_weight(pawn_id: int) -> float:
 
 
 func _update_authority_neurons(civ_neurons: Dictionary) -> void:
-	if AuthoritySystem == null:
+	if FactionManager == null:
 		return
 	
 	# Get average authority levels across all pawns
@@ -916,16 +1164,16 @@ func _update_authority_neurons(civ_neurons: Dictionary) -> void:
 	var pawn_count: int = 0
 	
 	# Get all pawns in the world
-	var pawns = get_tree().get_nodes_in_group("pawns")
+	var pawns: Array = PawnAccess.find_pawns()
 	for pawn in pawns:
 		if not is_instance_valid(pawn) or pawn.data == null:
 			continue
 		var pawn_id: int = int(pawn.data.id)
 		
-		total_civil += AuthoritySystem.get_authority_level(pawn_id, AuthoritySystem.AuthorityContext.CIVIL)
-		total_military += AuthoritySystem.get_authority_level(pawn_id, AuthoritySystem.AuthorityContext.MILITARY)
-		total_religious += AuthoritySystem.get_authority_level(pawn_id, AuthoritySystem.AuthorityContext.RELIGIOUS)
-		total_knowledge += AuthoritySystem.get_authority_level(pawn_id, AuthoritySystem.AuthorityContext.KNOWLEDGE)
+		total_civil += FactionManager.get_authority_level(pawn_id, FactionManager.AuthorityContext.CIVIL)
+		total_military += FactionManager.get_authority_level(pawn_id, FactionManager.AuthorityContext.MILITARY)
+		total_religious += FactionManager.get_authority_level(pawn_id, FactionManager.AuthorityContext.RELIGIOUS)
+		total_knowledge += FactionManager.get_authority_level(pawn_id, FactionManager.AuthorityContext.KNOWLEDGE)
 		pawn_count += 1
 	
 	if pawn_count > 0:
@@ -946,7 +1194,7 @@ func _update_civilization_neurons() -> void:
 	civ_neurons["educational_systems"].value = _calculate_educational_development()
 	civ_neurons["infrastructure_development"].value = _calculate_infrastructure_level()
 	
-	# Update authority metrics from AuthoritySystem
+	# Update authority metrics from FactionManager
 	_update_authority_neurons(civ_neurons)
 
 func _update_knowledge_neurons(cult_neurons: Dictionary) -> void:
@@ -956,8 +1204,8 @@ func _update_knowledge_neurons(cult_neurons: Dictionary) -> void:
 	# Get knowledge distribution metrics
 	var carrier_count: int = KnowledgeSystem.get_total_carrier_count()
 	var total_knowledge: int = KnowledgeSystem.get_total_knowledge_count()
-	var pawns = get_tree().get_nodes_in_group("pawns")
-	var pawn_count: int = pawns.size()
+	# OPTIMIZATION: use cached pawn count instead of PawnAccess.find_pawns().size()
+	var pawn_count: int = _get_cached_pawn_count()
 	
 	if pawn_count > 0:
 		# Knowledge distribution: ratio of carriers to total pawns
@@ -1606,40 +1854,135 @@ func _update_authority_average(current_avg: float, new_value: float) -> float:
 func get_neural_network_summary() -> Dictionary:
 	# Return a summary of neural network state for UI display
 	var summary: Dictionary = {}
-	
+
 	# World state neurons
 	var world_neurons = neural_world_matrix.get("world_state_neurons", {})
 	summary["collapse_risk"] = world_neurons.get("collapse_risk", {}).get("value", 0.0)
 	summary["trust_level"] = world_neurons.get("trust_level", {}).get("value", 0.0)
-	
+	summary["technological_progress"] = world_neurons.get("technological_progress", {}).get("value", 0.0)
+	summary["social_complexity"] = world_neurons.get("social_complexity", {}).get("value", 0.0)
+
 	# Civilization neurons
 	var civ_neurons = neural_world_matrix.get("civilization_neurons", {})
 	summary["civil_authority"] = civ_neurons.get("civil_authority", {}).get("value", 0.0)
 	summary["military_authority"] = civ_neurons.get("military_authority", {}).get("value", 0.0)
 	summary["religious_authority"] = civ_neurons.get("religious_authority", {}).get("value", 0.0)
 	summary["knowledge_authority"] = civ_neurons.get("knowledge_authority", {}).get("value", 0.0)
-	
+	summary["governance_complexity"] = civ_neurons.get("governance_complexity", {}).get("value", 0.0)
+
 	# Cultural neurons
 	var cult_neurons = neural_world_matrix.get("cultural_neurons", {})
 	summary["knowledge_scarcity"] = cult_neurons.get("knowledge_scarcity", {}).get("value", 0.0)
 	summary["teaching_activity"] = cult_neurons.get("teaching_activity", {}).get("value", 0.0)
-	
+	summary["cultural_coherence"] = cult_neurons.get("cultural_coherence", {}).get("value", 0.0)
+
 	# Environmental neurons
 	var env_neurons = neural_world_matrix.get("environmental_neurons", {})
 	summary["ruin_density"] = env_neurons.get("ruin_density", {}).get("value", 0.0)
 	summary["resource_depletion"] = env_neurons.get("resource_depletion", {}).get("value", 0.0)
 	summary["historical_layering"] = env_neurons.get("historical_layering", {}).get("value", 0.0)
-	
+	summary["environmental_health"] = env_neurons.get("environmental_health", {}).get("value", 0.0)
+
 	# Economic neurons
 	var econ_neurons = neural_world_matrix.get("economic_neurons", {})
 	summary["production_efficiency"] = econ_neurons.get("production_efficiency", {}).get("value", 0.0)
 	summary["economic_stability"] = econ_neurons.get("economic_stability", {}).get("value", 0.0)
-	
+	summary["labor_specialization"] = econ_neurons.get("labor_specialization", {}).get("value", 0.0)
+
 	# Religious neurons
 	var rel_neurons = neural_world_matrix.get("religious_neurons", {})
 	summary["religious_fervor"] = rel_neurons.get("religious_fervor", {}).get("value", 0.0)
 	summary["religious_influence"] = rel_neurons.get("religious_influence", {}).get("value", 0.0)
-	
+	summary["ritual_complexity"] = rel_neurons.get("ritual_complexity", {}).get("value", 0.0)
+
+	# === Phase 4 Expansion: New Neuron Groups ===
+
+	# Military neurons
+	var mil_neurons = neural_world_matrix.get("military_neurons", {})
+	summary["military_strength"] = mil_neurons.get("military_strength", {}).get("value", 0.0)
+	summary["combat_experience"] = mil_neurons.get("combat_experience", {}).get("value", 0.0)
+	summary["tactical_awareness"] = mil_neurons.get("tactical_awareness", {}).get("value", 0.0)
+	summary["weapon_quality"] = mil_neurons.get("weapon_quality", {}).get("value", 0.0)
+	summary["morale"] = mil_neurons.get("morale", {}).get("value", 0.5)
+
+	# Technology neurons
+	var tech_neurons = neural_world_matrix.get("technology_neurons", {})
+	summary["innovation_rate"] = tech_neurons.get("innovation_rate", {}).get("value", 0.0)
+	summary["tech_adoption"] = tech_neurons.get("tech_adoption", {}).get("value", 0.0)
+	summary["research_efficiency"] = tech_neurons.get("research_efficiency", {}).get("value", 0.0)
+	summary["tech_diversity"] = tech_neurons.get("tech_diversity", {}).get("value", 0.0)
+	summary["innovation_stagnation"] = tech_neurons.get("innovation_stagnation", {}).get("value", 0.0)
+
+	# Migration neurons
+	var mig_neurons = neural_world_matrix.get("migration_neurons", {})
+	summary["migration_pressure"] = mig_neurons.get("migration_pressure", {}).get("value", 0.0)
+	summary["settlement_capacity"] = mig_neurons.get("settlement_capacity", {}).get("value", 0.5)
+	summary["population_growth"] = mig_neurons.get("population_growth", {}).get("value", 0.0)
+	summary["migration_success"] = mig_neurons.get("migration_success", {}).get("value", 0.5)
+	summary["overcrowding_risk"] = mig_neurons.get("overcrowding_risk", {}).get("value", 0.0)
+
+	# Weather/Environment neurons
+	var weather_neurons = neural_world_matrix.get("weather_neurons", {})
+	summary["season_severity"] = weather_neurons.get("season_severity", {}).get("value", 0.1)
+	summary["climate_stability"] = weather_neurons.get("climate_stability", {}).get("value", 0.8)
+	summary["disaster_risk"] = weather_neurons.get("disaster_risk", {}).get("value", 0.05)
+	summary["drought_severity"] = weather_neurons.get("drought_severity", {}).get("value", 0.0)
+	summary["flood_risk"] = weather_neurons.get("flood_risk", {}).get("value", 0.0)
+
+	# Trade neurons
+	var trade_neurons = neural_world_matrix.get("trade_neurons", {})
+	summary["trade_volume"] = trade_neurons.get("trade_volume", {}).get("value", 0.0)
+	summary["resource_flow"] = trade_neurons.get("resource_flow", {}).get("value", 0.0)
+	summary["market_integration"] = trade_neurons.get("market_integration", {}).get("value", 0.0)
+	summary["trade_risk"] = trade_neurons.get("trade_risk", {}).get("value", 0.1)
+	summary["economic_interdependence"] = trade_neurons.get("economic_interdependence", {}).get("value", 0.0)
+
+	# Social neurons
+	var social_neurons = neural_world_matrix.get("social_neurons", {})
+	summary["social_cohesion"] = social_neurons.get("social_cohesion", {}).get("value", 0.5)
+	summary["class_stratification"] = social_neurons.get("class_stratification", {}).get("value", 0.0)
+	summary["cultural_diversity"] = social_neurons.get("cultural_diversity", {}).get("value", 0.3)
+	summary["social_mobility"] = social_neurons.get("social_mobility", {}).get("value", 0.5)
+	summary["social_tension"] = social_neurons.get("social_tension", {}).get("value", 0.0)
+
+	# Political neurons
+	var pol_neurons = neural_world_matrix.get("political_neurons", {})
+	summary["political_stability"] = pol_neurons.get("political_stability", {}).get("value", 0.7)
+	summary["faction_power"] = pol_neurons.get("faction_power", {}).get("value", 0.0)
+	summary["diplomatic_reputation"] = pol_neurons.get("diplomatic_reputation", {}).get("value", 0.5)
+	summary["government_effectiveness"] = pol_neurons.get("government_effectiveness", {}).get("value", 0.5)
+	summary["political_polarization"] = pol_neurons.get("political_polarization", {}).get("value", 0.0)
+
+	# Health neurons
+	var health_neurons = neural_world_matrix.get("health_neurons", {})
+	summary["public_health"] = health_neurons.get("public_health", {}).get("value", 0.8)
+	summary["disease_resistance"] = health_neurons.get("disease_resistance", {}).get("value", 0.7)
+	# DORMANT WORLD: Disease resistance is 1.0 (immune) until era 1
+	if DiscoveryGate != null and not DiscoveryGate.is_unlocked("era_1"):
+		summary["disease_resistance"] = 1.0
+	summary["life_expectancy"] = health_neurons.get("life_expectancy", {}).get("value", 0.5)
+	summary["sanitation_level"] = health_neurons.get("sanitation_level", {}).get("value", 0.3)
+	summary["healthcare_access"] = health_neurons.get("healthcare_access", {}).get("value", 0.0)
+
+	# Infrastructure neurons
+	var infra_neurons = neural_world_matrix.get("infrastructure_neurons", {})
+	summary["road_network"] = infra_neurons.get("road_network", {}).get("value", 0.0)
+	summary["irrigation_systems"] = infra_neurons.get("irrigation_systems", {}).get("value", 0.0)
+	summary["fortification_level"] = infra_neurons.get("fortification_level", {}).get("value", 0.0)
+	summary["building_quality"] = infra_neurons.get("building_quality", {}).get("value", 0.3)
+	summary["infrastructure_maintenance"] = infra_neurons.get("infrastructure_maintenance", {}).get("value", 0.5)
+
+	# Agriculture neurons
+	var ag_neurons = neural_world_matrix.get("agriculture_neurons", {})
+	summary["crop_yield"] = ag_neurons.get("crop_yield", {}).get("value", 0.3)
+	summary["food_security"] = ag_neurons.get("food_security", {}).get("value", 0.5)
+	summary["agricultural_innovation"] = ag_neurons.get("agricultural_innovation", {}).get("value", 0.0)
+	summary["soil_health"] = ag_neurons.get("soil_health", {}).get("value", 0.7)
+	summary["famine_risk"] = ag_neurons.get("famine_risk", {}).get("value", 0.0)
+	# DORMANT WORLD: Famine risk is 0 (immune) until era 1
+	if DiscoveryGate != null and not DiscoveryGate.is_unlocked("era_1"):
+		summary["famine_risk"] = 0.0
+
 	return summary
 
 
@@ -1761,9 +2104,18 @@ func _detect_emergent_patterns() -> void:
 	# Apply pattern persistence - detected patterns influence future neural weights
 	_apply_pattern_persistence()
 	
+	# PERF: Prune zero-confidence patterns first — they're noise that bloats scans.
+	if emergent_patterns.size() > 8:
+		emergent_patterns = emergent_patterns.filter(func(p: Dictionary) -> bool:
+			return p.get("confidence", 0.0) > 0.01
+		)
+
 	if pattern_score >= pattern_emergence_threshold:
 		var new_pattern = _create_emergent_pattern()
 		emergent_patterns.append(new_pattern)
+		# Cap to prevent unbounded growth in _apply_pattern_persistence scans
+		if emergent_patterns.size() > MAX_EMERGENT_PATTERNS:
+			emergent_patterns = emergent_patterns.slice(emergent_patterns.size() - MAX_EMERGENT_PATTERNS)
 		_apply_emergent_pattern_effects(new_pattern)
 
 func _apply_pattern_persistence() -> void:
@@ -2311,9 +2663,31 @@ func _update_technological_progress() -> void:
 	if _deterministic_chance("tech_discovery_roll", tech_output["discovery_probability"], _world_salt(29)):
 		_generate_technological_discovery()
 	
-	# Update technological tier
+	# Update technological tier — REALITY-GATED: the tier describes
+	# human-carried capability, so it may only exceed what TechnologySystem
+	# has actually completed (researched through knowledge carriers with
+	# prerequisites). Roll counts alone can no longer declare a Bronze Age
+	# over a world with zero completed technologies.
 	if technological_discoveries.size() > get_tier_discoveries_required(technological_tier + 1):
-		technological_tier = min(technological_tier + 1, TechnologicalTier.QUANTUM)
+		var next_tier: int = mini(int(technological_tier) + 1, TechnologicalTier.QUANTUM)
+		if _completed_real_technologies() >= next_tier:
+			technological_tier = min(technological_tier + 1, TechnologicalTier.QUANTUM)
+	# Bound the discovery log (append-only would grow without limit at 200x).
+	while technological_discoveries.size() > 128:
+		technological_discoveries.pop_front()
+
+
+## Count genuinely completed technologies (researched via knowledge carriers).
+## -1 (unknown system) means "do not gate" — never fabricate a block.
+func _completed_real_technologies() -> int:
+	if TechnologySystem == null or not TechnologySystem.has_method("get_all_technologies"):
+		return 999
+	var n: int = 0
+	var all_techs: Dictionary = TechnologySystem.get_all_technologies()
+	for tech_id in all_techs.keys():
+		if TechnologySystem.has_method("is_technology_completed") and bool(TechnologySystem.is_technology_completed(str(tech_id))):
+			n += 1
+	return n
 
 func _update_civilization_development() -> void:
 	# Update civilization development metrics
@@ -2363,6 +2737,20 @@ func _advance_world_age() -> void:
 	
 	if total_pawns >= threshold["pawns"] and active_settlement_count >= threshold["settlements"] and technological_tier >= threshold["tech"]:
 		current_age = next_age
+		# Descriptive label only: the age name describes already-observed reality
+		# (pawns / active settlements / tech tier recorded below). Nothing in
+		# the sim reads current_age to unlock buildings, knowledge, institutions,
+		# or behavior — the only age-gated effects are PROTECTIVE cradle rules
+		# (no plague/famine/disease before era_1/2, no permanent abandonment
+		# before era_2), which shelter young settlements instead of scripting
+		# progress. The causal inputs are stored on the transition record.
+		_age_last_transition = {
+			"age": WorldAge.keys()[current_age],
+			"tick": GameManager.tick_count if GameManager != null else -1,
+			"pawns": total_pawns,
+			"active_settlements": active_settlement_count,
+			"tech_tier": technological_tier,
+		}
 		print("[WorldAI] Civilization advanced to age: %s" % WorldAge.keys()[current_age])
 		major_turning_points.append("Advanced to %s age" % WorldAge.keys()[current_age])
 
@@ -2676,17 +3064,15 @@ func _extract_technological_input() -> Array[float]:
 func _forward_propagate_network(input: Array[float], network: Dictionary) -> Dictionary:
 	var output: Dictionary = {}
 	var network_type: String = str(network.get("type", "generic"))
-	
+
 	# Simple forward propagation simulation
 	var hidden_layer: Array[float] = []
+	var weights: Array = _get_forward_weights(network_type)
 	for i in range(32):  # Hidden layer size
 		var sum = 0.0
+		var row: Array = weights[i]
 		for j in range(min(input.size(), 64)):
-			sum += input[j] * _deterministic_range(
-				"forward:%s:%d:%d" % [network_type, i, j],
-				-1.0,
-				1.0
-			)
+			sum += input[j] * row[j]
 		hidden_layer.append(_sigmoid(sum))
 	
 	# Output layer
@@ -2698,6 +3084,22 @@ func _forward_propagate_network(input: Array[float], network: Dictionary) -> Dic
 	output["adaptation_rate"] = hidden_layer[5]
 	
 	return output
+
+
+func _get_forward_weights(network_type: String) -> Array:
+	# Cached deterministic weight matrix (32x64) for a network type. Values come from
+	# the same WorldRNG streams as before, so determinism is unchanged.
+	var cached: Variant = _forward_weights_cache.get(network_type, null)
+	if cached is Array:
+		return cached as Array
+	var built: Array = []
+	for i in range(32):
+		var row: Array = []
+		for j in range(64):
+			row.append(_deterministic_range("forward:%s:%d:%d" % [network_type, i, j], -1.0, 1.0))
+		built.append(row)
+	_forward_weights_cache[network_type] = built
+	return built
 
 func _interpret_civilization_output(output: Dictionary) -> Dictionary:
 	var interpreted: Dictionary = {}
@@ -2830,8 +3232,16 @@ func _trigger_climate_event(event_type: String, description: String) -> void:
 			global_temperature -= 0.1
 		"sea_level_rise":
 			sea_level += 0.05
+			_apply_sea_level_to_world(sea_level, sea_level - 0.05)
 		"sea_level_fall":
 			sea_level -= 0.05
+			_apply_sea_level_to_world(sea_level, sea_level + 0.05)
+
+
+func _apply_sea_level_to_world(new_level: float, old_level: float) -> void:
+	if TerraformingSystem != null:
+		TerraformingSystem.apply_sea_level_change(new_level, old_level)
+
 
 func _calculate_event_probability() -> float:
 	var probability = 0.01  # Base probability
@@ -2845,6 +3255,14 @@ func _calculate_event_probability() -> float:
 
 func _generate_world_event() -> void:
 	var event_types = ["war", "peace", "discovery", "plague", "famine", "prosperity"]
+	# DORMANT WORLD: Plague only after era 2, famine only after era 1
+	if DiscoveryGate != null:
+		if not DiscoveryGate.is_unlocked("era_2"):
+			event_types.erase("plague")
+		if not DiscoveryGate.is_unlocked("era_1"):
+			event_types.erase("famine")
+	if event_types.is_empty():
+		return
 	var event_type = event_types[_deterministic_index("world_event_type", event_types.size(), _world_salt(47))]
 	var description = _generate_event_description(event_type)
 	var impact = _deterministic_index("world_event_impact", 5, _world_salt(53)) + 1
@@ -3028,20 +3446,38 @@ func get_pawn_neural_state(pawn_id: int) -> Dictionary:
 	var sp: PawnSpawner = _resolve_pawn_spawner_for_world_ai()
 	if sp == null:
 		return {}
-	var pd: PawnData = sp.pawn_data_for_id(pawn_id)
+	var pd: HeelKawnianData = sp.pawn_data_for_id(pawn_id)
 	if pd == null:
 		return {}
 	var tick_now: int = GameManager.tick_count if GameManager != null else 0
-	if _pawn_neural_cache_tick != tick_now:
-		_pawn_neural_cache.clear()
-		_pawn_neural_cache_tick = tick_now
-	if _pawn_neural_cache.has(pawn_id):
-		return _pawn_neural_cache[pawn_id]
+	var nc_on: bool = false
+	if _nc_profiling or _nc_on():
+		nc_on = true
+	var entry: Variant = _pawn_neural_cache.get(pawn_id)
+	if entry is Dictionary:
+		if tick_now - int(entry.get("resolve_tick", -1)) < NEURAL_STATE_CACHE_TTL_TICKS and _pawn_neural_state_sig_matches(pd, entry.get("sig", {})):
+			if nc_on:
+				_nc_hits += 1
+			return entry.get("state", {})
+		if nc_on:
+			if tick_now - int(entry.get("resolve_tick", -1)) >= NEURAL_STATE_CACHE_TTL_TICKS:
+				_nc_miss_ttl += 1
+			else:
+				_nc_miss_sig += 1
+		_pawn_neural_cache.erase(pawn_id)
 	pd.ensure_soul_identity()
+	var nc_start: int = Time.get_ticks_usec() if nc_on else 0
+	var nc_t0: int = nc_start
 	var inputs: Array[float] = _pawn_neural_input_vector(pd)
+	if nc_on:
+		_nc_input_vector_us += Time.get_ticks_usec() - nc_t0
+		nc_t0 = Time.get_ticks_usec()
 	var outputs_full: Array[float] = []
 	if pd.neural_network != null and pd.neural_network.has_method("forward_propagate"):
 		outputs_full = pd.neural_network.forward_propagate(inputs)
+	if nc_on:
+		_nc_forward_us += Time.get_ticks_usec() - nc_t0
+		nc_t0 = Time.get_ticks_usec()
 	if outputs_full.is_empty():
 		return {"inputs": inputs, "outputs": [], "soul_id": pd.unique_id}
 	var outs: Array = []
@@ -3049,7 +3485,13 @@ func get_pawn_neural_state(pawn_id: int) -> Dictionary:
 	for i in range(nslice):
 		outs.append(outputs_full[i])
 	var rule_ctx: Dictionary = _pawn_decision_rule_context(pd)
+	if nc_on:
+		_nc_rule_context_us += Time.get_ticks_usec() - nc_t0
+		nc_t0 = Time.get_ticks_usec()
 	var rule_pack: Variant = _pawn_decision_rule_matrix().evaluate(pd, rule_ctx, outs)
+	if nc_on:
+		_nc_rule_eval_us += Time.get_ticks_usec() - nc_t0
+		nc_t0 = Time.get_ticks_usec()
 	var decision_rules: Array = []
 	var human_channels: Array = []
 	if rule_pack is Dictionary:
@@ -3058,6 +3500,9 @@ func get_pawn_neural_state(pawn_id: int) -> Dictionary:
 	else:
 		decision_rules = rule_pack as Array
 	_apply_soul_society_output_nudge(pd, outs)
+	if nc_on:
+		_nc_output_nudge_us += Time.get_ticks_usec() - nc_t0
+		nc_t0 = Time.get_ticks_usec()
 	var result: Dictionary = {
 		"inputs": inputs,
 		"outputs": outs,
@@ -3069,7 +3514,17 @@ func get_pawn_neural_state(pawn_id: int) -> Dictionary:
 		"human_channels": human_channels,
 		"human_channel_labels": _PAWN_DECISION_RULES.HUMAN_CHANNEL_LABELS,
 	}
-	_pawn_neural_cache[pawn_id] = result
+	if nc_on:
+		_nc_result_cache_write_us += Time.get_ticks_usec() - nc_t0
+	_pawn_neural_cache[pawn_id] = {
+		"resolve_tick": tick_now,
+		"sig": _pawn_neural_state_sig(pd),
+		"state": result,
+	}
+	if nc_on:
+		_nc_compute_count += 1
+		if nc_start > 0:
+			_nc_compute_us += Time.get_ticks_usec() - nc_start
 	return result
 
 
@@ -3079,7 +3534,7 @@ func _estimate_self_preservation_bias(outs: Array) -> float:
 	return clampf(float(outs[1]) + float(outs[7]) * 0.5 - float(outs[5]) * 0.25, 0.0, 1.0)
 
 
-func _apply_soul_society_output_nudge(pd: PawnData, outs: Array) -> void:
+func _apply_soul_society_output_nudge(pd: HeelKawnianData, outs: Array) -> void:
 	if outs.size() < 8:
 		return
 	var scar_n: float = clampf(float(pd.physical_scars.size()) * 0.14, 0.0, 0.55)
@@ -3132,24 +3587,24 @@ func build_idle_parity_context_for_pawn(pawn_id: int) -> Dictionary:
 		"forage": 0.14,
 	}
 	if outs.size() >= 8:
-		ub["work"] += float(outs[4]) * 0.11 + float(outs[5]) * 0.11 + float(outs[3]) * 0.07
-		ub["wander"] += float(outs[7]) * 0.13 + float(outs[3]) * 0.035
-		ub["teach"] += float(outs[2]) * 0.17
-		ub["challenge"] += float(outs[6]) * 0.12
-		ub["forage"] += float(outs[0]) * 0.055 + float(outs[3]) * 0.14
+		ub["work"] += float(outs[4]) * 0.22 + float(outs[5]) * 0.22 + float(outs[3]) * 0.14
+		ub["wander"] += float(outs[7]) * 0.26 + float(outs[3]) * 0.07
+		ub["teach"] += float(outs[2]) * 0.34
+		ub["challenge"] += float(outs[6]) * 0.24
+		ub["forage"] += float(outs[0]) * 0.11 + float(outs[3]) * 0.28
 	if hc.size() >= 12:
-		ub["teach"] += float(hc[9]) * 0.14 + float(hc[8]) * 0.05
-		ub["wander"] += float(hc[11]) * 0.11
-		ub["challenge"] += float(hc[6]) * 0.06
-		ub["work"] += float(hc[4]) * 0.045 + float(hc[5]) * 0.045
-		ub["forage"] += float(hc[3]) * 0.05
+		ub["teach"] += float(hc[9]) * 0.28 + float(hc[8]) * 0.10
+		ub["wander"] += float(hc[11]) * 0.22
+		ub["challenge"] += float(hc[6]) * 0.12
+		ub["work"] += float(hc[4]) * 0.09 + float(hc[5]) * 0.09
+		ub["forage"] += float(hc[3]) * 0.10
 	return {
 		"utility_bias": ub,
 		"weather": str(dc.get("weather_tag", "clear")),
 	}
 
 
-func _pawn_decision_rule_context(pd: PawnData) -> Dictionary:
+func _pawn_decision_rule_context(pd: HeelKawnianData) -> Dictionary:
 	var tick: int = GameManager.tick_count if GameManager != null else 0
 	var founding: float = clampf(
 			1.0 - float(tick) / float(_pawn_decision_rule_matrix().FOUNDING_PERIOD_TICKS),
@@ -3159,9 +3614,21 @@ func _pawn_decision_rule_context(pd: PawnData) -> Dictionary:
 	var food_u: int = 999
 	if StockpileManager != null:
 		food_u = StockpileManager.total_food()
+	var rk_ctx: int = WorldMemory._region_key(pd.tile_pos.x, pd.tile_pos.y)
 	var food_p: float = 0.0
+	var housing_p: float = 0.0
+	var warmth_p: float = 0.0
+	var storage_p: float = 0.0
+	var cooking_p: float = 0.0
+	var haul_p: float = 0.0
 	if ColonySimServices != null:
 		food_p = ColonySimServices.get_food_pressure()
+		housing_p = ColonySimServices.get_housing_pressure()
+		haul_p = ColonySimServices.get_haul_pressure()
+		var center_rk: int = SettlementMemory.get_center_region_for_region(rk_ctx) if SettlementMemory != null else -1
+		warmth_p = ColonySimServices.get_warmth_pressure(center_rk)
+		storage_p = ColonySimServices.get_storage_pressure(center_rk)
+		cooking_p = ColonySimServices.get_cooking_pressure(center_rk)
 	var tr: Dictionary = pd.top_social_rapport_peer()
 	var top_r: int = int(tr.get("score", 0))
 	var top_rapport_peer: int = int(tr.get("peer_id", -1))
@@ -3175,7 +3642,6 @@ func _pawn_decision_rule_context(pd: PawnData) -> Dictionary:
 	var carrying_food: bool = false
 	if pd.is_carrying():
 		carrying_food = Item.is_food(pd.carrying)
-	var rk_ctx: int = WorldMemory._region_key(pd.tile_pos.x, pd.tile_pos.y)
 	var danger_hint: float = clampf(float(WorldPersistence.get_region_scar_level(rk_ctx)) / 3.0, 0.0, 1.0)
 	return {
 		"tick": tick,
@@ -3188,10 +3654,15 @@ func _pawn_decision_rule_context(pd: PawnData) -> Dictionary:
 		"pain": pd.pain,
 		"food_stockpile_units": food_u,
 		"food_pressure": food_p,
+		"housing_pressure": housing_p,
+		"warmth_pressure": warmth_p,
+		"storage_pressure": storage_p,
+		"cooking_pressure": cooking_p,
+		"haul_pressure": haul_p,
 		"scar_count": pd.physical_scars.size(),
 		"crisis_level": pd.get_crisis_level(),
 		"children_count": pd.children_count,
-		"settlement_id": pd.settlement_id,
+		"settlement_id": SettlementMemory.get_center_region_for_region(rk_ctx) if SettlementMemory != null else -1,
 		"martial_settlement": _pawn_martial_settlement_context(pd),
 		"top_rapport_score": top_r,
 		"top_opinion_score": top_o,
@@ -3203,6 +3674,20 @@ func _pawn_decision_rule_context(pd: PawnData) -> Dictionary:
 		"conscientiousness": pd.conscientiousness,
 		"weather_tag": _weather_tag_for_tick(),
 		"danger_level_hint": danger_hint,
+		"meaning_danger": _pawn_meaning_danger(rk_ctx),
+		"meaning_safety": _pawn_meaning_safety(rk_ctx),
+		"meaning_hunger": _pawn_meaning_hunger(rk_ctx),
+		"meaning_knowledge": _pawn_meaning_knowledge(rk_ctx),
+		"meaning_custom": _pawn_meaning_custom(rk_ctx),
+		"meaning_craft": _pawn_meaning_craft(rk_ctx),
+		"meaning_authority": _pawn_meaning_authority(rk_ctx),
+		"meaning_trade": _pawn_meaning_trade(rk_ctx),
+		"meaning_conflict": _pawn_meaning_conflict(rk_ctx),
+		"meaning_legacy": _pawn_meaning_legacy(rk_ctx),
+		"meaning_culture": _pawn_meaning_culture(rk_ctx),
+		"knowledge_at_risk": _pawn_knowledge_at_risk(pd),
+		"teaching_obligation": _pawn_teaching_obligation(pd),
+		"diaspora_exile": 1.0 if pd._diaspora_origin >= 0 else 0.0,
 		"affinity_combat": float(pd.affinities.get("combat", 0.5)),
 		"affinity_farming": float(pd.affinities.get("farming", 0.5)),
 		"affinity_building": float(pd.affinities.get("building", 0.5)),
@@ -3214,19 +3699,53 @@ func _pawn_decision_rule_context(pd: PawnData) -> Dictionary:
 		"work_mine": pd.work_mine,
 		"work_build": pd.work_build,
 		"work_hunt": pd.work_hunt,
+		"profession_overrep": _pawn_profession_overrep(pd),
+		# PawnConsciousness — trauma, awareness, dreams, beliefs
+		"trauma_level": _pawn_consciousness_trauma(pd),
+		"parental_trauma_level": _pawn_parental_trauma(pd),
+		"self_awareness": _pawn_consciousness_awareness(pd),
+		"recent_dream_theme": _pawn_consciousness_dream_theme(pd),
+		"dream_nudge_action": _pawn_consciousness_dream_nudge_action(pd),
+		"dream_nudge_target": _pawn_consciousness_dream_nudge_target(pd),
+		"core_beliefs_count": _pawn_consciousness_beliefs_count(pd),
+		# SocialManager — grudge intensity
+		"grudge_intensity": _pawn_grudge_intensity(pd),
+		# HeelKawnianMind — composed mind snapshot fields
+		"mind_pursuit": _pawn_mind_pursuit(pd),
+		"mind_emotional_pressure": _pawn_mind_emotional(pd),
+		"mind_place_feeling": _pawn_mind_place_feeling(pd),
+		"mind_culture_tradition": _pawn_mind_culture(pd),
+		"mind_reputation": _pawn_mind_reputation(pd),
+		# HeelKawnianMind — knowledge, war, settlement
+		"mind_knowledge_count": _pawn_mind_knowledge_count(pd),
+		"mind_knowledge_at_risk": _pawn_mind_knowledge_at_risk(pd),
+		"mind_conflict_count": _pawn_mind_conflict_count(pd),
+		# Combat rank from AICombatProgression
+		"combat_rank": _pawn_combat_rank(pd),
+		# Warrior threat level from AICombatProgression
+		"warrior_threat": _pawn_warrior_threat(pd),
+		# Situational awareness (from pawn's nearby scan)
+		"awareness_danger_zone": _pawn_awareness_danger(pd),
+		"awareness_fire_nearby": _pawn_awareness_fire(pd),
+		"awareness_bed_nearby": _pawn_awareness_bed(pd),
+		"awareness_pawns_nearby": _pawn_awareness_pawns(pd),
 	}
 
 
-func _pawn_martial_settlement_context(pd: PawnData) -> float:
-	if pd.settlement_id < 0:
-		return 0.0
+func _pawn_martial_settlement_context(pd: HeelKawnianData) -> float:
+	var rk: int = WorldMemory._region_key(pd.tile_pos.x, pd.tile_pos.y)
 	var sm: Node = get_node_or_null("/root/SettlementMemory")
-	if sm == null or not sm.has_method("get_settlements"):
+	if sm == null or not sm.has_method("get_settlement_id_for_region"):
+		return 0.0
+	var sid: int = sm.get_settlement_id_for_region(rk)
+	if sid < 0:
+		return 0.0
+	if not sm.has_method("get_settlements"):
 		return 0.0
 	var arr: Array = sm.get_settlements()
-	if pd.settlement_id >= arr.size():
+	if sid >= arr.size():
 		return 0.0
-	var st_v: Variant = arr[pd.settlement_id]
+	var st_v: Variant = arr[sid]
 	if not (st_v is Dictionary):
 		return 0.0
 	var tags: Variant = (st_v as Dictionary).get("cultural_tags", [])
@@ -3237,7 +3756,588 @@ func _pawn_martial_settlement_context(pd: PawnData) -> float:
 	return 0.0
 
 
-func _pawn_neural_input_vector(pd: PawnData) -> Array[float]:
+## Returns true if the pawn's profession is overrepresented (>40% of same-settlement pawns share it).
+func _pawn_profession_overrep(pd: HeelKawnianData) -> bool:
+	if pd.current_profession == HeelKawnianData.Profession.NONE:
+		return false
+	var sp: PawnSpawner = _resolve_pawn_spawner_for_world_ai()
+	if sp == null:
+		return false
+	var pd_rk: int = WorldMemory._region_key(pd.tile_pos.x, pd.tile_pos.y)
+	var pd_settlement_id: int = SettlementMemory.get_settlement_id_for_region(pd_rk)
+	var total: int = 0
+	var same_prof: int = 0
+	for p in sp.pawns:
+		if p == null or not is_instance_valid(p):
+			continue
+		if p.data == null:
+			continue
+		if pd_settlement_id < 0:
+			continue
+		var p_rk: int = WorldMemory._region_key(p.data.tile_pos.x, p.data.tile_pos.y)
+		var p_settlement_id: int = SettlementMemory.get_settlement_id_for_region(p_rk)
+		if p_settlement_id != pd_settlement_id:
+			continue
+		total += 1
+		if p.data.current_profession == pd.current_profession:
+			same_prof += 1
+	if total < 3:
+		return false
+	return float(same_prof) / float(total) >= 0.4
+
+
+# ==================== PawnConsciousness context helpers ====================
+
+func _pawn_consciousness_trauma(pd: HeelKawnianData) -> float:
+	var pc: Node = get_node_or_null("/root/PawnConsciousness")
+	if pc == null or not pc.has_method("get_trauma_level"):
+		return 0.0
+	return pc.get_trauma_level(int(pd.id))
+
+func _pawn_parental_trauma(pd: HeelKawnianData) -> float:
+	if pd == null:
+		return 0.0
+	var weights_v: Variant = pd.get("parental_trauma_weights") if pd.has_method("get") else null
+	if weights_v is not Dictionary:
+		return 0.0
+	var weights: Dictionary = weights_v as Dictionary
+	if weights.is_empty():
+		return 0.0
+	var total: float = 0.0
+	var count: int = 0
+	for k in weights.keys():
+		total += float(weights.get(k, 0.0))
+		count += 1
+	if count <= 0:
+		return 0.0
+	return clampf(total / float(count), 0.0, 100.0)
+
+func _pawn_consciousness_awareness(pd: HeelKawnianData) -> int:
+	var pc: Node = get_node_or_null("/root/PawnConsciousness")
+	if pc == null or not pc.has_method("get_awareness_level"):
+		return 0
+	return pc.get_awareness_level(int(pd.id))
+
+func _pawn_consciousness_dream_theme(pd: HeelKawnianData) -> String:
+	var pc: Node = get_node_or_null("/root/PawnConsciousness")
+	if pc == null or not pc.has_method("get_dreams"):
+		return ""
+	var dreams: Array = pc.get_dreams(int(pd.id), 1)
+	if dreams.is_empty():
+		return ""
+	return str(dreams[0].get("theme", ""))
+
+func _pawn_consciousness_dream_nudge(pd: HeelKawnianData) -> Dictionary:
+	var pc: Node = get_node_or_null("/root/PawnConsciousness")
+	if pc == null or not pc.has_method("get_dream_nudge"):
+		return {}
+	var nudge_v: Variant = pc.get_dream_nudge(int(pd.id))
+	return nudge_v if nudge_v is Dictionary else {}
+
+func _pawn_consciousness_dream_nudge_action(pd: HeelKawnianData) -> String:
+	var nudge: Dictionary = _pawn_consciousness_dream_nudge(pd)
+	return str(nudge.get("action", ""))
+
+func _pawn_consciousness_dream_nudge_target(pd: HeelKawnianData) -> String:
+	var nudge: Dictionary = _pawn_consciousness_dream_nudge(pd)
+	return str(nudge.get("target", ""))
+
+func _pawn_consciousness_beliefs_count(pd: HeelKawnianData) -> int:
+	var pc: Node = get_node_or_null("/root/PawnConsciousness")
+	if pc == null or not pc.has_method("get_core_beliefs"):
+		return 0
+	return pc.get_core_beliefs(int(pd.id)).size()
+
+func _pawn_grudge_intensity(pd: HeelKawnianData) -> float:
+	var gm: Node = get_node_or_null("/root/SocialManager")
+	if gm == null or not gm.has_method("get_grudges_held_by"):
+		return 0.0
+	var grudges: Array = gm.get_grudges_held_by(int(pd.id))
+	var total: float = 0.0
+	for g in grudges:
+		total += float(g.get("intensity", 0.0))
+	return minf(total, 2.0)  # Cap at 2.0 for rule matrix
+
+
+# ==================== HeelKawnianMind context helpers ====================
+
+func _pawn_mind_pursuit(pd: HeelKawnianData) -> String:
+	var hm: Node = get_node_or_null("/root/HeelKawnianMind")
+	if hm == null:
+		return ""
+	var pawn: Variant = _resolve_pawn_for_data(pd)
+	if pawn == null:
+		return ""
+	var snapshot: Dictionary = hm.compute_mind_snapshot(pawn)
+	return str(snapshot.get("pursuit", ""))
+
+
+func _pawn_mind_emotional(pd: HeelKawnianData) -> String:
+	var hm: Node = get_node_or_null("/root/HeelKawnianMind")
+	if hm == null:
+		return ""
+	var pawn: Variant = _resolve_pawn_for_data(pd)
+	if pawn == null:
+		return ""
+	var snapshot: Dictionary = hm.compute_mind_snapshot(pawn)
+	return str(snapshot.get("emotional_pressure", ""))
+
+
+func _pawn_mind_place_feeling(pd: HeelKawnianData) -> String:
+	var hm: Node = get_node_or_null("/root/HeelKawnianMind")
+	if hm == null:
+		return ""
+	var pawn: Variant = _resolve_pawn_for_data(pd)
+	if pawn == null:
+		return ""
+	# Read meaning tags directly for efficiency
+	var rk: int = WorldMemory._region_key(pd.tile_pos.x, pd.tile_pos.y)
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(rk)
+	for tag in tags:
+		match tag:
+			"dangerous", "death", "blood":
+				return "dangerous"
+			"sacred":
+				return "sacred"
+			"home", "settlement", "hearth":
+				return "home"
+			"wild", "untamed":
+				return "wild"
+			"abandoned", "ruin":
+				return "haunted"
+	return ""
+
+
+func _pawn_mind_culture(pd: HeelKawnianData) -> String:
+	var rk: int = WorldMemory._region_key(pd.tile_pos.x, pd.tile_pos.y)
+	var sm: Node = get_node_or_null("/root/SettlementMemory")
+	if sm == null or not sm.has_method("get_settlement_id_for_region"):
+		return ""
+	var sid: int = sm.get_settlement_id_for_region(rk)
+	if sid < 0:
+		return ""
+	var cm: Node = get_node_or_null("/root/CulturalMemory")
+	if cm == null or not cm.has_method("get_tradition"):
+		return ""
+	var tradition: Dictionary = cm.get_tradition(sid)
+	if tradition.is_empty():
+		return ""
+	return str(tradition.get("type", ""))
+
+
+func _pawn_mind_reputation(pd: HeelKawnianData) -> float:
+	var gm: Node = get_node_or_null("/root/SocialManager")
+	if gm == null or not gm.has_method("get_reputation_for"):
+		return 0.0
+	return gm.get_reputation_for(int(pd.id))
+
+
+func _resolve_pawn_for_data(pd: HeelKawnianData) -> Variant:
+	var sp: PawnSpawner = _resolve_pawn_spawner_for_world_ai()
+	if sp == null or not sp.has_method("get_pawn_by_id"):
+		return null
+	return sp.get_pawn_by_id(int(pd.id))
+
+
+func _pawn_mind_knowledge_count(pd: HeelKawnianData) -> int:
+	var ks: Node = get_node_or_null("/root/KnowledgeSystem")
+	if ks == null or not ks.has_method("get_pawn_knowledge"):
+		return 0
+	return ks.get_pawn_knowledge(int(pd.id)).size()
+
+
+func _pawn_mind_knowledge_at_risk(pd: HeelKawnianData) -> bool:
+	var ks: Node = get_node_or_null("/root/KnowledgeSystem")
+	if ks == null or not ks.has_method("get_pawn_knowledge"):
+		return false
+	var known: Array = ks.get_pawn_knowledge(int(pd.id))
+	for kt in known:
+		if ks.has_method("get_carrier_count"):
+			if ks.get_carrier_count(int(kt)) <= 1:
+				return true
+	return false
+
+
+func _pawn_mind_conflict_count(pd: HeelKawnianData) -> int:
+	var gm: Node = get_node_or_null("/root/SocialManager")
+	if gm == null or not gm.has_method("get_grudges_held_by"):
+		return 0
+	return gm.get_grudges_held_by(int(pd.id)).size()
+
+
+## Returns combat rank from AICombatProgression (0=NOBODY..5=GENERAL)
+func _pawn_combat_rank(pd: HeelKawnianData) -> int:
+	if AICombatProgression != null and AICombatProgression.has_method("get_rank_for_pawn"):
+		return AICombatProgression.get_rank_for_pawn(int(pd.id))
+	return pd.military_rank
+
+
+## Returns warrior threat level from AICombatProgression
+func _pawn_warrior_threat(pd: HeelKawnianData) -> String:
+	if AICombatProgression != null and AICombatProgression.has_method("get_threat_level"):
+		return AICombatProgression.get_threat_level(int(pd.id))
+	return ""
+
+
+## Situational awareness helpers — read from the pawn's cached awareness scan
+func _pawn_awareness_danger(pd: HeelKawnianData) -> bool:
+	var pawn = _find_pawn_by_id(int(pd.id))
+	if pawn == null or not pawn.has_method("_refresh_awareness"):
+		return false
+	var aw: Dictionary = pawn._refresh_awareness()
+	return bool(aw.get("is_in_danger_zone", false))
+
+func _pawn_awareness_fire(pd: HeelKawnianData) -> bool:
+	var pawn = _find_pawn_by_id(int(pd.id))
+	if pawn == null or not pawn.has_method("_refresh_awareness"):
+		return false
+	var aw: Dictionary = pawn._refresh_awareness()
+	return bool(aw.get("has_fire_nearby", false))
+
+func _pawn_awareness_bed(pd: HeelKawnianData) -> bool:
+	var pawn = _find_pawn_by_id(int(pd.id))
+	if pawn == null or not pawn.has_method("_refresh_awareness"):
+		return false
+	var aw: Dictionary = pawn._refresh_awareness()
+	return bool(aw.get("has_bed_nearby", false))
+
+func _pawn_awareness_pawns(pd: HeelKawnianData) -> int:
+	var pawn = _find_pawn_by_id(int(pd.id))
+	if pawn == null or not pawn.has_method("_refresh_awareness"):
+		return 0
+	var aw: Dictionary = pawn._refresh_awareness()
+	return int(aw.get("pawns_nearby_count", 0))
+
+## Helper to find a pawn node by ID (for awareness lookups)
+func _find_pawn_by_id(pawn_id: int) -> Node:
+	var ps = get_node_or_null("/root/Main")
+	if ps != null:
+		ps = ps.get_node_or_null("WorldViewport/PawnSpawner")
+	if ps != null and ps.has_method("get_pawn_by_id"):
+		return ps.get_pawn_by_id(pawn_id)
+	return null
+
+
+## Returns 0.0-1.0 danger level from WorldMeaning tags (repeated_death, blood_soaked, graveyard, famine_stricken, fire_prone, ruined, ancient/old myth tags).
+func _pawn_meaning_danger(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var danger: float = 0.0
+	for tag in tags:
+		match tag:
+			"repeated_death":
+				danger += 0.2
+			"blood_soaked":
+				danger += 0.3
+			"graveyard":
+				danger += 0.4
+			"famine_stricken":
+				danger += 0.25
+			"fire_prone":
+				danger += 0.15
+			"ruined":
+				danger += 0.1
+			"cursed":
+				danger += 0.35
+			# Myth formation: ancient danger is feared more
+			"old_death_place":
+				danger += 0.35
+			"ancient_death_place":
+				danger += 0.5
+			"old_famine":
+				danger += 0.3
+			"ancient_famine":
+				danger += 0.45
+			# Ritual Echo: burial groves carry residual danger memory
+			"burial_grove":
+				danger += 0.1
+			# New conflict/injury tags amplify danger
+			"war_torn":
+				danger += 0.35
+			"grudge_haunted":
+				danger += 0.15
+			"dangerous_ground":
+				danger += 0.25
+			"blood_stained":
+				danger += 0.1
+			"war_echo":
+				danger += 0.2
+			"old_battleground":
+				danger += 0.25
+			"ancient_battleground":
+				danger += 0.4
+	return clampf(danger, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 safety level from WorldMeaning tags (safe_hearth, fertile, learned, welcoming, ancient/old myth tags).
+func _pawn_meaning_safety(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var safety: float = 0.0
+	for tag in tags:
+		match tag:
+			"safe_hearth":
+				safety += 0.4
+			"fertile":
+				safety += 0.2
+			"learned":
+				safety += 0.15
+			"welcoming":
+				safety += 0.1
+			"educated":
+				safety += 0.1
+			"resilient":
+				safety += 0.2
+			# Myth formation: ancient safety is revered more
+			"old_heart":
+				safety += 0.3
+			"ancient_heart":
+				safety += 0.5
+			# Ritual Echo: customs create safety (community bonds)
+			"teaching_ground":
+				safety += 0.15
+			"feast_ground":
+				safety += 0.1
+			"gathering_place":
+				safety += 0.15
+			"builder_yard":
+				safety += 0.05
+			# New culture/trade/craft tags amplify safety
+			"sacred":
+				safety += 0.15
+			"hallowed":
+				safety += 0.25
+			"trading_post":
+				safety += 0.1
+			"merchant_quarter":
+				safety += 0.15
+			"craftsman_quarter":
+				safety += 0.1
+			"industrial":
+				safety += 0.05
+			"sanctuary_echo":
+				safety += 0.2
+			"market_echo":
+				safety += 0.1
+			"forge_echo":
+				safety += 0.05
+			"old_sanctuary":
+				safety += 0.15
+			"ancient_sanctuary":
+				safety += 0.3
+	return clampf(safety, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 hunger memory from WorldMeaning tags (hunger_place, hungry, famine_stricken).
+func _pawn_meaning_hunger(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var hunger: float = 0.0
+	for tag in tags:
+		match tag:
+			"hunger_place":
+				hunger += 0.3
+			"hungry":
+				hunger += 0.2
+			"famine_stricken":
+				hunger += 0.5
+	return clampf(hunger, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 knowledge level from WorldMeaning tags (learned, educated, ancient/old wisdom).
+func _pawn_meaning_knowledge(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var knowledge: float = 0.0
+	for tag in tags:
+		match tag:
+			"learned":
+				knowledge += 0.5
+			"educated":
+				knowledge += 0.3
+			"old_wisdom":
+				knowledge += 0.6
+			"ancient_wisdom":
+				knowledge += 0.8
+	return clampf(knowledge, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 custom/ritual strength from WorldMeaning echo tags.
+## Active customs are full weight, faded customs are half weight.
+func _pawn_meaning_custom(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var custom: float = 0.0
+	for tag in tags:
+		match tag:
+			"burial_grove":
+				custom += 0.3
+			"teaching_ground":
+				custom += 0.25
+			"feast_ground":
+				custom += 0.2
+			"builder_yard":
+				custom += 0.2
+			"gathering_place":
+				custom += 0.25
+			# Faded customs: half weight
+			"faded_burial_grove":
+				custom += 0.15
+			"faded_teaching_ground":
+				custom += 0.12
+			"faded_feast_ground":
+				custom += 0.1
+			"faded_builder_yard":
+				custom += 0.1
+			"faded_gathering_place":
+				custom += 0.12
+	return clampf(custom, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 craft meaning from tags (industrial, craftsman_quarter, forge_echo, ancient_forge).
+func _pawn_meaning_craft(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var craft: float = 0.0
+	for tag in tags:
+		match tag:
+			"craftsman_quarter":
+				craft += 0.4
+			"industrial":
+				craft += 0.2
+			"forge_echo":
+				craft += 0.25
+			"old_forge":
+				craft += 0.15
+			"ancient_forge":
+				craft += 0.3
+			"faded_forge_echo":
+				craft += 0.1
+	return clampf(craft, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 authority meaning from tags (governed, seat_of_power, old_throne, ancient_throne).
+func _pawn_meaning_authority(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var auth: float = 0.0
+	for tag in tags:
+		match tag:
+			"seat_of_power":
+				auth += 0.5
+			"governed":
+				auth += 0.2
+			"old_throne":
+				auth += 0.2
+			"ancient_throne":
+				auth += 0.35
+	return clampf(auth, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 trade meaning from tags (trading_post, merchant_quarter, market_echo, old_market, ancient_market).
+func _pawn_meaning_trade(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var trade: float = 0.0
+	for tag in tags:
+		match tag:
+			"merchant_quarter":
+				trade += 0.4
+			"trading_post":
+				trade += 0.2
+			"market_echo":
+				trade += 0.25
+			"old_market":
+				trade += 0.15
+			"ancient_market":
+				trade += 0.3
+			"faded_market_echo":
+				trade += 0.1
+	return clampf(trade, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 conflict meaning from tags (war_torn, grudge_haunted, war_echo, old_battleground, ancient_battleground).
+func _pawn_meaning_conflict(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var conflict: float = 0.0
+	for tag in tags:
+		match tag:
+			"war_torn":
+				conflict += 0.5
+			"grudge_haunted":
+				conflict += 0.2
+			"war_echo":
+				conflict += 0.3
+			"old_battleground":
+				conflict += 0.2
+			"ancient_battleground":
+				conflict += 0.35
+			"faded_war_echo":
+				conflict += 0.1
+	return clampf(conflict, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 legacy meaning from tags (storied, ancient_lineage).
+func _pawn_meaning_legacy(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var legacy: float = 0.0
+	for tag in tags:
+		match tag:
+			"ancient_lineage":
+				legacy += 0.5
+			"storied":
+				legacy += 0.25
+	return clampf(legacy, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 culture meaning from tags (sacred, hallowed, sanctuary_echo, old_sanctuary, ancient_sanctuary).
+func _pawn_meaning_culture(region_key: int) -> float:
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(region_key)
+	var culture: float = 0.0
+	for tag in tags:
+		match tag:
+			"hallowed":
+				culture += 0.5
+			"sacred":
+				culture += 0.2
+			"sanctuary_echo":
+				culture += 0.3
+			"old_sanctuary":
+				culture += 0.2
+			"ancient_sanctuary":
+				culture += 0.35
+			"faded_sanctuary_echo":
+				culture += 0.1
+	return clampf(culture, 0.0, 1.0)
+
+
+## Returns 0.0-1.0 knowledge risk level for this pawn's settlement.
+## High risk = few carriers for skills this pawn knows = urgency to teach.
+func _pawn_knowledge_at_risk(pd: HeelKawnianData) -> float:
+	if KnowledgeSystem == null:
+		return 0.0
+	var rk: int = WorldMemory._region_key(pd.tile_pos.x, pd.tile_pos.y)
+	var sm: Node = get_node_or_null("/root/SettlementMemory")
+	if sm == null or not sm.has_method("get_settlement_id_for_region"):
+		return 0.0
+	var sid: int = sm.get_settlement_id_for_region(rk)
+	if sid < 0:
+		return 0.0
+	var security: Dictionary = KnowledgeSystem.get_knowledge_security_for_settlement(sid)
+	var at_risk_count: int = (security.get("at_risk", []) as Array).size()
+	var lost_count: int = (security.get("lost", []) as Array).size()
+	# Normalize: 0 at-risk + 0 lost = 0.0, 3+ at-risk or 1+ lost = 1.0
+	var risk: float = clampf(float(at_risk_count) / 3.0 + float(lost_count) * 0.3, 0.0, 1.0)
+	return risk
+
+
+## Returns 0.0-1.0 teaching obligation weight for this pawn.
+## High obligation = they carry knowledge but haven't taught recently.
+func _pawn_teaching_obligation(pd: HeelKawnianData) -> float:
+	if KnowledgeSystem == null:
+		return 0.0
+	var pid: int = int(pd.id)
+	if KnowledgeSystem.has_method("get"):
+		var teaching_debt: Variant = KnowledgeSystem.get("teaching_debt")
+		if teaching_debt != null and teaching_debt is Dictionary and teaching_debt.has(pid):
+			var debt: Dictionary = teaching_debt[pid]
+			return clampf(float(debt.get("obligation_weight", 0.0)), 0.0, 1.0)
+	return 0.0
+
+
+func _pawn_neural_input_vector(pd: HeelKawnianData) -> Array[float]:
 	var hunger_n: float = clampf(pd.hunger / 100.0, 0.0, 1.0)
 	var rest_n: float = clampf(pd.rest / 100.0, 0.0, 1.0)
 	var mood_n: float = clampf(pd.mood / 100.0, 0.0, 1.0)

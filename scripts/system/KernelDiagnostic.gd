@@ -201,9 +201,9 @@ func generate_session_log_summary() -> String:
 		if main_cam != null and main_cam.has_method("get_camera_revival_digest_plain"):
 			lines.append(str(main_cam.call("get_camera_revival_digest_plain")))
 	if str(player.get("pawn_id", "--")) == "--":
-		lines.append("Player Pawn: No Player Pawn")
+		lines.append("Player HeelKawnian: No Player HeelKawnian")
 	else:
-		lines.append("Player Pawn: ID=%s Profession=%s XP=%d/100" % [
+		lines.append("Player HeelKawnian: ID=%s Profession=%s XP=%d/100" % [
 			str(player.get("pawn_id", "--")),
 			str(player.get("profession", "None")),
 			int(player.get("xp", 0)),
@@ -299,13 +299,7 @@ func _print_settlement_verify_summary(tick: int) -> void:
 
 func _settlement_material_snapshot() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
-	var tree: SceneTree = get_tree()
-	if tree == null:
-		return out
-	var pawns: Array[Pawn] = []
-	for n in tree.get_nodes_in_group("pawns"):
-		if n is Pawn and is_instance_valid(n):
-			pawns.append(n as Pawn)
+	var pawns: Array[HeelKawnian] = PawnAccess.find_pawns()
 	var jobs: Array[Job] = []
 	var open_v: Variant = JobManager.get("_open")
 	if open_v is Array:
@@ -323,7 +317,7 @@ func _settlement_material_snapshot() -> Array[Dictionary]:
 		var wv: Variant = main_node.get("_world")
 		if wv is World:
 			world = wv as World
-	for st_v in SettlementMemory.get_settlements():
+	for st_v in SettlementMemory.get_formal_settlements():
 		if not (st_v is Dictionary):
 			continue
 		var st: Dictionary = st_v as Dictionary

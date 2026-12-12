@@ -20,13 +20,16 @@ signal reroll_requested()
 ## Legacy compatibility signal: retained so Main can connect safely.
 signal zone_filter_cycle_requested()
 
-## Open cosmetic editor for the selected pawn (same PawnData fields as NPCs).
+## Open cosmetic editor for the selected pawn (same HeelKawnianData fields as NPCs).
 signal appearance_edit_requested()
 
 ## Persist colony (F5) / restore last save (F8). Mirrors keyboard shortcuts.
 signal save_requested()
 signal load_requested()
+signal ui_layout_edit_toggled(enabled: bool)
 
+## Emitted when building type is selected.
+signal structure_type_requested(type: String)
 
 # Keep these mode ints in sync with Main.DesignationMode.
 const MODE_NONE: int = 0
@@ -41,6 +44,8 @@ const ACCENT_TIME:  Color = Color8(120, 200, 255)  # cool blue for time cluster
 const ACCENT_SAVE:  Color = Color8(100, 200, 140)  # save (disk)
 const ACCENT_LOAD:  Color = Color8(200, 160, 100)  # load / recall
 const ACCENT_YOU:  Color = Color8(200, 140, 220)
+const ACCENT_BUILD: Color = Color8(220, 180, 100)
+const ACCENT_VIEW:  Color = Color8(160, 200, 220)
 
 const FONT_SIZE_BUTTON: int = 11
 const FONT_SIZE_LABEL:  int = 9
@@ -50,6 +55,8 @@ var _speed_buttons: Array = []        # parallel to GameManager.SPEED_STEPS
 var _pause_button: Button = null
 
 var _active_mode: int = MODE_NONE
+var _view_buttons: Dictionary = {}  # panel_name -> Button
+var _ui_edit_button: Button = null
 
 
 func _ready() -> void:
@@ -91,6 +98,10 @@ func _build_ui() -> void:
 	_build_save_load_cluster(row)
 	row.add_child(_make_separator())
 	_build_appearance_cluster(row)
+	row.add_child(_make_separator())
+	_build_build_cluster(row)
+	row.add_child(_make_separator())
+	_build_view_cluster(row)
 
 	_panel.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	# Defer position so layout settles and we can read the actual minimum size.
@@ -120,6 +131,78 @@ func _build_appearance_cluster(row: HBoxContainer) -> void:
 	var btn := _make_button("Sprite [K]", ACCENT_YOU)
 	btn.pressed.connect(func(): appearance_edit_requested.emit())
 	row.add_child(btn)
+
+
+func _build_build_cluster(row: HBoxContainer) -> void:
+	var label := _make_cluster_label("Build")
+	row.add_child(label)
+	
+	# Mini dropdown or set of buttons for structures
+	# For now, we'll list core ones to keep the bar compact.
+	var items := ["Foundation", "Wall", "Door", "Shelter", "Fire Pit"]
+	for item in items:
+		var btn := _make_button(item, ACCENT_BUILD)
+		btn.pressed.connect(func(): _on_build_item_pressed(item.to_lower().replace(" ", "_")))
+		row.add_child(btn)
+
+
+func _on_build_item_pressed(type: String) -> void:
+	structure_type_requested.emit(type)
+
+
+func _build_view_cluster(row: HBoxContainer) -> void:
+	var label := _make_cluster_label("View")
+	row.add_child(label)
+	_ui_edit_button = _make_button("UI Edit", ACCENT_VIEW)
+	_ui_edit_button.toggle_mode = true
+	_ui_edit_button.set_pressed_no_signal(false)
+	_ui_edit_button.pressed.connect(_on_ui_layout_edit_toggle)
+	row.add_child(_ui_edit_button)
+	# Each button toggles a UI panel. Default state: ColonyHUD on, others off.
+	var panels: Array = [
+		{"name": "ColonyHUD", "label": "Colony", "default_on": true},
+		{"name": "SurvivalHUD", "label": "Survival", "default_on": false},
+		{"name": "ObserverHUD", "label": "Realm", "default_on": false},
+		{"name": "Minimap", "label": "Map", "default_on": true},
+		{"name": "PawnInfoPanel", "label": "Info", "default_on": true},
+	]
+	for p in panels:
+		var btn := _make_button(p["label"], ACCENT_VIEW)
+		btn.toggle_mode = true
+		var panel_name: String = p["name"]
+		var default_on: bool = p["default_on"]
+		btn.set_pressed_no_signal(default_on)
+		btn.pressed.connect(_on_view_toggle.bind(panel_name, btn))
+		_view_buttons[panel_name] = btn
+		row.add_child(btn)
+		# Apply initial state
+		_set_panel_visible(panel_name, default_on)
+
+
+func _on_ui_layout_edit_toggle() -> void:
+	if _ui_edit_button == null:
+		return
+	ui_layout_edit_toggled.emit(_ui_edit_button.is_pressed())
+
+
+func _on_view_toggle(panel_name: String, btn: Button) -> void:
+	_set_panel_visible(panel_name, btn.is_pressed())
+
+
+func _set_panel_visible(panel_name: String, visible: bool) -> void:
+	# Find the panel in the UI_Viewport
+	var ui_viewport = get_tree().get_root().get_node_or_null("Main/UI_Viewport")
+	if ui_viewport == null:
+		return
+	var panel = ui_viewport.get_node_or_null(panel_name)
+	if panel == null:
+		return
+	panel.visible = visible
+	# Also handle PawnInfoPanel which is a CanvasLayer
+	if panel is CanvasLayer:
+		for child in panel.get_children():
+			if child is Control:
+				child.visible = visible
 
 
 func _build_save_load_cluster(row: HBoxContainer) -> void:

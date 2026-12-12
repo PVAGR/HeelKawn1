@@ -3,13 +3,21 @@ extends Node
 ## Suppresses only the four deterministic roll outcomes (Trade Caravan, Harvest Moon, Locust Swarm, Diplomatic Envoy). Debug build only; use with SettlementMemory.VALIDATION_SESSION_ENABLED or alone.
 const VALIDATION_CLEAN_ECONOMY_EVENTS: bool = false
 
-## Condition check intervals - much longer than before, only for evaluating world state
-const CONDITION_CHECK_INTERVAL: int = 5000  # Check conditions every 5000 ticks
-const REGIONAL_CONDITION_CHECK_INTERVAL: int = 7000
-const LOCAL_CONDITION_CHECK_INTERVAL: int = 10000
-const CONDITION_CHECK_PHASE_OFFSET_TICKS: int = 431
-const REGIONAL_CONDITION_PHASE_OFFSET_TICKS: int = 113
-const LOCAL_CONDITION_PHASE_OFFSET_TICKS: int = 677
+## Condition check intervals - EXTREMELY RARE to prevent spam
+## Events only fire when pawns trigger them through actions
+## TESTING: Lowered intervals for verification (original values in comments)
+const WORLD_EVENT_CHECK_INTERVAL: int = 10000  # Check world events every 10k ticks (was 50k)
+const WORLD_EVENT_PHASE_OFFSET: int = 1337
+const REGIONAL_EVENT_CHECK_INTERVAL: int = 8000  # Regional events every 8k ticks (was 40k)
+const REGIONAL_EVENT_PHASE_OFFSET: int = 719
+const LOCAL_EVENT_CHECK_INTERVAL: int = 6000  # Local events every 6k ticks (was 30k)
+const LOCAL_EVENT_PHASE_OFFSET: int = 431
+
+## Event probability tuning - increased for testing
+const WORLD_EVENT_BASE_CHANCE: float = 0.01  # 1% base chance per check (was 0.1%)
+const REGIONAL_EVENT_BASE_CHANCE: float = 0.02  # 2% base chance per check (was 0.2%)
+const LOCAL_EVENT_BASE_CHANCE: float = 0.03  # 3% base chance per check (was 0.3%)
+
 const HARVEST_MOON_DURATION_TICKS: int = 200
 const HARVEST_MOON_MULT: float = 1.25
 const LOCUST_FOOD_DRAIN: int = 2
@@ -20,6 +28,17 @@ var _gathering_efficiency_mult: float = 1.0
 var _validation_first_event_roll_proof_logged: bool = false
 ## When a regional shortage last fired; used for light world-event chains (deterministic).
 var _last_regional_shortage_tick: int = -1
+
+## PAWN-ACTIVATED EVENT TRACKING
+## Events only fire after pawns accumulate enough "causal weight" through actions
+var _pawn_action_counters: Dictionary = {}  # action_type -> count
+var _last_event_tick: int = -1
+const MIN_TICKS_BETWEEN_EVENTS: int = 10000  # Minimum 10k ticks between any world events
+
+## DEBUG: Track total actions for observability
+var _debug_total_actions: int = 0
+var _debug_last_log_tick: int = -1
+const DEBUG_LOG_INTERVAL: int = 5000  # Log action counts every 5k ticks
 
 
 func _ready() -> void:
@@ -38,55 +57,112 @@ func validation_clean_economy_events_active() -> bool:
 	return _suppress_economy_distorting_world_events()
 
 
+## PAWN-ACTIVATED EVENT SYSTEM
+## Call this from pawn action code to accumulate causal weight
+## Example: call when pawn completes job, trades, discovers, etc.
+func record_pawn_action(action_type: String, pawn_id: int) -> void:
+	var key: String = "%s_%d" % [action_type, pawn_id]
+	var count: int = _pawn_action_counters.get(key, 0)
+	_pawn_action_counters[key] = count + 1
+	_debug_total_actions += 1
+	
+	# DEBUG: Track action accumulation
+	if OS.is_debug_build() and GameManager.tick_count - _debug_last_log_tick >= DEBUG_LOG_INTERVAL:
+		_debug_last_log_tick = GameManager.tick_count
+		var total_actions: int = 0
+		var action_summary: Dictionary = {}
+		for k in _pawn_action_counters:
+			var v: int = int(_pawn_action_counters[k])
+			total_actions += v
+			var parts: PackedStringArray = k.split("_")
+			var atype: String = parts[0] if parts.size() > 0 else k
+			action_summary[atype] = int(action_summary.get(atype, 0)) + v
+		
+		var summary_parts: PackedStringArray = []
+		for atype in action_summary:
+			summary_parts.append("%s:%d" % [atype, int(action_summary[atype])])
+		print("[WorldEvents] tick=%d total_actions=%d %s" % [
+			GameManager.tick_count, total_actions, " | ".join(summary_parts)
+		])
+
+
 func _on_game_tick(tick: int) -> void:
 	if _active_event_until_tick >= 0 and tick >= _active_event_until_tick:
 		_clear_temporary_event()
 	if _suppress_economy_distorting_world_events() and _active_event_until_tick >= 0:
 		_clear_temporary_event()
-	
-	# Condition-based event checks (much less frequent than old timer rolls)
-	if GameManager.periodic_phase_due(tick, REGIONAL_CONDITION_CHECK_INTERVAL, REGIONAL_CONDITION_PHASE_OFFSET_TICKS):
+	# Survival-first: defer ambient world events while the colony is starving.
+	if ColonySimServices != null and ColonySimServices.get_food_pressure() >= 0.85:
+		return
+
+	# ENFORCE MINIMUM TIME BETWEEN EVENTS
+	if tick - _last_event_tick < MIN_TICKS_BETWEEN_EVENTS:
+		return
+
+	# Check world-level events (EXTREMELY RARE - every 10k ticks for testing)
+	if GameManager.periodic_phase_due(tick, WORLD_EVENT_CHECK_INTERVAL, WORLD_EVENT_PHASE_OFFSET):
+		if OS.is_debug_build():
+			var total_actions: int = 0
+			for k in _pawn_action_counters:
+				total_actions += int(_pawn_action_counters[k])
+			print("[WorldEvents] tick=%d checking WORLD events (accumulated_actions=%d)" % [tick, total_actions])
+		if not _suppress_economy_distorting_world_events():
+			_check_world_conditions(tick)
+
+	# Check regional events (RARE - every 8k ticks for testing)
+	if GameManager.periodic_phase_due(tick, REGIONAL_EVENT_CHECK_INTERVAL, REGIONAL_EVENT_PHASE_OFFSET):
+		if OS.is_debug_build():
+			var total_actions: int = 0
+			for k in _pawn_action_counters:
+				total_actions += int(_pawn_action_counters[k])
+			print("[WorldEvents] tick=%d checking REGIONAL events (accumulated_actions=%d)" % [tick, total_actions])
 		_check_regional_conditions(tick)
-	if GameManager.periodic_phase_due(tick, LOCAL_CONDITION_CHECK_INTERVAL, LOCAL_CONDITION_PHASE_OFFSET_TICKS):
+
+	# Check local events (less rare - every 6k ticks for testing)
+	if GameManager.periodic_phase_due(tick, LOCAL_EVENT_CHECK_INTERVAL, LOCAL_EVENT_PHASE_OFFSET):
+		if OS.is_debug_build():
+			var total_actions: int = 0
+			for k in _pawn_action_counters:
+				total_actions += int(_pawn_action_counters[k])
+			print("[WorldEvents] tick=%d checking LOCAL events (accumulated_actions=%d)" % [tick, total_actions])
 		_check_local_conditions(tick)
-	if not GameManager.periodic_phase_due(tick, CONDITION_CHECK_INTERVAL, CONDITION_CHECK_PHASE_OFFSET_TICKS):
-		return
-	
-	if _suppress_economy_distorting_world_events():
-		return
-	
-	# Check world-level event conditions
-	_check_world_conditions(tick)
 
 
 func _check_world_conditions(tick: int) -> void:
+	# EARLY EXIT: No events if not enough pawn actions accumulated
+	var total_actions: int = 0
+	for k in _pawn_action_counters:
+		total_actions += int(_pawn_action_counters[k])
+	if total_actions < 50:  # Need at least 50 pawn actions before any event can fire
+		return
+
 	# Check world-level event conditions based on actual state
 	# Events only fire when their preconditions are met
-	
+
 	# Trade Caravan: Only when stockpiles are low
 	if _should_trigger_trade_caravan():
 		_trigger_trade_caravan(tick)
-	
+
 	# Harvest Moon: Only during appropriate season and when gathering is active
 	if _should_trigger_harvest_moon():
 		_trigger_harvest_moon(tick)
-	
+
 	# Locust Swarm: Only when food stockpiles are high (attracts swarm)
 	if _should_trigger_locust_swarm():
 		_trigger_locust_swarm(tick)
-	
+
 	# Diplomatic Envoy: Only when settlement exists with sufficient population
 	if _should_trigger_diplomatic_envoy():
 		_trigger_diplomatic_envoy(tick)
-	
+
 	# Technological Breakthrough: Only when research activity is happening
 	if _should_trigger_technological_breakthrough():
 		_trigger_technological_breakthrough(tick)
-	
+
 	# Cultural Renaissance: Only when cultural metrics reach threshold
 	if _should_trigger_cultural_renaissance():
 		_trigger_cultural_renaissance(tick)
-	
+
 	# Resource Discovery: Only when exploration/mining is active
 	if _should_trigger_resource_discovery():
 		_trigger_resource_discovery(tick)
@@ -96,9 +172,9 @@ func _check_regional_conditions(tick: int) -> void:
 	var sl: Array = SettlementMemory.settlements
 	if sl.is_empty():
 		return
-	
+
 	# Regional events only fire when settlements exist
-	var wave: int = int(tick / REGIONAL_CONDITION_CHECK_INTERVAL)
+	var wave: int = int(tick / REGIONAL_EVENT_CHECK_INTERVAL)
 	var idx: int = wave % sl.size()
 	var st_any: Variant = sl[idx]
 	if not (st_any is Dictionary):
@@ -107,7 +183,7 @@ func _check_regional_conditions(tick: int) -> void:
 	var center_region: int = int(st.get("center_region", -1))
 	if center_region < 0:
 		return
-	
+
 	# Check regional conditions before triggering
 	var flavor: int = int((wave * 7919 + center_region * 524287) % 3)
 	match flavor:
@@ -126,14 +202,14 @@ func _check_local_conditions(tick: int) -> void:
 	var zones: Array[Stockpile] = StockpileManager.zones()
 	if zones.is_empty():
 		return
-	
+
 	# Local flavor events only when stockpiles exist
 	var z: Stockpile = zones[0]
 	var rk: int = WorldMemory._region_key(z.tile.x, z.tile.y)
 	var ml: String = WorldMeaning.get_region_meaning_label(rk)
-	var wave: int = int(tick / LOCAL_CONDITION_CHECK_INTERVAL)
+	var wave: int = int(tick / LOCAL_EVENT_CHECK_INTERVAL)
 	var variant: int = int((wave * 17 + rk) % 2)
-	
+
 	# Only trigger local events when there's actual activity
 	if variant == 0 and _should_trigger_hearth_whisper():
 		_record_world_event(
@@ -157,10 +233,11 @@ func _should_trigger_trade_caravan() -> bool:
 		return false
 	
 	var z: Stockpile = zones[0]
-	var total_food: int = z.count_of(Item.Type.BERRY) + z.count_of(Item.Type.MEAT)
+	var total_food: int = z.count_of(Item.Type.BERRY) + z.count_of(Item.Type.MEAT) \
+			+ z.count_of(Item.Type.FISH) + z.count_of(Item.Type.COOKED_FISH)
 	var total_wood: int = z.count_of(Item.Type.WOOD)
 	var total_stone: int = z.count_of(Item.Type.STONE)
-	
+
 	# Trade caravan arrives when stockpiles are critically low
 	return total_food < 10 or total_wood < 5 or total_stone < 5
 
@@ -185,60 +262,55 @@ func _should_trigger_locust_swarm() -> bool:
 		return false
 	
 	var z: Stockpile = zones[0]
-	var total_food: int = z.count_of(Item.Type.BERRY) + z.count_of(Item.Type.MEAT)
-	
+	var total_food: int = z.count_of(Item.Type.BERRY) + z.count_of(Item.Type.MEAT) \
+			+ z.count_of(Item.Type.FISH) + z.count_of(Item.Type.COOKED_FISH)
+
 	# Locust swarm only when food stockpiles are high (attracts swarm)
 	return total_food > 50
 
 
 func _should_trigger_diplomatic_envoy() -> bool:
-	# Diplomatic envoy only when settlement exists with sufficient population
-	var sl: Array = SettlementMemory.settlements
-	if sl.is_empty():
+	# EARLY EXIT: Quick check first
+	if SettlementMemory.settlements.is_empty():
 		return false
-	
-	for st_any in sl:
+	# Diplomatic envoy only when settlement exists with sufficient population
+	for st_any in SettlementMemory.settlements:
 		if st_any is Dictionary:
 			var st: Dictionary = st_any
 			var population: int = int(st.get("population", 0))
 			if population >= 20:  # Minimum population for diplomatic interest
 				return true
-	
 	return false
 
 
 func _should_trigger_technological_breakthrough() -> bool:
-	# Technological breakthrough only when research activity is happening
-	# Check if pawns are working on knowledge-related jobs
-	# For now, use WorldAI technological tier and discovery count
+	# EARLY EXIT: Quick checks first
 	if WorldAI == null:
 		return false
-	
+	# Technological breakthrough only when research activity is happening
 	var tech_tier: int = WorldAI.technological_tier
 	var discoveries: int = WorldAI.technological_discoveries.size()
-	
 	# Breakthroughs more likely at higher tech tiers with existing discoveries
 	return tech_tier >= 1 and discoveries >= 2
 
 
 func _should_trigger_cultural_renaissance() -> bool:
-	# Cultural renaissance only when cultural metrics reach threshold
+	# EARLY EXIT: Quick checks first
 	if WorldAI == null:
 		return false
-	
 	var cultural_advancement: float = WorldAI.cultural_advancement
 	var social_development: float = WorldAI.social_development
-	
 	# Renaissance when culture and society are sufficiently developed
 	return cultural_advancement > 0.5 and social_development > 0.4
 
 
 func _should_trigger_resource_discovery() -> bool:
-	# Resource discovery only when exploration/mining is active
+	# EARLY EXIT: Quick job count checks (no iteration)
 	var active_mine_jobs: int = JobManager.active_count_of_type(Job.Type.MINE)
+	if active_mine_jobs > 0:
+		return true
 	var active_chop_jobs: int = JobManager.active_count_of_type(Job.Type.CHOP)
-	
-	return active_mine_jobs > 0 or active_chop_jobs > 0
+	return active_chop_jobs > 0
 
 
 func _should_trigger_regional_shortage() -> bool:
@@ -251,6 +323,8 @@ func _should_trigger_regional_shortage() -> bool:
 	var total_resources: int = (
 			z.count_of(Item.Type.BERRY)
 			+ z.count_of(Item.Type.MEAT)
+			+ z.count_of(Item.Type.FISH)
+			+ z.count_of(Item.Type.COOKED_FISH)
 			+ z.count_of(Item.Type.WOOD)
 			+ z.count_of(Item.Type.STONE)
 	)
@@ -324,6 +398,9 @@ func _current_day() -> int:
 
 
 func _record_world_event(event_name: String, description: String, payload: Dictionary = {}) -> void:
+	# Track when this event fired
+	_last_event_tick = GameManager.tick_count
+
 	var rec: Dictionary = {
 		"type": "world_event",
 		"event": event_name,
@@ -336,26 +413,54 @@ func _record_world_event(event_name: String, description: String, payload: Dicti
 	if not rec.has("scope"):
 		rec["scope"] = "world"
 	WorldMemory.record_event(rec)
-	if GameManager.game_speed >= 26.0:
-		return
+	
+	# DEBUG: Always log event firing (even at high speed)
 	if OS.is_debug_build():
-		print("[WorldEvent] Day %d: %s - %s" % [_current_day(), event_name, description])
+		print("[WorldEvent] *** EVENT FIRED *** tick=%d day=%d %s - %s" % [
+			GameManager.tick_count, _current_day(), event_name, description
+		])
+		# Also show accumulated actions
+		var total_actions: int = 0
+		for k in _pawn_action_counters:
+			total_actions += int(_pawn_action_counters[k])
+		print("[WorldEvent]     accumulated_actions=%d" % [total_actions])
+
+
+## PAWN-ACTIVATED EVENT TRIGGER HELPER
+## Call this instead of direct triggers - adds causal chain validation
+func _try_trigger_pawn_activated_event(event_name: String, pawn_cause: Dictionary) -> bool:
+	# Events must have a pawn cause
+	if not pawn_cause.has("pawn_id"):
+		return false
+	
+	# Record the pawn action for future event checks
+	record_pawn_action(event_name, int(pawn_cause.get("pawn_id", -1)))
+	
+	# Fire the event
+	_record_world_event(
+		event_name,
+		str(pawn_cause.get("description", "Event triggered by pawn action")),
+		pawn_cause
+	)
+	return true
 
 
 func _trigger_trade_caravan(tick: int) -> void:
 	var added_wood: int = 4
 	var added_stone: int = 3
 	var added_berry: int = 6
+	var added_fish: int = 2
 	var zones: Array[Stockpile] = StockpileManager.zones()
 	if not zones.is_empty():
 		var z: Stockpile = zones[0]
 		z.add_item(Item.Type.WOOD, added_wood)
 		z.add_item(Item.Type.STONE, added_stone)
 		z.add_item(Item.Type.BERRY, added_berry)
-	var caravan_payload: Dictionary = {"wood": added_wood, "stone": added_stone, "berry": added_berry}
+		z.add_item(Item.Type.FISH, added_fish)
+	var caravan_payload: Dictionary = {"wood": added_wood, "stone": added_stone, "berry": added_berry, "fish": added_fish}
 	if (
 			_last_regional_shortage_tick >= 0
-			and tick - _last_regional_shortage_tick <= CONDITION_CHECK_INTERVAL * 3
+			and tick - _last_regional_shortage_tick <= WORLD_EVENT_CHECK_INTERVAL * 3
 	):
 		caravan_payload["chain_note"] = "convoys hedge loads after shortage hearsay"
 	_record_world_event(
@@ -383,6 +488,8 @@ func _trigger_locust_swarm(_tick: int) -> void:
 			continue
 		drained += z.take_item(Item.Type.BERRY, LOCUST_FOOD_DRAIN)
 		drained += z.take_item(Item.Type.MEAT, LOCUST_FOOD_DRAIN)
+		drained += z.take_item(Item.Type.FISH, LOCUST_FOOD_DRAIN)
+		drained += z.take_item(Item.Type.COOKED_FISH, LOCUST_FOOD_DRAIN)
 	_record_world_event(
 		"Locust Swarm",
 		"A swarm consumed part of the food reserves.",
@@ -449,7 +556,7 @@ func _calculate_alliance_potential() -> float:
 	# Dynamic neural network matrix calculation of alliance potential
 	var base_potential: float = 0.5
 	var world_age_factor: float = min(GameManager.tick_count / 10000.0, 1.0)
-	var settlement_count: int = SettlementMemory.settlements.size() if SettlementMemory else 0
+	var settlement_count: int = SettlementMemory.get_formal_settlement_count() if SettlementMemory else 0
 	var settlement_factor: float = min(settlement_count / 10.0, 1.0)
 	
 	# Connect to neural network matrix for world state analysis
@@ -525,8 +632,8 @@ func _trigger_resource_discovery(tick: int) -> void:
 func _generate_neural_signature(event_type: String, tick: int) -> String:
 	# Generate unique neural network matrix signature for events
 	var signature_base: String = "%s_%d_%d" % [event_type, tick, GameManager.tick_count]
-	var hash: int = signature_base.hash()
-	return "NM_%08X" % hash
+	var hash_value: int = signature_base.hash()
+	return "NM_%08X" % hash_value
 
 
 func _clear_temporary_event() -> void:

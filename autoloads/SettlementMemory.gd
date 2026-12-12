@@ -1,4 +1,6 @@
 extends Node
+## Emitted when a new settlement is created during recompute.
+signal settlement_founded(settlement_id: int, tile: Vector2i, culture_name: String)
 ## v1: Settlement identity — 4-adjacent clusters of scarred, historically
 ## active regions. Derived only; read WorldMeaning, WorldPersistence, CulturalMemory.
 ## Does not keep references to [World] ([recompute] takes it for API symmetry with peers).
@@ -14,10 +16,10 @@ extends Node
 const HARD_COLLAPSE_TICKS: int = 30000
 const REVIVABLE_SCAR_MAX: int = 2  # Matches REVIVAL_CONSTRAINTS hard gate: scar level < 3
 const REVIVABLE_REPUTATION_MIN: int = -1
-const PEACE_TICKS_PER_BRANCH: Dictionary = {
-	SettlementPlanner.CULTURE_OPEN: 18000,    # More permissive peace requirement
-	SettlementPlanner.CULTURE_CAUTIOUS: 30000,  # Standard peace requirement
-	SettlementPlanner.CULTURE_DEFENSIVE: 42000,  # Stricter peace requirement
+static var PEACE_TICKS_PER_BRANCH: Dictionary = {
+	0: 18000,    # CULTURE_OPEN — More permissive peace requirement
+	1: 30000,    # CULTURE_CAUTIOUS — Standard peace requirement
+	2: 42000,    # CULTURE_DEFENSIVE — Stricter peace requirement
 }
 const REVIVAL_SCORE_RECOVERING_MIN: int = 35  # Minimum score to enter recovering state
 const REVIVAL_SCORE_REVIVABLE_MIN: int = 70   # Minimum score to become revivable
@@ -52,6 +54,19 @@ const SPECIALIZATION_EXIT_THRESHOLD: float = 0.22
 const SPECIALIZATION_MIN_MARGIN: float = 0.12
 const SPECIALIZATION_ENTER_STABILITY_TICKS: int = 2000
 const SPECIALIZATION_EXIT_STABILITY_TICKS: int = 2500
+const MIN_GUILD_SIZE_FOR_SETTLEMENT: int = 6
+const GUILD_CLUSTER_RADIUS_TILES: int = 48
+const GUILD_STABILITY_TICKS: int = 600
+## After guild stability, allow formal founding without a hearth briefly (proto camp bootstrap).
+const FORMAL_WARMTH_GRACE_TICKS: int = 600
+## Map polity: population delta before a territorial-growth chronicle fires.
+const POLITY_BORDER_GROWTH_POP_DELTA: int = 3
+## Approximate in-game "winter" length for founding chronicles (day = tick/600).
+const TICKS_PER_WINTER: int = 18000
+## Deferred merge stub: formal settlements within this tile distance may merge (same house).
+const POLITY_MERGE_DISTANCE_TILES: int = 48
+## Same-house formal neighbors must stay merge-eligible this long before union.
+const POLITY_MERGE_STUB_TICKS: int = 900
 const INTENT_GROW: String = "GROW"
 const INTENT_HOARD: String = "HOARD"
 const INTENT_DEFEND: String = "DEFEND"
@@ -74,6 +89,8 @@ var _governance_form_by_center: Dictionary = {}
 var settlements: Array = []
 ## center_region -> hysteresis for settlement [state] material truth (survives settlement dict rebuilds).
 var _settlement_state_truth_hysteresis: Dictionary = {}
+## center_region -> last festival milestone already celebrated.
+var _festival_milestone_by_center: Dictionary = {}
 ## Align with [Main.REBIRTH_CHECK_INTERVAL_TICKS]: one hysteresis step per recompute pass.
 const STATE_TRUTH_HYSTERESIS_INTERVAL_TICKS: int = 2000
 ## Require this many ticks at the same raw target before committing (anti-flicker).
@@ -103,8 +120,26 @@ var _governance_snapshot: Dictionary = {}
 var _war_command_announced: Dictionary = {}
 ## center_region -> whether battle spawn bridge fired for current war state.
 var _war_battle_spawned: Dictionary = {}
+## center_region -> guild stability cache for formal settlement founding.
+var _guild_foundation_state: Dictionary = {}
 var _validation_smoketest_autoload_printed: bool = false
 var _validation_smoketest_main_printed: bool = false
+## center_region -> last region count (territorial growth chronicles).
+var _polity_last_region_count: Dictionary = {}
+## pair_key -> tick when merge_eligible_stub first became true for both.
+var _polity_merge_stub_since: Dictionary = {}
+## center_region -> formal founding chronicle already written.
+var _polity_formal_announced: Dictionary = {}
+## Historical founding registry: center_region -> {founding_tick,
+## founding_reason, last_seen_tick, empty_streak, active}. FOUNDING IS A
+## HISTORICAL FACT: once a proto formalizes, its identity survives recompute
+## re-sorts, member movement, and single failed gate evaluations. It ends only
+## via explicit causal transition (sustained emptiness, collapse, merge).
+## Consecutive empty recomputes before an inhabited formal identity ends.
+const FORMAL_EMPTY_END_STREAK: int = 3
+var _historical_formal: Dictionary = {}
+## Centers seen as protos (for proto_created / proto_faded lifecycle events).
+var _seen_proto_centers: Dictionary = {}
 
 ## Phase 8 HUD overlay: bundle lines for proof observability ([Main] listens in debug builds).
 signal phase8_proof_bundle_emitted(bundle_line: String)
@@ -163,7 +198,7 @@ func print_resource_truth_capture(preferred_center: int, source: String) -> void
 	var rt: Dictionary = rt_v as Dictionary if rt_v is Dictionary else {}
 	print(
 			(
-					"[RESOURCE_TRUTH] %s tick=%d center_region=%d stock_food=%d stock_wood=%d "
+                    "[RESOURCE_TRUTH] %s tick=%d center_region=%d stock_food=%d stock_wood=%d "
 					+ "stock_stone=%d stock_ore_proxy=%d total_units=%d"
 			)
 			% [
@@ -177,6 +212,82 @@ func print_resource_truth_capture(preferred_center: int, source: String) -> void
 				int(rt.get("total_stock_units", 0)),
 			]
 	)
+
+
+## Populate resource_truth on a settlement dict from StockpileManager.
+## Called after settlement recomputation so the audit reads real stockpile data.
+func _capture_resource_truth(st: Dictionary) -> void:
+	var food: int = 0
+	var wood: int = 0
+	var stone: int = 0
+	var ore_proxy: int = 0
+	var total: int = 0
+	var source_label: String = "stockpile_manager_snapshot"
+	if StockpileManager != null:
+		# Count stockpiles whose center tile falls within this settlement's regions
+		var regions_dict: Dictionary = {}
+		var regs_variant: Variant = st.get("regions", null)
+		if regs_variant is PackedInt32Array:
+			for rk in (regs_variant as PackedInt32Array):
+				regions_dict[int(rk)] = true
+		var has_local: bool = false
+		if not regions_dict.is_empty():
+			for z in StockpileManager.zones():
+				if z == null or not is_instance_valid(z):
+					continue
+				var zt: Vector2i = z.tile
+				var rk_z: int = WorldMemory._region_key(zt.x, zt.y)
+				if not regions_dict.has(rk_z):
+					continue
+				has_local = true
+				for t in z.inventory:
+					var q: int = int(z.inventory[t])
+					if Item.is_food(t):
+						food += q
+					elif t == Item.Type.WOOD:
+						wood += q
+					elif t == Item.Type.STONE:
+						stone += q
+			if has_local:
+				ore_proxy = 0
+				for z in StockpileManager.zones():
+					if z == null or not is_instance_valid(z):
+						continue
+					var zt2: Vector2i = z.tile
+					var rk_z2: int = WorldMemory._region_key(zt2.x, zt2.y)
+					if regions_dict.has(rk_z2):
+						ore_proxy += z.count_of(Item.Type.FLINT) if Item != null else 0
+				source_label = "local_stockpile_snapshot"
+		if not has_local:
+			source_label = "no_local_stockpile"
+		total = food + wood + stone + ore_proxy
+	st["resource_truth"] = {
+		"stock_food": food,
+		"stock_wood": wood,
+		"stock_stone": stone,
+		"stock_ore_proxy": ore_proxy,
+		"total_stock_units": total,
+		"snapshot_tick": GameManager.tick_count if GameManager != null else -1,
+		"center_region": int(st.get("center_region", -1)),
+	}
+	# Derive resource_balance labels from the truth
+	st["resource_balance"] = {
+		"food_balance": _balance_bucket_food(food),
+		"wood_balance": _balance_bucket_material(wood),
+		"stone_balance": _balance_bucket_material(stone),
+		"ore_proxy_balance": _balance_bucket_material(ore_proxy),
+		"snapshot_tick": GameManager.tick_count if GameManager != null else -1,
+		"center_region": int(st.get("center_region", -1)),
+		"source": source_label,
+	}
+
+
+## Refresh resource_truth for all settlements (called periodically from tick loop).
+## This ensures settlements know their actual stockpile state without a full recompute.
+func refresh_resource_truth() -> void:
+	for st in settlements:
+		if st is Dictionary:
+			_capture_resource_truth(st as Dictionary)
 
 
 func _balance_bucket_food(units: int) -> String:
@@ -261,7 +372,7 @@ func _print_validation_smoketest(source: String) -> void:
 	if dbg:
 		print(
 				(
-						"[VALIDATION_SMOKETEST] marker=%s source=%s debug_build=%s VALIDATION_SESSION_ENABLED_const=%s "
+                        "[VALIDATION_SMOKETEST] marker=%s source=%s debug_build=%s VALIDATION_SESSION_ENABLED_const=%s "
 						+ "clean_economy_armed=%s settlement_truth_verify_armed=%s specialization_log_armed=%s"
 				)
 				% [
@@ -280,72 +391,106 @@ func print_validation_smoketest_from_main() -> void:
 	_print_validation_smoketest("Main.gd")
 
 
-func recompute(_world: World) -> void:
+func recompute(_world: World, budget_usec: int = -1) -> void:
 	settlements.clear()
 	_region_state.clear()
 	_region_center.clear()
 	_war_command_announced.clear()
 	_war_battle_spawned.clear()
-	var living_pawns: Array[Pawn] = _living_pawns()
+	var _recomp_start: int = Time.get_ticks_usec()
+	var living_pawns: Array[HeelKawnian] = _living_pawns()
 	var active_jobs: Array[Job] = _active_jobs_snapshot()
+	
+	# Settlements form from community, not just infrastructure.
+	# A region is eligible for settlement if it has:
+	# - Deaths AND scar (scarred regions are settled)
+	# - Buildings constructed (HeelKawnians actively building homes)
+	# - 3+ pawns living there (community presence — they chose to be here)
+	# Pawn presence alone IS a valid reason — people gathering together
+	# IS the beginning of a settlement. The stockpile follows.
+	var pawn_per_region: Dictionary = {}
+	for p in living_pawns:
+		if p == null or not is_instance_valid(p):
+			continue
+		var p_data = p.data if "data" in p else null
+		if p_data == null:
+			continue
+		var rx: int = int(p_data.tile_pos.x) >> 4
+		var ry: int = int(p_data.tile_pos.y) >> 4
+		var rk_p: int = (rx & 0xFFFF) | ((ry & 0xFFFF) << 16)
+		if not pawn_per_region.has(rk_p):
+			pawn_per_region[rk_p] = 0
+		pawn_per_region[rk_p] = int(pawn_per_region[rk_p]) + 1
 	var eligible: Array[int] = []
 	for rk_any in WorldMeaning.meaning_by_region.keys():
 		var rk: int = int(rk_any)
 		var m: Dictionary = WorldMeaning.get_region_meaning(rk)
-		if int(m.get("total_deaths", 0)) == 0:
-			continue
-		if int(WorldPersistence.get_region_persistence(rk).get("scar_level", 0)) < 1:
-			continue
-		eligible.append(rk)
+		var has_deaths: bool = int(m.get("total_deaths", 0)) > 0
+		var has_buildings: bool = int(m.get("buildings_constructed", 0)) > 0
+		var has_scar: bool = int(WorldPersistence.get_region_persistence(rk).get("scar_level", 0)) >= 1
+		var has_community: bool = pawn_per_region.has(rk) and int(pawn_per_region[rk]) >= 2
+		if has_deaths and has_scar:
+			eligible.append(rk)
+		elif has_buildings:
+			eligible.append(rk)
+		elif has_community:
+			eligible.append(rk)
+	# Also check pawn-only regions not in WorldMeaning yet.
+	# A cluster of 3+ pawns in a region IS a community, even if
+	# WorldMeaning hasn't recorded anything there yet.
+	var eligible_set: Dictionary = {}
+	for e in eligible:
+		eligible_set[int(e)] = true
+	for rk_p in pawn_per_region.keys():
+		var rk_int: int = int(rk_p)
+		if not eligible_set.has(rk_int) and int(pawn_per_region[rk_int]) >= 2:
+			eligible.append(rk_int)
+			eligible_set[rk_int] = true
+
 	eligible.sort()
 	if eligible.is_empty():
-		var bootstrap_cluster: Array = _bootstrap_presettlement_cluster(living_pawns)
-		if bootstrap_cluster.is_empty():
-			return
-		var st0: Dictionary = _build_settlement_from_regions(bootstrap_cluster)
-		var base_state0: String = str(st0.get("state", "recovering"))
-		var raw_state0: String = _material_activity_state_override(
-				st0, _world, living_pawns, active_jobs, base_state0
+		# No communities yet — HeelKawnians are still exploring and finding each other.
+		return
+	
+	# Process eligible regions into settlements
+	var in_eligible: Dictionary = {}
+	for e in eligible:
+		in_eligible[int(e)] = true
+	var visited: Dictionary = {}
+	for seed_value in eligible:
+		if visited.has(seed_value):
+			continue
+		var cluster: Array[int] = _bfs_cluster(seed_value, in_eligible, visited)
+		cluster.sort()
+		var st: Dictionary = _build_settlement_from_regions(cluster)
+		var base_state: String = str(st.get("state", "recovering"))
+		var raw_state: String = _material_activity_state_override(
+				st, _world, living_pawns, active_jobs, base_state
 		)
-		var center_id0: int = int(st0.get("center_region", -1))
-		st0["state"] = _apply_settlement_state_truth_hysteresis(center_id0, raw_state0, base_state0, st0)
-		settlements.append(st0)
-		var st_name0: String = str(st0.get("state", ""))
-		var ckr0: int = int(st0.get("center_region", -1))
-		var preg0: Variant = st0.get("regions", null)
-		if preg0 is PackedInt32Array:
-			var pa0: PackedInt32Array = preg0 as PackedInt32Array
-			for i in range(pa0.size()):
-				var rk0: int = int(pa0[i])
-				_region_state[rk0] = st_name0
-				_region_center[rk0] = ckr0
-	elif not eligible.is_empty():
-		var in_eligible: Dictionary = {}
-		for e in eligible:
-			in_eligible[int(e)] = true
-		var visited: Dictionary = {}
-		for seed_value in eligible:
-			if visited.has(seed_value):
-				continue
-			var cluster: Array[int] = _bfs_cluster(seed_value, in_eligible, visited)
-			cluster.sort()
-			var st: Dictionary = _build_settlement_from_regions(cluster)
-			var base_state: String = str(st.get("state", "recovering"))
-			var raw_state: String = _material_activity_state_override(
-					st, _world, living_pawns, active_jobs, base_state
-			)
-			var center_id: int = int(st.get("center_region", -1))
-			st["state"] = _apply_settlement_state_truth_hysteresis(center_id, raw_state, base_state, st)
-			settlements.append(st)
-			var st_name: String = str(st.get("state", ""))
-			var ckr: int = int(st.get("center_region", -1))
-			var preg: Variant = st.get("regions", null)
-			if preg is PackedInt32Array:
-				var pa: PackedInt32Array = preg as PackedInt32Array
-				for i in range(pa.size()):
-					var rk2: int = int(pa[i])
-					_region_state[rk2] = st_name
-					_region_center[rk2] = ckr
+		var center_id: int = int(st.get("center_region", -1))
+		st["state"] = _apply_settlement_state_truth_hysteresis(center_id, raw_state, base_state, st)
+		# OPTIMIZATION: Force new settlements active for better early game
+		st = _force_settlement_active_on_founding(st)
+		_apply_diaspora_founding(st, center_id)
+		_capture_resource_truth(st)
+		settlements.append(st)
+		var st_id: int = int(st.get("id", -1))
+		var st_center: Vector2i = Vector2i(int(st.get("center_x", 0)), int(st.get("center_y", 0)))
+		var st_culture: String = str(st.get("culture_name", ""))
+		settlement_founded.emit(st_id, st_center, st_culture)
+		if DiscoveryGate != null:
+			DiscoveryGate.unlock("first_settlement")
+		# DEAD BRAIN REVIVED: Auto-appoint governor for new settlements
+		_appoint_initial_governor(st)
+		var st_name: String = str(st.get("state", ""))
+		var ckr: int = int(st.get("center_region", -1))
+		var preg: Variant = st.get("regions", null)
+		if preg is PackedInt32Array:
+			var pa: PackedInt32Array = preg as PackedInt32Array
+			for i in range(pa.size()):
+				var rk2: int = int(pa[i])
+				_region_state[rk2] = st_name
+				_region_center[rk2] = ckr
 	settlements.sort_custom(func(a, b) -> bool:
 		var ap: Variant = (a as Dictionary).get("regions", null)
 		var bp: Variant = (b as Dictionary).get("regions", null)
@@ -357,11 +502,597 @@ func recompute(_world: World) -> void:
 			return false
 		return pa[0] < pb[0]
 	)
+	# CORRECTNESS: the formalization gate must run on EVERY recompute regardless
+	# of budget. The budget early-return below existed to skip secondary work at
+	# high speeds, but it used to sit ABOVE the gate, so at 200x the gate never
+	# evaluated: every proto kept guild_candidate_reason="not_evaluated", formal
+	# settlements were re-cleared on each rebuild, and nothing ever formalized.
+	_apply_guild_settlement_gate(_world)
+	# Proto lifecycle + merging run on EVERY recompute like the gate (bounded
+	# O(S) work with cached indexes): at 200x the budget return below would
+	# otherwise skip them forever and empty protos would pile up without bound.
+	_fade_empty_protos()
+	merge_small_settlements()
+	_track_seen_proto_centers()
+	_repair_dangling_memberships()
+	if budget_usec >= 0 and Time.get_ticks_usec() - _recomp_start >= budget_usec:
+		return
 	_prune_settlement_state_truth_hysteresis()
 	_update_governance_state()
 	_apply_persisted_governance_forms()
+	_compute_dominant_clans()
+	count_pawns_per_settlement()
+	_resolve_settlement_names()
+	_apply_polity_identity()
+	_chronicle_polity_events()
+	_evaluate_polity_merge_stubs()
+	_process_polity_house_merges(GameManager.tick_count if GameManager != null else 0)
+	_seed_emergent_community_laws(GameManager.tick_count if GameManager != null else 0)
 	_settlement_truth_verify_post_recompute_pass()
 
+
+## Resolve settlement names: active settlements with buildings earn a proper name
+## from SettlementIdentity. Unnamed settlements show "Unnamed" until they've
+## been lived in long enough to deserve a name.
+func _resolve_settlement_names() -> void:
+	for i in range(settlements.size()):
+		if not (settlements[i] is Dictionary):
+			continue
+		var st: Dictionary = settlements[i] as Dictionary
+		if bool(st.get("name_resolved", false)):
+			continue
+		var existing_name: String = str(st.get("name", ""))
+		if not existing_name.is_empty():
+			st["name_resolved"] = true
+			continue
+		var state: String = str(st.get("state", ""))
+		# Only active/recovering settlements can earn a name
+		if state != "active" and state != "recovering":
+			continue
+		# Must have at least some buildings or population to deserve a name
+		var pop: int = int(st.get("population", 0))
+		if pop < 1:
+			continue
+		# Generate a settlement name using NameGenerator if available
+		var name: String = ""
+		if NameGenerator != null:
+			name = NameGenerator.generate_settlement_name(int(st.get("center_region", 0)))
+		if name.is_empty():
+			# Fallback: region-based name
+			var crk: int = int(st.get("center_region", 0))
+			var rx: int = crk & 0xFFFF
+			var ry: int = (crk >> 16) & 0xFFFF
+			name = "Settlement %d-%d" % [rx, ry]
+		st["name"] = name
+		st["name_resolved"] = true
+		settlements[i] = st
+
+
+## Count living pawns in each settlement's regions and write the "population" field.
+## This is needed for name resolution and resource truth.
+func count_pawns_per_settlement() -> void:
+	var living: Array[HeelKawnian] = _living_pawns()
+	# Rebuild the cached region -> settlement index map
+	_rebuild_region_to_settlement_idx()
+	# Reset population counts
+	for i in range(settlements.size()):
+		if settlements[i] is Dictionary:
+			(settlements[i] as Dictionary)["population"] = 0
+	# Count pawns per settlement
+	for p in living:
+		if p == null or not is_instance_valid(p) or p.data == null:
+			continue
+		var rk_p: int = WorldMemory._region_key(p.data.tile_pos.x, p.data.tile_pos.y)
+		if _region_to_settlement_idx.has(rk_p):
+			var idx: int = int(_region_to_settlement_idx[rk_p])
+			var st2: Dictionary = settlements[idx] as Dictionary
+			st2["population"] = int(st2.get("population", 0)) + 1
+
+
+func get_formal_settlements() -> Array:
+	var out: Array = []
+	for st_any in settlements:
+		if st_any is Dictionary and bool((st_any as Dictionary).get("is_formal_settlement", false)):
+			var st: Dictionary = (st_any as Dictionary).duplicate(true)
+			_ensure_polity_fields_compat(st)
+			out.append(st)
+	return out
+
+
+func _ensure_polity_fields_compat(st: Dictionary) -> void:
+	if not st.has("polity_display_name") or str(st.get("polity_display_name", "")).is_empty():
+		st["polity_display_name"] = str(st.get("name", ""))
+	var bc_v: Variant = st.get("border_color", null)
+	if bc_v == null or (bc_v is PackedFloat32Array and (bc_v as PackedFloat32Array).is_empty()):
+		var pid: int = int(st.get("polity_id", int(st.get("center_region", -1))))
+		st["border_color"] = border_color_array_for_polity(pid)
+	if not st.has("polity_id"):
+		st["polity_id"] = int(st.get("center_region", -1))
+
+
+func get_proto_sites() -> Array:
+	var out: Array = []
+	for st_any in settlements:
+		if st_any is Dictionary and not bool((st_any as Dictionary).get("is_formal_settlement", false)):
+			out.append((st_any as Dictionary).duplicate(true))
+	return out
+
+
+func get_formal_settlement_count() -> int:
+	return get_formal_settlements().size()
+
+
+func is_formal_settlement_dict(st: Dictionary) -> bool:
+	return bool(st.get("is_formal_settlement", false))
+
+
+func can_found_formal_settlement(candidate_center: Vector2i, candidate_pawns: Array, world: World = null) -> bool:
+	return bool(describe_formal_settlement_gate(candidate_center, candidate_pawns, world).get("allowed", false))
+
+
+func describe_formal_settlement_gate(candidate_center: Vector2i, candidate_pawns: Array, world: World = null) -> Dictionary:
+	var gate: Dictionary = {
+		"allowed": false,
+		"reason": "unknown",
+		"member_count": 0,
+		"path_component": -1,
+		"stability_ticks": 0,
+		"candidate_center": candidate_center,
+	}
+	if candidate_center.x < 0 or candidate_center.y < 0:
+		gate["reason"] = "invalid_center"
+		return gate
+	var effective_world: World = world
+	if effective_world == null:
+		var world_node: Node = get_node_or_null("/root/Main/WorldViewport/World")
+		if world_node is World:
+			effective_world = world_node as World
+	var pathfinder: PathFinder = effective_world.pathfinder if effective_world != null and is_instance_valid(effective_world) else null
+	if pathfinder == null:
+		gate["reason"] = "no_pathfinder"
+		return gate
+	var center_component: int = pathfinder.component_of(candidate_center)
+	if center_component < 0:
+		gate["reason"] = "center_not_walkable"
+		return gate
+	var radius_sq: int = GUILD_CLUSTER_RADIUS_TILES * GUILD_CLUSTER_RADIUS_TILES
+	var qualified_ids: Array = []
+	var qualified_names: Array = []
+	var invalid_reason: String = ""
+	for p_any in candidate_pawns:
+		if not (p_any is HeelKawnian):
+			continue
+		var p: HeelKawnian = p_any as HeelKawnian
+		if p == null or not is_instance_valid(p) or p.data == null:
+			if invalid_reason.is_empty():
+				invalid_reason = "invalid_pawn"
+			continue
+		var pawn_tile: Vector2i = p.data.tile_pos
+		var dx: int = candidate_center.x - pawn_tile.x
+		var dy: int = candidate_center.y - pawn_tile.y
+		if dx * dx + dy * dy > radius_sq:
+			if invalid_reason.is_empty():
+				invalid_reason = "cluster_too_spread"
+			continue
+		if pathfinder.component_of(pawn_tile) != center_component:
+			if invalid_reason.is_empty():
+				invalid_reason = "component_mismatch"
+			continue
+		qualified_ids.append(int(p.data.id))
+		qualified_names.append(str(p.data.display_name))
+	gate["member_count"] = qualified_ids.size()
+	gate["path_component"] = center_component
+	gate["member_ids"] = qualified_ids.duplicate(true)
+	gate["member_names"] = qualified_names.duplicate(true)
+	if not invalid_reason.is_empty():
+		gate["reason"] = invalid_reason
+		return gate
+	if qualified_ids.size() < MIN_GUILD_SIZE_FOR_SETTLEMENT:
+		gate["reason"] = "insufficient_members"
+		return gate
+	var ids_sorted: Array = qualified_ids.duplicate(true)
+	ids_sorted.sort()
+	var signature: String = "%d|%s" % [center_component, str(ids_sorted)]
+	var center_region: int = WorldMemory._region_key(candidate_center.x, candidate_center.y)
+	var key: String = str(center_region)
+	var now: int = GameManager.tick_count if GameManager != null else 0
+	var entry_v: Variant = _guild_foundation_state.get(key, {})
+	var entry: Dictionary = entry_v as Dictionary if entry_v is Dictionary else {}
+	if str(entry.get("signature", "")) != signature:
+		entry = {
+			"signature": signature,
+			"since_tick": now,
+			"founding_tick": int(entry.get("founding_tick", -1)),
+		}
+	var since_tick: int = int(entry.get("since_tick", now))
+	var stable_ticks: int = maxi(0, now - since_tick)
+	gate["stability_ticks"] = stable_ticks
+	if stable_ticks < GUILD_STABILITY_TICKS:
+		entry["signature"] = signature
+		entry["since_tick"] = since_tick
+		entry["last_members"] = qualified_ids.duplicate(true)
+		entry["last_member_names"] = qualified_names.duplicate(true)
+		entry["formal"] = false
+		_guild_foundation_state[key] = entry
+		gate["reason"] = "insufficient_stability"
+		return gate
+	if int(entry.get("founding_tick", -1)) < 0:
+		entry["founding_tick"] = since_tick + GUILD_STABILITY_TICKS
+	var warmth_gate: Dictionary = _formal_settlement_warmth_gate(candidate_center)
+	gate["warmth_met"] = bool(warmth_gate.get("met", false))
+	gate["warmth_reason"] = str(warmth_gate.get("reason", ""))
+	gate["hearths_in_region"] = int(warmth_gate.get("hearths", 0))
+	if not bool(warmth_gate.get("met", false)):
+		var in_grace: bool = stable_ticks < GUILD_STABILITY_TICKS + FORMAL_WARMTH_GRACE_TICKS
+		if not in_grace:
+			entry["signature"] = signature
+			entry["since_tick"] = since_tick
+			entry["last_members"] = qualified_ids.duplicate(true)
+			entry["last_member_names"] = qualified_names.duplicate(true)
+			entry["formal"] = false
+			_guild_foundation_state[key] = entry
+			gate["reason"] = str(warmth_gate.get("reason", "warmth_unsatisfied"))
+			return gate
+		gate["reason"] = "warmth_grace"
+		gate["warmth_reason"] = "warmth_grace"
+	entry["signature"] = signature
+	entry["since_tick"] = since_tick
+	entry["last_members"] = qualified_ids.duplicate(true)
+	entry["last_member_names"] = qualified_names.duplicate(true)
+	entry["formal"] = true
+	_guild_foundation_state[key] = entry
+	gate["allowed"] = true
+	gate["reason"] = "guild_settlement"
+	gate["founding_tick"] = int(entry.get("founding_tick", -1))
+	return gate
+
+
+## Proto camps with real infrastructure can formalize without waiting for a 10-pawn guild cluster.
+func describe_infrastructure_formal_gate(st: Dictionary, center_tile: Vector2i) -> Dictionary:
+	var gate: Dictionary = {
+		"allowed": false,
+		"reason": "infrastructure_incomplete",
+		"member_count": int(st.get("population", 0)),
+		"founding_tick": GameManager.tick_count if GameManager != null else 0,
+	}
+	var indexed: Array[HeelKawnian] = _pawns_in_settlement_indexed(st)
+	var pop: int = maxi(int(st.get("population", 0)), indexed.size())
+	gate["member_count"] = pop
+	if pop < 3:
+		gate["reason"] = "population_too_small"
+		return gate
+	var features: Dictionary = HeelKawnianManager._scan_local_features(center_tile, 14)
+	var beds: int = int(features.get("bed", 0))
+	var hearths: int = int(features.get("hearth", 0))
+	var storage_huts: int = int(features.get("storage_hut", 0))
+	var center_rk: int = int(st.get("center_region", -1))
+	var has_stockpile: bool = _has_local_stockpile(center_rk)
+	var beds_needed: int = 2 if pop >= 6 else 1
+	if beds < beds_needed:
+		gate["reason"] = "needs_beds"
+		return gate
+	if hearths < 1:
+		gate["reason"] = "needs_hearth"
+		return gate
+	if storage_huts < 1 and not has_stockpile:
+		gate["reason"] = "needs_storage"
+		return gate
+	gate["allowed"] = true
+	gate["reason"] = "infrastructure_milestone"
+	gate["hearths_in_region"] = hearths
+	return gate
+
+
+func _has_local_stockpile(center_rk: int) -> bool:
+	if center_rk < 0 or StockpileManager == null:
+		return false
+	# Accept EITHER stable center_region ids (post-fix zones) OR legacy array-index
+	# ids (pre-fix zones): fall back to region-containment so a zone physically
+	# inside this settlement's regions counts even when its stored id uses the
+	# old convention. This is what makes sid=-1 / index-vs-key mismatches
+	# stop blocking infrastructure formalization.
+	var center_tile: Vector2i = SettlementPlanner._center_tile_of_region_key(center_rk)
+	for zone in StockpileManager.zones():
+		if zone == null or not is_instance_valid(zone):
+			continue
+		if int(zone.settlement_id) == center_rk:
+			return true
+		var zt: Vector2i = zone.tile
+		var zrk: int = WorldMemory._region_key(zt.x, zt.y) if WorldMemory != null else -1
+		if zrk >= 0 and get_center_region_for_region(zrk) == center_rk:
+			return true
+		if center_tile.x >= 0 and zone.chebyshev_distance_from(center_tile) <= 16:
+			# Proximity fallback: a stockpile at the camp counts even before
+			# ownership is stamped (bootstrap path creates zones with sid=-1).
+			return true
+	return false
+
+
+func _formal_settlement_warmth_gate(candidate_center: Vector2i) -> Dictionary:
+	var out: Dictionary = {"met": false, "reason": "warmth_unsatisfied", "hearths": 0}
+	if candidate_center.x < 0 or candidate_center.y < 0:
+		out["reason"] = "invalid_center"
+		return out
+	var features: Dictionary = HeelKawnianManager._scan_local_features(candidate_center, 14)
+	var hearths: int = int(features.get("hearth", 0))
+	out["hearths"] = hearths
+	if hearths > 0:
+		out["met"] = true
+		out["reason"] = "hearth_present"
+		return out
+	var center_rk: int = WorldMemory._region_key(candidate_center.x, candidate_center.y)
+	if ColonySimServices != null:
+		var cold_uncovered: int = ColonySimServices.count_cold_uncovered_pawns(center_rk)
+		var warmth_press: float = ColonySimServices.get_warmth_pressure(center_rk)
+		if cold_uncovered <= 0 and warmth_press < 0.12:
+			out["met"] = true
+			out["reason"] = "warmth_satisfied"
+			return out
+	return out
+
+
+## Event-driven lifecycle marker for the creator's next run. Prints ONLY on
+## transitions (founding / retention-regain / ending / proto appear / fade),
+## never per-tick.
+func _lifecycle_emit(event: String, center_rk: int, state: String, members: int, reason: String) -> void:
+	var tick: int = GameManager.tick_count if GameManager != null else -1
+	print("[SETTLEMENT_LIFECYCLE] tick=%d id=%d event=%s state=%s members=%d reason=%s" % [tick, center_rk, event, state, members, reason])
+
+
+## Record a new founding (or re-confirm an active one). First founding also
+## fires the polity_founded chronicle path via the existing announce guard.
+func _register_historical_formal(center_rk: int, reason: String, founding_tick: int) -> void:
+	var tick: int = GameManager.tick_count if GameManager != null else 0
+	var is_new: bool = not bool(_historical_formal.get(center_rk, {}).get("active", false)) and not _historical_formal.has(center_rk)
+	if not _historical_formal.has(center_rk):
+		_historical_formal[center_rk] = {}
+	var e: Dictionary = _historical_formal[center_rk] as Dictionary
+	if int(e.get("founding_tick", -1)) < 0:
+		e["founding_tick"] = founding_tick if founding_tick >= 0 else tick
+		e["founding_reason"] = reason
+	e["active"] = true
+	e["empty_streak"] = 0
+	e["last_seen_tick"] = tick
+	_historical_formal[center_rk] = e
+	if is_new:
+		_lifecycle_emit("formalized", center_rk, "active", -1, reason)
+
+
+## Refresh last-seen on a retained formal (gate failed but identity persists).
+func _touch_historical_formal(center_rk: int) -> void:
+	if not _historical_formal.has(center_rk):
+		return
+	var e: Dictionary = _historical_formal[center_rk] as Dictionary
+	e["last_seen_tick"] = GameManager.tick_count if GameManager != null else 0
+	if int(_historical_formal[center_rk].get("empty_streak", 0)) == 0:
+		e["empty_streak"] = 0
+	_historical_formal[center_rk] = e
+
+
+## End a formal identity through an explicit causal transition only.
+func _end_historical_formal(center_rk: int, reason: String) -> void:
+	if _historical_formal.has(center_rk):
+		(_historical_formal[center_rk] as Dictionary)["active"] = false
+		(_historical_formal[center_rk] as Dictionary)["end_reason"] = reason
+		(_historical_formal[center_rk] as Dictionary)["end_tick"] = GameManager.tick_count if GameManager != null else -1
+	_lifecycle_emit("formal_ended", center_rk, reason, 0, reason)
+
+
+## Count of historically-founded, still-active formal identities (survives gate
+## flicker; the honest "does a formal settlement exist" answer).
+func get_historical_formal_count() -> int:
+	var n: int = 0
+	for k in _historical_formal.keys():
+		if bool((_historical_formal[k] as Dictionary).get("active", false)):
+			n += 1
+	return n
+
+
+## True when this center holds an active historical founding (for membership
+## validation and coherence checks).
+func is_historical_formal_active(center_rk: int) -> bool:
+	return bool(_historical_formal.get(center_rk, {}).get("active", false))
+
+
+func _apply_guild_settlement_gate(world: World) -> void:
+	for i in range(settlements.size()):
+		if not (settlements[i] is Dictionary):
+			continue
+		var st: Dictionary = settlements[i] as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		if center_rk < 0:
+			st["is_formal_settlement"] = false
+			st["settlement_kind"] = "region"
+			settlements[i] = st
+			continue
+		var center_tile: Vector2i = SettlementPlanner._center_tile_of_region_key(center_rk)
+		var guild_pawns: Array = _pawns_in_settlement_indexed(st)
+		if guild_pawns.size() < MIN_GUILD_SIZE_FOR_SETTLEMENT:
+			guild_pawns = _guild_pawns_near_center(center_tile, guild_pawns)
+		var gate: Dictionary = describe_formal_settlement_gate(center_tile, guild_pawns, world)
+		# FIX P5a: If center is unwalkable, scan nearby walkable tiles in the
+		# region as fallback center. The geometric center of a 16x16 region can
+		# land on a solid tile (mountain/water/wall), blocking formalization
+		# even with 20 pawns + hearth. Scan expanding Chebyshev distance.
+		if str(gate.get("reason", "")) == "center_not_walkable" and world != null and is_instance_valid(world):
+			var pf_fallback: PathFinder = world.pathfinder if world.pathfinder != null else null
+			if pf_fallback != null:
+				var rx: int = center_rk & 0xFFFF
+				var ry: int = (center_rk >> 16) & 0xFFFF
+				var region_origin: Vector2i = Vector2i(rx * 16, ry * 16)
+				var fallback_found: bool = false
+				for dist in range(1, 8):
+					for dy in range(-dist, dist + 1):
+						for dx in range(-dist, dist + 1):
+							if absi(dx) != dist and absi(dy) != dist:
+								continue
+							var candidate: Vector2i = region_origin + Vector2i(8 + dx, 8 + dy)
+							if candidate.x < 0 or candidate.y < 0:
+								continue
+							if pf_fallback.component_of(candidate) >= 0:
+								gate = describe_formal_settlement_gate(candidate, guild_pawns, world)
+								center_tile = candidate
+								fallback_found = true
+								break
+						if fallback_found:
+							break
+					if fallback_found:
+						break
+		var allowed: bool = bool(gate.get("allowed", false))
+		if not allowed:
+			var infra_gate: Dictionary = describe_infrastructure_formal_gate(st, center_tile)
+			if bool(infra_gate.get("allowed", false)):
+				allowed = true
+				# FIX P5b: Populate member_ids from living pawns so formal
+				# settlements don't get empty member_pawn_ids when formalized
+				# via the infrastructure gate (which doesn't set member_ids).
+				var infra_member_ids: Array = []
+				for p_any in guild_pawns:
+					if p_any is HeelKawnian and p_any != null and is_instance_valid(p_any) and p_any.data != null:
+						infra_member_ids.append(int(p_any.data.id))
+				if infra_member_ids.is_empty():
+					for p_any in _living_pawns():
+						if p_any is HeelKawnian and p_any != null and is_instance_valid(p_any) and p_any.data != null:
+							var pawn_rk: int = WorldMemory._region_key(p_any.data.tile_pos.x, p_any.data.tile_pos.y)
+							if pawn_rk == center_rk:
+								infra_member_ids.append(int(p_any.data.id))
+				infra_gate["member_ids"] = infra_member_ids
+				infra_gate["member_count"] = maxi(infra_member_ids.size(), int(infra_gate.get("member_count", 0)))
+				gate = infra_gate
+		st["member_pawn_ids"] = _array_to_packed_int32(gate.get("member_ids", []))
+		st["guild_member_count"] = int(gate.get("member_count", 0))
+		st["guild_candidate_center_tile"] = center_tile
+		st["guild_candidate_path_component"] = int(gate.get("path_component", -1))
+		st["guild_candidate_stability_ticks"] = int(gate.get("stability_ticks", 0))
+		st["guild_candidate_reason"] = str(gate.get("reason", "unknown"))
+		# HISTORICAL FOUNDING: the gate decides whether a proto BECOMES formal,
+		# never whether a founded settlement KEEPS its history. is_formal now
+		# derives from the historical registry (retained through ordinary
+		# member movement / one bad gate evaluation) and ends only through an
+		# explicit causal transition (sustained emptiness, collapse, merge).
+		var living_here: int = _pawns_in_settlement_indexed(st).size()
+		var collapsed: bool = is_collapsed_state(str(st.get("state", "")))
+		var was_formal: bool = bool(_historical_formal.get(center_rk, {}).get("active", false))
+		if allowed:
+			_register_historical_formal(center_rk, str(gate.get("reason", "guild_settlement")), int(gate.get("founding_tick", -1)))
+			st["is_formal_settlement"] = true
+		elif was_formal and not collapsed and living_here > 0:
+			_touch_historical_formal(center_rk)
+			st["is_formal_settlement"] = true
+			st["founding_reason"] = str(_historical_formal.get(center_rk, {}).get("founding_reason", "historical_retained"))
+			st["founding_tick"] = int(_historical_formal.get(center_rk, {}).get("founding_tick", -1))
+			_lifecycle_emit("formal_retained", center_rk, str(st.get("state", "")), living_here, str(gate.get("reason", "unknown")))
+		elif was_formal:
+			var end_reason: String = "abandoned_collapsed" if collapsed else "abandoned_empty"
+			if not collapsed and living_here <= 0:
+				var streak: int = int(_historical_formal.get(center_rk, {}).get("empty_streak", 0)) + 1
+				(_historical_formal[center_rk] as Dictionary)["empty_streak"] = streak
+				if streak < FORMAL_EMPTY_END_STREAK:
+					_touch_historical_formal(center_rk)
+					st["is_formal_settlement"] = true
+					st["founding_reason"] = "historical_retained_empty_%d" % streak
+					_lifecycle_emit("formal_retained", center_rk, str(st.get("state", "")), living_here, "empty_streak_%d" % streak)
+				else:
+					_end_historical_formal(center_rk, end_reason)
+					st["is_formal_settlement"] = false
+			else:
+				_end_historical_formal(center_rk, end_reason)
+				st["is_formal_settlement"] = false
+		else:
+			st["is_formal_settlement"] = false
+		# Retained formals keep formal presentation (kind/guild id) from their
+		# historical record — NOT from this pass's failed gate values.
+		var show_formal: bool = bool(st.get("is_formal_settlement", false))
+		if show_formal:
+			st["settlement_kind"] = "formal_settlement"
+			if allowed:
+				st["founding_reason"] = str(gate.get("reason", "guild_settlement"))
+				st["founding_tick"] = int(gate.get("founding_tick", -1))
+			st["guild_id"] = "guild_%d_%d" % [center_rk, int(st.get("founding_tick", -1))]
+			if not _polity_formal_announced.has(center_rk) and WorldMemory != null:
+				var tick_now: int = GameManager.tick_count if GameManager != null else 0
+				var polity_nm: String = str(st.get("polity_display_name", st.get("name", "")))
+				if polity_nm.is_empty():
+					polity_nm = str(st.get("culture_name", "the people"))
+				var region_lbl: String = _region_label_from_key(center_rk)
+				var winters: int = _ticks_to_winters(int(st.get("founding_tick", tick_now)))
+				var narrative: String = "The [b]" + str(polity_nm) + "[/b] confederacy declared itself at " + str(region_lbl) + " after " + str(int(winters)) + " winters of camp-fires and shared bread (" + str(int(gate.get("member_count", 0))) + " souls sworn to the hearth)."
+				WorldMemory.record_event({
+					"type": "polity_founded",
+					"k": WorldMemory.Kind.SETTLEMENT_EVENT,
+					"r": center_rk,
+					"t": tick_now,
+					"center_region": center_rk,
+					"polity_id": int(st.get("polity_id", center_rk)),
+					"polity_name": polity_nm,
+					"reason": str(gate.get("reason", "guild_settlement")),
+					"member_count": int(gate.get("member_count", 0)),
+					"hearths": int(gate.get("hearths_in_region", 0)),
+					"winters": winters,
+					"narrative": narrative,
+				})
+				_polity_formal_announced[center_rk] = true
+				st["polity_formal_registered"] = true
+				if FactionManager != null and FactionManager.has_method("register_faction"):
+					FactionManager.register_faction(center_rk, polity_nm, center_rk)
+				if FactionManager != null and FactionManager.has_method("sync_from_settlements"):
+					FactionManager.sync_from_settlements()
+		else:
+			st["settlement_kind"] = _proto_site_kind_for_settlement(st)
+			st["founding_reason"] = "guild_gate:%s" % str(gate.get("reason", "unknown"))
+			st["founding_tick"] = -1
+			st["guild_id"] = ""
+		# Authoritative identity stamp: stable center_region id + explicit
+		# proto lifecycle. Diagnostics and cross-system refs read THESE fields,
+		# never the array position. Stable across recompute re-sorts by design.
+		st["sid_stable"] = center_rk
+		st["lifecycle"] = "formal" if bool(st.get("is_formal_settlement", false)) else proto_lifecycle_state(st)
+		settlements[i] = st
+
+
+## Supplement region-indexed pawns with anyone in guild cluster radius (playtest clusters spread across region edges).
+func _guild_pawns_near_center(center_tile: Vector2i, indexed: Array) -> Array:
+	var out: Array = indexed.duplicate(true)
+	var seen: Dictionary = {}
+	for p_any in out:
+		if p_any is HeelKawnian and (p_any as HeelKawnian).data != null:
+			seen[int((p_any as HeelKawnian).data.id)] = true
+	var radius_sq: int = GUILD_CLUSTER_RADIUS_TILES * GUILD_CLUSTER_RADIUS_TILES
+	for p_any in PawnAccess.find_alive_pawns():
+		if not (p_any is HeelKawnian):
+			continue
+		var p: HeelKawnian = p_any as HeelKawnian
+		if p == null or not is_instance_valid(p) or p.data == null:
+			continue
+		var pid: int = int(p.data.id)
+		if seen.has(pid):
+			continue
+		var dx: int = center_tile.x - p.data.tile_pos.x
+		var dy: int = center_tile.y - p.data.tile_pos.y
+		if dx * dx + dy * dy > radius_sq:
+			continue
+		seen[pid] = true
+		out.append(p)
+	return out
+
+
+func _proto_site_kind_for_settlement(st: Dictionary) -> String:
+	var pop: int = int(st.get("population", 0))
+	var buildings: int = int(st.get("buildings_constructed", 0))
+	if pop >= 1 and buildings >= 1:
+		return "camp"
+	if pop >= 1:
+		return "outpost"
+	if buildings >= 1:
+		return "proto_site"
+	return "region"
+
+
+func _array_to_packed_int32(values: Array) -> PackedInt32Array:
+	var packed: PackedInt32Array = PackedInt32Array()
+	for v in values:
+		packed.append(int(v))
+	return packed
 
 func _prune_settlement_state_truth_hysteresis() -> void:
 	var present: Dictionary = {}
@@ -375,10 +1106,90 @@ func _prune_settlement_state_truth_hysteresis() -> void:
 		if not present.has(int(k)):
 			if _settlement_truth_verify_active():
 				print(
-						"[SETTLEMENT_VERIFY] tick=%d reason=hysteresis_pruned hyst_key=center_region:%d (settlement absent this recompute)"
+                        "[SETTLEMENT_VERIFY] tick=%d reason=hysteresis_pruned hyst_key=center_region:%d (settlement absent this recompute)"
 						% [GameManager.tick_count, int(k)]
 				)
 			_settlement_state_truth_hysteresis.erase(k)
+
+
+func process_festival_milestones(tick: int) -> void:
+	if WorldMemory == null:
+		return
+	for st_v in settlements:
+		if not (st_v is Dictionary):
+			continue
+		var st: Dictionary = st_v as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		if center_rk < 0:
+			continue
+		var buildings: int = int(st.get("buildings_constructed", 0))
+		var population: int = int(st.get("population", 0))
+		var milestone: int = 0
+		# Milestone 1: First birth, first building, or population >= 4
+		var first_birth: bool = _count_events_of_type(center_rk, "pawn_birth") >= 1
+		var first_building: bool = _count_events_of_type(center_rk, "building_constructed") >= 1
+		if first_birth or first_building or population >= 4:
+			milestone = 1
+		# Milestone 2: population >= 10 or buildings >= 10
+		if population >= 10 or buildings >= 10:
+			milestone = 2
+		# Milestone 3: population >= 20 or buildings >= 30
+		if buildings >= 30 or population >= 20:
+			milestone = 3
+		var center_key: String = str(center_rk)
+		var last_milestone: int = int(_festival_milestone_by_center.get(center_key, 0))
+		if milestone <= last_milestone:
+			continue
+		_festival_milestone_by_center[center_key] = milestone
+		WorldMemory.record_event({
+			"type": "settlement_festival",
+			"k": WorldMemory.Kind.FESTIVAL,
+			"r": center_rk,
+			"t": tick,
+			"center_region": center_rk,
+			"settlement_name": str(st.get("name", "Settlement")),
+			"milestone": milestone,
+			"buildings_constructed": buildings,
+			"population": population,
+			"category": "celebration",
+		})
+		# Apply mood boost to all pawns in this settlement
+		_apply_festival_mood_boost(center_rk)
+
+func _count_events_of_type(center_region: int, event_type: String) -> int:
+	if WorldMemory == null:
+		return 0
+	var count: int = 0
+	for e in WorldMemory.get_events():
+		if str(e.get("type", "")) == event_type:
+			var tx: int = int(e.get("x", e.get("tile", {}).get("x", -1)))
+			var ty: int = int(e.get("y", e.get("tile", {}).get("y", -1)))
+			if tx >= 0:
+				var rk: int = WorldMemory._region_key(tx, ty)
+				if rk == center_region or _region_center.get(rk, -1) == center_region:
+					count += 1
+	return count
+
+func _apply_festival_mood_boost(center_region: int) -> void:
+	var main_node: Node = get_tree().get_root().get_node_or_null("Main")
+	if main_node == null:
+		return
+	var spawner: Node = main_node.get_node_or_null("WorldViewport/PawnSpawner")
+	if spawner == null or not spawner.has_method("find_pawns"):
+		return
+	for p in spawner.find_pawns():
+		if p == null or not is_instance_valid(p) or p.data == null:
+			continue
+		var rk: int = WorldMemory._region_key(p.data.tile_pos.x, p.data.tile_pos.y)
+		var sid: int = _region_center.get(rk, -1)
+		if sid == center_region:
+			p.data.mood = minf(p.data.mood + 25.0, 100.0)
+			if p.data.has_method("add_mood_event") and ClassDB.class_exists("MoodEvent"):
+				var me: MoodEvent = MoodEvent.new()
+				me.type = MoodEvent.Type.JOY
+				me.intensity = 80.0
+				me.duration = 500
+				p.data.add_mood_event(me)
 
 
 func _settlement_truth_verify_active() -> bool:
@@ -425,7 +1236,7 @@ func _settlement_truth_verify_emit(
 	var sp_note: String = "stockpile=designated_zone_overlap_hits_only(not_loose_items)"
 	print(
 			(
-					"[SETTLEMENT_VERIFY] tick=%d hyst_key=center_region:%d base=%s raw=%s committed=%s pending=%s pend_ticks=%d "
+                    "[SETTLEMENT_VERIFY] tick=%d hyst_key=center_region:%d base=%s raw=%s committed=%s pending=%s pend_ticks=%d "
 					+ "liv=%d sh=%d wk=%d sp_flag=%d sp_zone_hits=%d %s gov=%s reason=%s"
 			)
 			% [
@@ -475,7 +1286,7 @@ func _settlement_truth_verify_post_recompute_pass() -> void:
 				int(e.get("ticks", 0)),
 				st,
 				str(st.get("governance_type", "anarchy")),
-				"heartbeat"
+                "heartbeat"
 		)
 
 
@@ -484,7 +1295,7 @@ func _apply_settlement_state_truth_hysteresis(center_id: int, raw_state: String,
 		return raw_state
 	var tick: int = GameManager.tick_count
 	var prev_committed: String = ""
-	var governance_placeholder: String = "n/a_pre_governance"
+	var governance_type: String = str(st.get("governance_type", "anarchy"))
 	if not _settlement_state_truth_hysteresis.has(center_id):
 		_settlement_state_truth_hysteresis[center_id] = {
 			"committed": raw_state,
@@ -496,7 +1307,7 @@ func _apply_settlement_state_truth_hysteresis(center_id: int, raw_state: String,
 		if _settlement_truth_verify_active():
 			print(
 					(
-							"[SETTLEMENT_VERIFY] tick=%d reason=hysteresis_new_bucket hyst_key=center_region:%d "
+                            "[SETTLEMENT_VERIFY] tick=%d reason=hysteresis_new_bucket hyst_key=center_region:%d "
 							+ "(watch for prune+recreate churn if this repeats unexpectedly)"
 					)
 					% [tick, center_id]
@@ -510,8 +1321,8 @@ func _apply_settlement_state_truth_hysteresis(center_id: int, raw_state: String,
 					raw_state,
 					0,
 					st,
-					governance_placeholder,
-					"init"
+					governance_type,
+                    "init"
 			)
 		return raw_state
 	var e: Dictionary = _settlement_state_truth_hysteresis[center_id] as Dictionary
@@ -535,6 +1346,14 @@ func _apply_settlement_state_truth_hysteresis(center_id: int, raw_state: String,
 			# Trigger audio cue on committed state change
 			if old_committed != raw_state:
 				_trigger_meaning_audio_cue(center_id, old_committed, raw_state)
+				# Log deterministic state transition to WorldMemory
+				if WorldMemory != null and WorldMemory.has_method("record_settlement_state_transition"):
+					WorldMemory.record_settlement_state_transition(
+						center_id, old_committed, raw_state,
+						int(st.get("revival_score", 0)),
+						int(st.get("scar_max", 0)),
+						int(st.get("peace_threshold_ticks", 0))
+					)
 		else:
 			reason = "pending_accumulate"
 	else:
@@ -562,7 +1381,7 @@ func _apply_settlement_state_truth_hysteresis(center_id: int, raw_state: String,
 					pending_after,
 					int(e.get("ticks", 0)),
 					st,
-					governance_placeholder,
+					governance_type,
 					reason
 			)
 	return committed
@@ -570,7 +1389,7 @@ func _apply_settlement_state_truth_hysteresis(center_id: int, raw_state: String,
 
 ## When no region yet qualifies for history-scar settlement clustering, still anchor one derived
 ## settlement to registered stockpile zones plus current pawn tiles (starters rarely overlap the seed pile).
-func _bootstrap_presettlement_cluster(living_pawns: Array[Pawn]) -> Array:
+func _bootstrap_presettlement_cluster(living_pawns: Array[HeelKawnian]) -> Array:
 	var seen: Dictionary = {}
 	var out: Array = []
 	var max_keys: int = 512
@@ -641,7 +1460,7 @@ func _stockpile_zone_overlaps_region_set(region_set: Dictionary) -> bool:
 func _material_activity_state_override(
 		st: Dictionary,
 		world: World,
-		living_pawns: Array[Pawn],
+		living_pawns: Array[HeelKawnian],
 		active_jobs: Array[Job],
 		base_state: String
 ) -> String:
@@ -734,6 +1553,206 @@ func _count_beds_in_region_set(world: World, region_set: Dictionary) -> int:
 	return beds
 
 
+## Merge settlements with fewer than MIN_MERGE_POP pawns into the nearest
+## larger settlement, if within MAX_MERGE_REGION_DISTANCE regions. This prevents
+## the map from fragmenting into dozens of 1-2 pawn "settlements" that can't
+## build anything.
+const MIN_MERGE_POP: int = 4
+const MAX_MERGE_REGION_DISTANCE: int = 6  # in region units (each region = 16x16 tiles)
+
+## Empty-proto streaks: center_region -> consecutive recomputes with zero
+## living members AND zero buildings. Non-historical protos fade after
+## PROTO_FADE_STREAK recomputes instead of lingering as ghost candidates.
+const PROTO_FADE_STREAK: int = 2
+var _proto_streaks: Dictionary = {}
+
+
+## Drop lifeless, infrastructure-less, history-less protos. Formal and
+## historically-founded settlements NEVER fade here (they end only via the
+## historical registry's explicit transitions). Runs before the budget gate.
+func _fade_empty_protos() -> void:
+	var i: int = settlements.size() - 1
+	while i >= 0:
+		if settlements[i] is Dictionary:
+			var st: Dictionary = settlements[i] as Dictionary
+			var center_rk: int = int(st.get("center_region", -1))
+			var is_formal: bool = bool(st.get("is_formal_settlement", false))
+			var historical: bool = bool(_historical_formal.get(center_rk, {}).get("active", false))
+			if center_rk >= 0 and not is_formal and not historical:
+				var living: int = _pawns_in_settlement_indexed(st).size()
+				var buildings: int = 0
+				var regv: Variant = st.get("regions", null)
+				if regv is PackedInt32Array:
+					for rk in (regv as PackedInt32Array):
+						buildings += int(WorldMeaning.get_region_meaning(int(rk)).get("buildings_constructed", 0))
+						if buildings > 0:
+							break
+				if living <= 0 and buildings <= 0:
+					var streak: int = int(_proto_streaks.get(center_rk, 0)) + 1
+					_proto_streaks[center_rk] = streak
+					if streak >= PROTO_FADE_STREAK:
+						_proto_streaks.erase(center_rk)
+						settlements.remove_at(i)
+						if _seen_proto_centers.has(center_rk):
+							_seen_proto_centers.erase(center_rk)
+							_lifecycle_emit("proto_faded", center_rk, "faded", 0, "empty_no_infrastructure")
+				else:
+					_proto_streaks[center_rk] = 0
+		i -= 1
+	# Drop streaks for centers no longer present (cluster re-formed elsewhere).
+	var present: Dictionary = {}
+	for st_v in settlements:
+		if st_v is Dictionary:
+			present[int((st_v as Dictionary).get("center_region", -2))] = true
+	for k in _proto_streaks.keys():
+		if not present.has(int(k)):
+			_proto_streaks.erase(k)
+
+
+## Track proto appearance for lifecycle events. New non-formal centers with
+## living members or buildings emit proto_created; silently-vanished centers
+## (e.g. absorbed by re-clustering) are pruned without spam.
+func _track_seen_proto_centers() -> void:
+	var present: Dictionary = {}
+	for st_v in settlements:
+		if not (st_v is Dictionary):
+			continue
+		var st: Dictionary = st_v as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		if center_rk < 0:
+			continue
+		present[center_rk] = true
+		if bool(st.get("is_formal_settlement", false)):
+			continue
+		if not _seen_proto_centers.has(center_rk):
+			_seen_proto_centers[center_rk] = true
+			var living: int = _pawns_in_settlement_indexed(st).size()
+			if living > 0:
+				_lifecycle_emit("proto_created", center_rk, str(st.get("settlement_kind", "camp")), living, str(st.get("guild_candidate_reason", "")))
+	for k in _seen_proto_centers.keys():
+		if not present.has(int(k)) and not bool(_historical_formal.get(int(k), {}).get("active", false)):
+			_seen_proto_centers.erase(k)
+
+
+## Clear current-membership ids no registry can resolve. A pawn whose sid
+## matches a current settlement center or an active historical identity keeps
+## it (possibly wandering). Otherwise the id is dangling: stash it to
+## home_settlement_id (origin memory, explicit field) and clear current
+## membership WITHOUT wiping the homestead — the home is real even when the
+## polity dissolved. Runs before the budget gate (bounded O(P)).
+func _repair_dangling_memberships() -> void:
+	var current: Dictionary = {}
+	for st_v in settlements:
+		if st_v is Dictionary:
+			current[int((st_v as Dictionary).get("center_region", -2))] = true
+	for p in _living_pawns():
+		if p == null or not is_instance_valid(p) or p.data == null:
+			continue
+		var sid: int = int(p.data.settlement_id)
+		if sid < 0:
+			continue
+		if current.has(sid):
+			continue
+		if bool(_historical_formal.get(sid, {}).get("active", false)):
+			continue
+		if int(p.data.home_settlement_id) < 0:
+			p.data.home_settlement_id = sid
+		p.data.settlement_id = -1
+		if WorldMemory != null:
+			WorldMemory.record_event({
+				"type": "settlement_detached",
+				"k": WorldMemory.Kind.SETTLEMENT_EVENT,
+				"t": GameManager.tick_count if GameManager != null else 0,
+				"pawn_id": int(p.data.id),
+				"pawn_name": str(p.data.display_name),
+				"settlement_id": sid,
+				"action": "detached_dangling",
+			})
+
+
+func merge_small_settlements() -> void:
+	if settlements.size() <= 1:
+		return
+	# Count pawns per settlement
+	var pawn_counts: Dictionary = {}
+	var living_pawns: Array[HeelKawnian] = _living_pawns()
+	for p in living_pawns:
+		if p == null or not is_instance_valid(p) or p.data == null:
+			continue
+		var sid: int = get_settlement_id_for_pawn(int(p.data.id))
+		if sid >= 0:
+			pawn_counts[sid] = int(pawn_counts.get(sid, 0)) + 1
+	# Find small settlements
+	var to_merge: Array[int] = []
+	for i in range(settlements.size()):
+		if not (settlements[i] is Dictionary):
+			continue
+		var st: Dictionary = settlements[i] as Dictionary
+		var sid: int = int(st.get("center_region", -1))
+		var pop: int = int(pawn_counts.get(sid, 0))
+		if pop < MIN_MERGE_POP:
+			to_merge.append(i)
+	if to_merge.is_empty():
+		return
+	# For each small settlement, find the nearest larger settlement
+	var merged: Dictionary = {}  # index -> target index
+	for idx in to_merge:
+		var st: Dictionary = settlements[idx] as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		var c_pos: Vector2i = _coords_from_region_key(center_rk)
+		var best_dist: int = 999999
+		var best_target: int = -1
+		for j in range(settlements.size()):
+			if j == idx or merged.has(j):
+				continue
+			if not (settlements[j] is Dictionary):
+				continue
+			var other: Dictionary = settlements[j] as Dictionary
+			var other_sid: int = int(other.get("center_region", -1))
+			var other_pop: int = int(pawn_counts.get(other_sid, 0))
+			if other_pop < MIN_MERGE_POP:
+				continue  # Don't merge into another small settlement
+			var other_rk: int = int(other.get("center_region", -1))
+			var o_pos: Vector2i = _coords_from_region_key(other_rk)
+			var dist: int = absi(c_pos.x - o_pos.x) + absi(c_pos.y - o_pos.y)
+			if dist <= MAX_MERGE_REGION_DISTANCE and dist < best_dist:
+				best_dist = dist
+				best_target = j
+		if best_target >= 0:
+			merged[idx] = best_target
+	# Apply merges: absorb small settlement's regions into target
+	var to_remove: Array[int] = []
+	for idx in merged.keys():
+		var target_idx: int = int(merged[idx])
+		var small: Dictionary = settlements[idx] as Dictionary
+		var target: Dictionary = settlements[target_idx] as Dictionary
+		var small_regions: Variant = small.get("regions", null)
+		var target_regions: Variant = target.get("regions", null)
+		if small_regions is PackedInt32Array and target_regions is PackedInt32Array:
+			var sr: PackedInt32Array = small_regions as PackedInt32Array
+			var tr: PackedInt32Array = target_regions as PackedInt32Array
+			var combined: PackedInt32Array = tr
+			for rk in sr:
+				if not tr.has(rk):
+					combined.append(rk)
+			target["regions"] = combined
+			# Update population count
+			var small_pop: int = int(small.get("population", 0))
+			target["population"] = int(target.get("population", 0)) + small_pop
+			# Update building counts
+			var small_bld: int = int(small.get("buildings", 0))
+			target["buildings"] = int(target.get("buildings", 0)) + small_bld
+			# Update deaths
+			var small_deaths: int = int(small.get("deaths", 0))
+			target["deaths"] = int(target.get("deaths", 0)) + small_deaths
+		to_remove.append(idx)
+	# Remove merged settlements (reverse order to preserve indices)
+	to_remove.sort()
+	to_remove.reverse()
+	for idx in to_remove:
+		settlements.remove_at(idx)
+
+
 func _bfs_cluster(seed_value: int, in_eligible: Dictionary, visited: Dictionary) -> Array[int]:
 	var out: Array[int] = []
 	var q: Array[int] = [seed_value]
@@ -789,12 +1808,12 @@ func _build_settlement_from_regions(cluster: Array) -> Dictionary:
 	}
 	var culture_type: int = SettlementPlanner.get_culture_type_for_settlement(draft)
 	var state: String = _settlement_state_v1(
-			scar_max, reputation_min, last_activity_tick, last_pawn_death_tick, culture_type
+			scar_max, reputation_min, last_activity_tick, last_pawn_death_tick, culture_type, center_rk
 	)
 	var peace_threshold_ticks: int = get_peace_ticks_for_culture_branch(culture_type)
 	var ticks_since_collapse: int = _ticks_since_or_large(last_pawn_death_tick)
 	var revival_score: int = _deterministic_revival_score(
-			ticks_since_collapse, scar_max, ticks_since_collapse, culture_type, reputation_min
+		ticks_since_collapse, scar_max, ticks_since_collapse, culture_type, reputation_min, center_rk
 	)
 	var packed: PackedInt32Array = PackedInt32Array()
 	for rk2 in cluster:
@@ -802,6 +1821,8 @@ func _build_settlement_from_regions(cluster: Array) -> Dictionary:
 	return {
 		"regions": packed,
 		"center_region": center_rk,
+		"name": "",  # Empty until HeelKawnians earn a name through experience
+		"name_resolved": false,
 		"total_pawn_deaths": total_pawn_deaths,
 		"scar_max": scar_max,
 		"reputation_min": reputation_min,
@@ -833,6 +1854,28 @@ func _build_settlement_from_regions(cluster: Array) -> Dictionary:
 		"specialization_confidence": 0,
 		"settlement_specialization": "",
 		"cultural_tags": [],
+		"parent_settlement_id": -1,  # Diaspora: ID of parent settlement (-1 = original)
+		"founding_pressure": "",     # Diaspora: cause chain that produced this settlement
+		"founding_tick": -1,         # Diaspora: tick when this settlement was founded
+		"dominant_clan_id": -1,      # Most common clan among pawns in this settlement
+		"dominant_nation_id": -1,    # Most common nation among pawns in this settlement
+		"is_formal_settlement": false,
+		"settlement_kind": "proto_site",
+		"guild_id": "",
+		"member_pawn_ids": PackedInt32Array(),
+		"guild_member_count": 0,
+		"guild_candidate_center_tile": Vector2i(-1, -1),
+		"guild_candidate_path_component": -1,
+		"guild_candidate_stability_ticks": 0,
+		"guild_candidate_reason": "not_evaluated",
+		"founding_reason": "",
+		"polity_id": -1,
+		"polity_display_name": "",
+		"border_color": PackedFloat32Array(),
+		"polity_proto_stable": false,
+		"polity_formal_registered": false,
+		"polity_region_count": 0,
+		"merge_eligible_stub": false,
 	}
 
 
@@ -841,16 +1884,34 @@ func _settlement_state_v1(
 		reputation_min: int,
 		last_activity_tick: int,
 		last_pawn_death_tick: int,
-		culture_branch: int
+		culture_branch: int,
+		center_region: int = -1
 ) -> String:
 	# Exclusivity:
-	# permanently_abandoned > abandoned > recovering > revivable > active.
+	# permanently_abandoned > abandoned > revivable > recovering > active.
+	# Canonical flow per REVIVAL_CONSTRAINTS.md:
+	#   abandoned: recent collapse or very low revival score
+	#   revivable: moderate scars, quiet region, recovery possible (score 70+)
+	#   recovering: in active recovery phase (score 88+, scar ≤1, extended peace)
+	#   active: fully functional (score 88+, scar ≤1, 2x peace threshold)
 	var ticks_since_collapse: int = _ticks_since_or_large(last_pawn_death_tick)
 	var regional_peace_ticks: int = ticks_since_collapse
 	var peace_threshold: int = get_peace_ticks_for_culture_branch(culture_branch)
 	if scar_max >= 3:
-		if ticks_since_collapse <= HARD_COLLAPSE_TICKS:
+		# Historical weight (Phase 4): significant settlements resist permanent death.
+		# Grace period scales 1.0x..2.0x HARD_COLLAPSE_TICKS by deterministic 0..1 weight.
+		var hist_weight: float = 1.0
+		if center_region >= 0 and SettlementPersistence:
+			hist_weight = 1.0 + SettlementPersistence.calculate_historical_weight(center_region)
+		var extended_grace_ticks: int = int(HARD_COLLAPSE_TICKS * hist_weight)
+		if ticks_since_collapse <= extended_grace_ticks:
 			return "abandoned"
+		# DORMANT WORLD: Settlements can't permanently abandon until era 2
+		if DiscoveryGate != null and not DiscoveryGate.is_unlocked("era_2"):
+			return "abandoned"
+		# Irreversible: record persistent ruin once (idempotent) and sync sacred sites.
+		if SettlementPersistence:
+			SettlementPersistence.create_ruin(center_region)
 		return "permanently_abandoned"
 	# Fresh moderate collapse still reads as abandoned.
 	if last_activity_tick >= 0 and _ticks_since_or_large(last_activity_tick) < int(HARD_COLLAPSE_TICKS * 0.4):
@@ -858,15 +1919,28 @@ func _settlement_state_v1(
 	var revival_score: int = _deterministic_revival_score(
 			ticks_since_collapse, scar_max, regional_peace_ticks, culture_branch, reputation_min
 	)
-	if revival_score < REVIVAL_SCORE_RECOVERING_MIN:
-		return "abandoned"
-	if revival_score < REVIVAL_SCORE_REVIVABLE_MIN:
-		return "recovering"
+	# Canonical flow: abandoned → recovering → revivable → active
+	# Score gates: <35=abandoned, 35-69=recovering, 70-87=revivable, 88+=active
 	if scar_max <= REVIVABLE_SCAR_MAX and regional_peace_ticks >= peace_threshold:
 		if revival_score >= REVIVAL_SCORE_ACTIVE_MIN and scar_max <= 1 and regional_peace_ticks >= peace_threshold * 2:
 			return "active"
-		return "revivable"
+		if revival_score >= REVIVAL_SCORE_REVIVABLE_MIN:
+			return "revivable"
+		if revival_score >= REVIVAL_SCORE_RECOVERING_MIN:
+			return "recovering"
+	# Outside revival branch: score too low or conditions not met
+	if revival_score < REVIVAL_SCORE_RECOVERING_MIN:
+		return "abandoned"
+	# Score >= 35 but scar > 2 or peace insufficient — still recovering
 	return "recovering"
+	if scar_max <= REVIVABLE_SCAR_MAX and regional_peace_ticks >= peace_threshold:
+		if revival_score >= REVIVAL_SCORE_ACTIVE_MIN and scar_max <= 1 and regional_peace_ticks >= peace_threshold * 2:
+			return "active"
+		# recovering = revivable + sustained recovery momentum (between revivable and active)
+		if revival_score >= REVIVAL_SCORE_RECOVERING_MIN:
+			return "recovering"
+		return "revivable"
+	return "abandoned"
 
 
 func get_peace_ticks_for_culture_branch(culture_branch: int) -> int:
@@ -884,7 +1958,8 @@ func _deterministic_revival_score(
 		scar_level: int,
 		regional_peace_ticks: int,
 		cultural_branch: int,
-		reputation_min: int
+		reputation_min: int,
+		center_region: int = -1
 ) -> int:
 	var peace_threshold: int = get_peace_ticks_for_culture_branch(cultural_branch)
 	var collapse_component: int = mini(100, int((float(ticks_since_collapse) / float(maxi(1, HARD_COLLAPSE_TICKS * 2))) * 100.0))
@@ -898,7 +1973,18 @@ func _deterministic_revival_score(
 	else:
 		branch_bonus = -10
 	var rep_bonus: int = clampi(reputation_min * 5, -20, 20)
-	return clampi(int((collapse_component + peace_component) / 2) - scar_penalty + branch_bonus + rep_bonus, 0, 100)
+	var base_score: int = int((collapse_component + peace_component) / 2) - scar_penalty + branch_bonus + rep_bonus
+
+	# Apply WorldMeaning modifiers when a center region is known
+	if center_region != null and int(center_region) >= 0:
+		var mean: Dictionary = WorldMeaning.get_region_meaning(int(center_region))
+		var label: String = str(mean.get("meaning_label", ""))
+		if label == "resilient":
+			base_score += 25
+		elif label == "cursed":
+			base_score -= 30
+
+	return clampi(base_score, 0, 100)
 
 
 func get_settlement_profile(region_key: int) -> Dictionary:
@@ -926,6 +2012,11 @@ func get_settlement_profile(region_key: int) -> Dictionary:
 		"peace_threshold_ticks": int(d.get("peace_threshold_ticks", get_peace_ticks_for_culture_branch(int(d.get("culture_type", SettlementPlanner.CULTURE_CAUTIOUS))))),
 		"revival_score": int(d.get("revival_score", 0)),
 		"revival_ready": false,
+		"polity_id": int(d.get("polity_id", -1)),
+		"polity_display_name": str(d.get("polity_display_name", d.get("name", ""))),
+		"border_color": d.get("border_color", PackedFloat32Array()),
+		"is_formal_settlement": bool(d.get("is_formal_settlement", false)),
+		"polity_proto_stable": bool(d.get("polity_proto_stable", false)),
 	}
 	var state_now: String = str(profile.get("state", ""))
 	profile["revival_ready"] = state_now == "revivable"
@@ -954,38 +2045,122 @@ func _default_profile(region_key: int) -> Dictionary:
 	}
 
 
+func guild_settlement_audit(world: World = null) -> String:
+	var lines: PackedStringArray = PackedStringArray()
+	var living: Array[HeelKawnian] = _living_pawns()
+	var formal: Array = get_formal_settlements()
+	var proto: Array = get_proto_sites()
+	lines.append(
+            "[guild_settlement_audit] tick=%d living_pawns=%d guild_candidates=%d formal_settlements=%d proto_sites=%d"
+			% [GameManager.tick_count if GameManager != null else -1, living.size(), settlements.size(), formal.size(), proto.size()]
+	)
+	lines.append("  candidate_summary:")
+	var downgraded: Array = []
+	for st_any in settlements:
+		if not (st_any is Dictionary):
+			continue
+		var st: Dictionary = st_any as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		if center_rk < 0:
+			continue
+		var center_tile: Vector2i = SettlementPlanner._center_tile_of_region_key(center_rk)
+		var candidate_pawns: Array = _pawns_in_settlement_indexed(st)
+		var gate: Dictionary = describe_formal_settlement_gate(center_tile, candidate_pawns, world)
+		var member_ids_v: Variant = gate.get("member_ids", [])
+		var member_names_v: Variant = gate.get("member_names", [])
+		var member_ids_s: String = str(member_ids_v)
+		var member_names_s: String = str(member_names_v)
+		lines.append(
+                "    center=%d kind=%s member_count=%d component=%d stability=%d can_found=%s reason=%s ids=%s names=%s"
+				% [
+					center_rk,
+					str(st.get("settlement_kind", "proto_site")),
+					int(gate.get("member_count", 0)),
+					int(gate.get("path_component", -1)),
+					int(gate.get("stability_ticks", 0)),
+					bool(gate.get("allowed", false)),
+					str(gate.get("reason", "unknown")),
+					member_ids_s,
+					member_names_s,
+				]
+		)
+		if not bool(st.get("is_formal_settlement", false)):
+			var state_here: String = str(st.get("state", ""))
+			if state_here == "active" or state_here == "recovering" or state_here == "revivable":
+				downgraded.append("%d:%s" % [center_rk, str(gate.get("reason", "unknown"))])
+	lines.append("  formal_settlements:")
+	if formal.is_empty():
+		lines.append("    (none)")
+	else:
+		for st_any in formal:
+			if not (st_any is Dictionary):
+				continue
+			var st: Dictionary = st_any as Dictionary
+			var center_rk: int = int(st.get("center_region", -1))
+			var rt_v: Variant = st.get("resource_truth", {})
+			var rt: Dictionary = rt_v as Dictionary if rt_v is Dictionary else {}
+			var region_set: Dictionary = {}
+			var regs_v: Variant = st.get("regions", PackedInt32Array())
+			if regs_v is PackedInt32Array:
+				for rk in regs_v as PackedInt32Array:
+					region_set[int(rk)] = true
+			var stockpile_zones: int = 0
+			if StockpileManager != null:
+				for z in StockpileManager.zones():
+					if z == null or not is_instance_valid(z):
+						continue
+					var rk_z: int = WorldMemory._region_key(z.tile.x, z.tile.y)
+					if region_set.has(rk_z):
+						stockpile_zones += 1
+			lines.append(
+                    "    center=%d name=%s guild_id=%s members=%d stockpile_zones=%d resource_truth=food:%d wood:%d stone:%d total:%d source=%s"
+					% [
+						center_rk,
+						str(st.get("name", "Unnamed")),
+						str(st.get("guild_id", "")),
+						int(st.get("guild_member_count", 0)),
+						stockpile_zones,
+						int(rt.get("stock_food", 0)),
+						int(rt.get("stock_wood", 0)),
+						int(rt.get("stock_stone", 0)),
+						int(rt.get("total_stock_units", 0)),
+						str(((st.get("resource_balance", {}) as Dictionary).get("source", "")) if st.get("resource_balance", {}) is Dictionary else ""),
+					]
+			)
+	lines.append("  proto_sites:")
+	lines.append("    count=%d" % proto.size())
+	var shown: int = 0
+	for st_any in proto:
+		if shown >= 10:
+			break
+		if not (st_any is Dictionary):
+			continue
+		var stp: Dictionary = st_any as Dictionary
+		lines.append(
+                "    center=%d kind=%s state=%s members=%d reason=%s"
+				% [
+					int(stp.get("center_region", -1)),
+					str(stp.get("settlement_kind", "proto_site")),
+					str(stp.get("state", "")),
+					int(stp.get("guild_member_count", 0)),
+					str(stp.get("guild_candidate_reason", "unknown")),
+				]
+		)
+		shown += 1
+	if not downgraded.is_empty():
+		lines.append("  downgraded_this_run=%s" % str(downgraded))
+	return "\n".join(lines)
+
+
 ## ARCHITECT TASK 2: Get the settlement ID a pawn belongs to.
 func get_settlement_id_for_pawn(pawn_id: int) -> int:
-	for st_v in settlements:
-		if not (st_v is Dictionary):
-			continue
-		var st: Dictionary = st_v as Dictionary
-		var settlement_pawns_in_snap: Array[int] = st.get("pawns_in_settlement", []) # This field might need to be added/tracked
-		# For now, iterate through all regions of the settlement and check if any pawn data matches the region.
-		# A more efficient solution would be to have a direct pawn_id -> settlement_id mapping if performance becomes an issue.
-		var regions: PackedInt32Array = _regions_from_settlement(st)
-		for rk in regions:
-			# This is an indirect check; ideally, PawnData would directly link to settlement_id
-			# For now, we rely on iterating to find the settlement the pawn's tile_pos is in.
-			# This implies an assumption that pawns only challenge leaders in their current settlement.
-			# A direct lookup is needed if Pawn.data.settlement_id is populated.
-			# For now, return the center region as the settlement ID if the pawn is in one of its regions.
-			# This function may need refinement if PawnData gets a proper `settlement_id` field.
-			if get_center_region_for_region(rk) == int(st.get("center_region", -1)): # Simple check to see if region belongs to this settlement
-				# We don't have direct access to pawn.data.tile_pos here, so a direct lookup
-				# from Pawn.gd would be more accurate. This is a placeholder.
-				# A better approach would be to update `pawns_in_settlement` in `_update_governance_state`
-				# and use that directly here.
-				# For current purposes of `Pawn.gd` calling this, Pawn.data.settlement_id should ideally be set and used.
-				# Assuming `Pawn.data.settlement_id` will be correctly set by other systems during `recompute`.
-				# This function will rely on that.
-				# Until then, we can't reliably map a pawn_id to a settlement_id without global pawn data.
-				pass
-	# Placeholder: This needs Pawn data to be properly linked to settlements.
-	# The current `recompute` method builds settlements, but doesn't explicitly list `pawns_in_settlement`.
-	# For now, we return -1 and expect higher-level logic (e.g. Pawn.gd) to verify its own `data.settlement_id`.
-	# ARCHITECT NOTE: A more robust pawn.id -> settlement.id mapping is a future improvement.
-	return -1 # Default to not found, let the caller handle it.
+	# Look up the pawn's settlement_id directly from HeelKawnianData via PawnSpawner
+	var sp: Node = get_node_or_null("/root/Main/WorldViewport/PawnSpawner")
+	if sp != null and sp.has_method("pawn_data_for_id"):
+		var pd = sp.call("pawn_data_for_id", pawn_id)
+		if pd != null and "settlement_id" in pd:
+			return int(pd.settlement_id)
+	return -1
 
 ## ARCHITECT TASK 2: Get the ID of the current ruler of a settlement.
 func get_ruler_pawn_id(settlement_id: int) -> int:
@@ -996,6 +2171,41 @@ func get_ruler_pawn_id(settlement_id: int) -> int:
 		if int(st.get("center_region", -1)) == settlement_id:
 			return int(st.get("current_ruler_id", -1))
 	return -1
+
+
+## Pawn who should post/direct survival construction (monarch, council head, or top influence).
+func get_construction_chief_pawn_id(settlement_id: int) -> int:
+	var ruler_id: int = get_ruler_pawn_id(settlement_id)
+	if ruler_id >= 0:
+		return ruler_id
+	for st_v in settlements:
+		if not (st_v is Dictionary):
+			continue
+		var st: Dictionary = st_v as Dictionary
+		if int(st.get("center_region", -1)) != settlement_id:
+			continue
+		var council_v: Variant = st.get("council_ids", PackedInt32Array())
+		if council_v is PackedInt32Array:
+			var council: PackedInt32Array = council_v as PackedInt32Array
+			if council.size() > 0:
+				return int(council[0])
+		var set_pawns: Array[HeelKawnian] = _pawns_in_settlement_indexed(st)
+		if set_pawns.is_empty():
+			return -1
+		var best_id: int = -1
+		var best_inf: float = -1.0
+		for p in set_pawns:
+			if p == null or p.data == null:
+				continue
+			var inf: float = float(p.data.influence)
+			if int(p.data.life_path) == 3:
+				inf += float(int(p.data.life_path_progress)) * 0.5
+			if inf > best_inf:
+				best_inf = inf
+				best_id = int(p.data.id)
+		return best_id
+	return -1
+
 
 ## ARCHITECT TASK 2: Internal method to set a settlement's ruler and governance type.
 ## This function is called by AuthoritySystem to finalize leadership changes.
@@ -1015,7 +2225,7 @@ func _set_settlement_ruler_and_type(settlement_id: int, new_ruler_id: int, new_g
 			if new_governance_type == "monarchy":
 				st["council_ids"] = PackedInt32Array() # A monarch rules alone, no council
 
-			settlements[i] = st # Update the settlement in the array
+			settlements[i] = st
 
 			# Record governance_change event in WorldMemory
 			WorldMemory.record_event({
@@ -1027,6 +2237,22 @@ func _set_settlement_ruler_and_type(settlement_id: int, new_ruler_id: int, new_g
 				"new_governance_type": new_governance_type,
 				"tick": GameManager.tick_count,
 			})
+			if old_ruler_id != new_ruler_id and new_ruler_id >= 0:
+				var settle_nm: String = str(st.get("polity_display_name", st.get("name", ""))).strip_edges()
+				if settle_nm.is_empty():
+					settle_nm = "the settlement"
+				WorldMemory.record_event({
+					"type": "succession",
+					"k": WorldMemory.Kind.AUTHORITY_EVENT,
+					"settlement_id": settlement_id,
+					"center_region": settlement_id,
+					"old_ruler_id": old_ruler_id,
+					"new_ruler_id": new_ruler_id,
+					"old_leader_name": _pawn_display_name_for_id(old_ruler_id),
+					"new_leader_name": _pawn_display_name_for_id(new_ruler_id),
+					"polity_name": settle_nm,
+					"tick": GameManager.tick_count,
+				})
 
 			return true
 	return false
@@ -1046,6 +2272,41 @@ func _max_last_pawn_death_tick_in_regions(regions: PackedInt32Array) -> int:
 ## True for [abandoned] (recent hard collapse) and [permanently_abandoned] (older hard collapse).
 func is_collapsed_state(state: String) -> bool:
 	return state == "abandoned" or state == "permanently_abandoned"
+
+
+## DEAD BRAIN REVIVED: Auto-appoint governor when a settlement forms
+func _appoint_initial_governor(settlement: Dictionary) -> void:
+	if GovernorSystem == null:
+		return
+	var settlement_id: int = int(settlement.get("center_region", -1))
+	if settlement_id < 0:
+		return
+	# Find HeelKawnians in this settlement to pick a governor
+	var living_pawns: Array[HeelKawnian] = _living_pawns()
+	var pawns_in_settlement: Array[HeelKawnian] = _pawns_in_settlement(settlement, living_pawns)
+	if pawns_in_settlement.is_empty():
+		return
+	# Pick the one with highest age (wisdom = authority in primitive culture)
+	var best: HeelKawnian = null
+	var best_age: int = -1
+	for p in pawns_in_settlement:
+		if p != null and is_instance_valid(p) and p.data != null:
+			var age: int = int(p.data.age)
+			if age > best_age:
+				best_age = age
+				best = p
+	if best != null and best.data != null:
+		GovernorSystem.appoint_governor(settlement_id, int(best.data.id))
+
+
+## OPTIMIZATION: Force new settlements to start as "active" for better early game
+func _force_settlement_active_on_founding(settlement: Dictionary) -> Dictionary:
+	var current_state: String = str(settlement.get("state", "active"))
+	# Only override collapsed states - let natural abandonment happen later
+	if current_state == "abandoned" or current_state == "permanently_abandoned":
+		settlement["state"] = "active"
+		settlement["force_active_ticks"] = 10000  # Force active for first 10000 ticks
+	return settlement
 
 
 ## True if [param region_key] lies in a settlement whose current [member settlements] [code]state[/code] is collapsed.
@@ -1094,10 +2355,31 @@ func get_state_at_region(region_key: int) -> String:
 	return ""
 
 
+## Returns true if the settlement at [param center_region] is active (not abandoned/collapsed).
+func is_settlement_active(center_region: int) -> bool:
+	var state: String = get_state_at_region(center_region)
+	if state.is_empty():
+		for st in settlements:
+			if st is Dictionary and int(st.get("center_region", -1)) == center_region:
+				state = str(st.get("state", "active"))
+				break
+	return state == "active" or state == "revivable" or state == "recovering"
+
+
 func get_center_region_for_region(region_key: int) -> int:
 	if _region_center.has(region_key):
 		return int(_region_center[region_key])
 	return -1
+
+
+## PERFORMANCE: Return regions that are in abandoned or permanently abandoned settlements.
+func get_abandoned_regions() -> Dictionary:
+	var result: Dictionary = {}
+	for rk in _region_state:
+		var st: String = str(_region_state[rk])
+		if st == "abandoned" or st == "permanently_abandoned":
+			result[int(rk)] = true
+	return result
 
 
 ## Latest pawn death tick in any listed region, or -1 if none.
@@ -1125,7 +2407,7 @@ func _pick_center_region(cluster: Array) -> int:
 
 
 func get_settlements() -> Array:
-	return settlements.duplicate(true)
+	return settlements
 
 
 ## Duplicated settlement dict, or [null] if this [region_key] is not in any cluster.
@@ -1140,8 +2422,124 @@ func get_settlement_at_region(region_key: int) -> Variant:
 	return null
 
 
+## Duplicated settlement dict only if the region belongs to a formal guild-founded settlement.
+func get_formal_settlement_at_region(region_key: int) -> Variant:
+	var st_v: Variant = get_settlement_at_region(region_key)
+	if st_v is Dictionary and bool((st_v as Dictionary).get("is_formal_settlement", false)):
+		return (st_v as Dictionary).duplicate(true)
+	return null
+
+
+## Cached region-key → settlement-index map. Rebuilt on every recompute().
+var _region_to_settlement_idx: Dictionary = {}
+
+## Return the settlement array index for a given region key, or -1 if not in any settlement.
+## Uses a cached map rebuilt on every recompute() for O(1) lookups.
+## LEGACY / UNSTABLE: indices churn when recompute() re-sorts the settlements
+## array. Do NOT store this in pawn/job/zone state. New code must use
+## get_stable_settlement_id_for_region() (center_region key). Kept only for
+## readers that genuinely index the settlements array (UI index views).
+func get_settlement_id_for_region(region_key: int) -> int:
+	if _region_to_settlement_idx.is_empty():
+		_rebuild_region_to_settlement_idx()
+	if _region_to_settlement_idx.has(region_key):
+		return int(_region_to_settlement_idx[region_key])
+	return -1
+
+
+## AUTHORITATIVE settlement identity: the stable center_region key for a member
+## region, or -1 when the region belongs to no settlement cluster. Unlike the
+## legacy array index, this survives recompute() re-sorts, save/load, and
+## formalization transitions. Pawn membership (HeelKawnianData.settlement_id),
+## Job.settlement_id, and Stockpile.settlement_id must store THIS value.
+## Proto-sites share the same identity space: a proto maturing into a formal
+## settlement keeps its center_region, so member refs never churn.
+func get_stable_settlement_id_for_region(region_key: int) -> int:
+	return get_center_region_for_region(region_key)
+
+
+## Resolve a settlement dict by stable id (center_region). Accepts a legacy
+## array index as a fallback for pre-fix saved state / readers, so old
+## sid values degrade gracefully instead of pointing at the wrong settlement.
+func resolve_settlement_by_stable_id(stable_id: int) -> Dictionary:
+	for st_v in settlements:
+		if st_v is Dictionary and int((st_v as Dictionary).get("center_region", -1)) == stable_id:
+			return (st_v as Dictionary).duplicate(true)
+	if stable_id >= 0 and stable_id < settlements.size() and settlements[stable_id] is Dictionary:
+		return (settlements[stable_id] as Dictionary).duplicate(true)
+	return {}
+
+
+## Explicit proto-site lifecycle for diagnostics and maturation.
+## Returns one of: "maturing" (near formal thresholds), "camp" (people+buildings),
+## "outpost" (people only), "works" (buildings only), "fading" (neither).
+func proto_lifecycle_state(st: Dictionary) -> String:
+	var pop: int = int(st.get("population", 0))
+	if pop <= 0:
+		var indexed: Array = _pawns_in_settlement_indexed(st)
+		pop = indexed.size()
+	var kind: String = str(st.get("settlement_kind", ""))
+	var reason: String = str(st.get("guild_candidate_reason", ""))
+	if bool(st.get("is_formal_settlement", false)):
+		return "formal"
+	if pop >= 3 and reason in ["needs_beds", "needs_hearth", "needs_storage", "insufficient_stability", "warmth_grace"]:
+		return "maturing"
+	if kind == "camp" or (pop >= 1 and int(st.get("buildings_constructed", 0)) >= 1):
+		return "camp"
+	if pop >= 1:
+		return "outpost"
+	if int(st.get("buildings_constructed", 0)) >= 1:
+		return "works"
+	return "fading"
+
+
+## Authoritative settlement-truth snapshot for F10 / diagnostics.
+## Formal and proto lists agree with get_formal_settlements()/get_proto_sites()
+## because they are built from the same array in one pass. Every entry carries
+## its stable id (center_region) so cross-system checks never use array indices.
+func get_settlement_truth_snapshot() -> Dictionary:
+	var formal: Array = []
+	var protos: Array = []
+	for st_v in settlements:
+		if not (st_v is Dictionary):
+			continue
+		var st: Dictionary = st_v as Dictionary
+		var entry: Dictionary = {
+			"stable_id": int(st.get("center_region", -1)),
+			"kind": str(st.get("settlement_kind", "")),
+			"formal": bool(st.get("is_formal_settlement", false)),
+			"lifecycle": ("formal" if bool(st.get("is_formal_settlement", false)) else proto_lifecycle_state(st)),
+			"reason": str(st.get("founding_reason", st.get("guild_candidate_reason", ""))),
+			"pop": int(st.get("population", 0)),
+			"members": int(st.get("guild_member_count", 0)),
+		}
+		if bool(entry["formal"]):
+			formal.append(entry)
+		else:
+			protos.append(entry)
+	return {
+		"formal_count": formal.size(),
+		"historical_formal_active": get_historical_formal_count(),
+		"proto_count": protos.size(),
+		"formal": formal,
+		"protos": protos,
+		"tick": GameManager.tick_count if GameManager != null else -1,
+	}
+
+func _rebuild_region_to_settlement_idx() -> void:
+	_region_to_settlement_idx.clear()
+	for i in range(settlements.size()):
+		if not (settlements[i] is Dictionary):
+			continue
+		var st: Dictionary = settlements[i] as Dictionary
+		var regs_v: Variant = st.get("regions", null)
+		if regs_v is PackedInt32Array:
+			for rk in (regs_v as PackedInt32Array):
+				_region_to_settlement_idx[int(rk)] = i
+
+
 func _update_governance_state() -> void:
-	var pawns: Array[Pawn] = _living_pawns()
+	var pawns: Array[HeelKawnian] = _living_pawns()
 	for i in range(settlements.size()):
 		if not (settlements[i] is Dictionary):
 			continue
@@ -1172,36 +2570,110 @@ func _update_governance_state() -> void:
 		_process_war_state(i, pawns)
 
 
-func _living_pawns() -> Array[Pawn]:
-	# Throttle to every 30 ticks to avoid lag
-	if GameManager.tick_count % 30 != 0:
-		return []  # Return empty to skip this update cycle
-	var out: Array[Pawn] = []
-	var tree: SceneTree = get_tree()
-	if tree == null:
-		return out
-	for n in tree.get_nodes_in_group("pawns"):
-		if n is Pawn and is_instance_valid(n):
-			out.append(n as Pawn)
-	return out
+var _living_pawns_cache: Array[HeelKawnian] = []
+var _living_pawns_cache_tick: int = -1
+## Region-key → Array[HeelKawnian] index, rebuilt alongside _living_pawns_cache.
+## Eliminates O(S×P) governance scan — each settlement looks up its regions
+## in O(1) instead of scanning all pawns.
+var _pawns_by_region_cache: Dictionary = {}
 
-
-func _governance_for_settlement(st: Dictionary, pawns: Array[Pawn]) -> Dictionary:
-	var regv: Variant = st.get("regions", PackedInt32Array())
-	if not (regv is PackedInt32Array):
-		return {"type": "anarchy", "ruler_id": -1, "council_ids": PackedInt32Array()}
-	var regions: PackedInt32Array = regv as PackedInt32Array
-	if regions.is_empty():
-		return {"type": "anarchy", "ruler_id": -1, "council_ids": PackedInt32Array()}
-	var region_set: Dictionary = {}
-	for rk in regions:
-		region_set[int(rk)] = true
-	var ranked: Array[Dictionary] = []
-	for p in pawns:
+func _living_pawns() -> Array[HeelKawnian]:
+	var t: int = GameManager.tick_count if GameManager != null else 0
+	if t == _living_pawns_cache_tick:
+		return _living_pawns_cache
+	# LIVING ONLY: corpses (is_dead) must never count toward membership,
+	# population, quorums, or region indexes. find_pawns() includes the
+	# not-yet-removed dead, so filter explicitly here regardless of caller.
+	var all: Array[HeelKawnian] = PawnAccess.find_pawns()
+	_living_pawns_cache.clear()
+	for p in all:
+		if p != null and is_instance_valid(p) and p.data != null and not bool(p.data.is_dead):
+			_living_pawns_cache.append(p)
+	_living_pawns_cache_tick = t
+	# Build region→pawns index in the same pass
+	_pawns_by_region_cache.clear()
+	for p in _living_pawns_cache:
 		if p.data == null:
 			continue
 		var rk: int = WorldMemory._region_key(p.data.tile_pos.x, p.data.tile_pos.y)
-		if not region_set.has(rk):
+		if not _pawns_by_region_cache.has(rk):
+			_pawns_by_region_cache[rk] = []
+		(_pawns_by_region_cache[rk] as Array).append(p)
+	return _living_pawns_cache
+
+
+## Return pawns belonging to a settlement's regions using the cached index.
+## O(R) where R = number of regions in the settlement, instead of O(P).
+func _pawns_in_settlement_indexed(st: Dictionary) -> Array[HeelKawnian]:
+	var regv: Variant = st.get("regions", PackedInt32Array())
+	if not (regv is PackedInt32Array):
+		return []
+	var regs: PackedInt32Array = regv as PackedInt32Array
+	var out: Array[HeelKawnian] = []
+	var seen: Dictionary = {}
+	for rk in regs:
+		var arr: Variant = _pawns_by_region_cache.get(int(rk), null)
+		if arr is Array:
+			for p in arr:
+				var pid: int = int(p.data.id) if p.data != null else -1
+				if pid >= 0 and not seen.has(pid):
+					seen[pid] = true
+					out.append(p)
+	return out
+
+
+## Compute the dominant clan and nation for each settlement based on
+## the pawns living in its regions. Used by TerritoryOverlay for coloring.
+func _compute_dominant_clans() -> void:
+	for st in settlements:
+		if not st is Dictionary:
+			continue
+		var d: Dictionary = st as Dictionary
+		var pawns: Array[HeelKawnian] = _pawns_in_settlement_indexed(d)
+		if pawns.is_empty():
+			d["dominant_clan_id"] = -1
+			d["dominant_nation_id"] = -1
+			continue
+		# Count clan membership
+		var clan_counts: Dictionary = {}
+		var nation_counts: Dictionary = {}
+		for p in pawns:
+			if p.data == null:
+				continue
+			var cid: int = int(p.data.clan_id)
+			if cid >= 0:
+				clan_counts[cid] = int(clan_counts.get(cid, 0)) + 1
+			var nid: int = int(p.data.nation_id)
+			if nid >= 0:
+				nation_counts[nid] = int(nation_counts.get(nid, 0)) + 1
+		# Find most common clan
+		var best_clan: int = -1
+		var best_clan_count: int = 0
+		for cid in clan_counts:
+			var cnt: int = int(clan_counts[cid])
+			if cnt > best_clan_count:
+				best_clan_count = cnt
+				best_clan = int(cid)
+		d["dominant_clan_id"] = best_clan
+		# Find most common nation
+		var best_nation: int = -1
+		var best_nation_count: int = 0
+		for nid in nation_counts:
+			var cnt: int = int(nation_counts[nid])
+			if cnt > best_nation_count:
+				best_nation_count = cnt
+				best_nation = int(nid)
+		d["dominant_nation_id"] = best_nation
+
+
+func _governance_for_settlement(st: Dictionary, _pawns_all: Array[HeelKawnian]) -> Dictionary:
+	# Use indexed lookup instead of scanning all pawns per settlement
+	var set_pawns: Array[HeelKawnian] = _pawns_in_settlement_indexed(st)
+	if set_pawns.is_empty():
+		return {"type": "anarchy", "ruler_id": -1, "council_ids": PackedInt32Array()}
+	var ranked: Array[Dictionary] = []
+	for p in set_pawns:
+		if p.data == null:
 			continue
 		ranked.append({
 			"id": int(p.data.id),
@@ -1210,17 +2682,21 @@ func _governance_for_settlement(st: Dictionary, pawns: Array[Pawn]) -> Dictionar
 	if ranked.is_empty():
 		return {"type": "anarchy", "ruler_id": -1, "council_ids": PackedInt32Array()}
 	# Influence scales with local settlement population.
+	# Build a lookup dict from settlement pawns only.
+	var pawn_by_id: Dictionary = {}
+	for p in set_pawns:
+		if p.data != null:
+			pawn_by_id[int(p.data.id)] = p
 	for rec in ranked:
 		var pid: int = int((rec as Dictionary).get("id", -1))
-		for p in pawns:
-			if p.data != null and int(p.data.id) == pid:
-				(rec as Dictionary)["influence"] = p.data.calculate_influence(ranked.size())
-				# Life-path ruler bonus: pawns on ruler path gain influence boost.
-				if int(p.data.life_path) == 3:  # PawnData.LifePath.RULER
-					var lp_prog: int = int(p.data.life_path_progress)
-					var ruler_bonus: float = float(lp_prog) * 0.5  # +0.5 per progress level
-					(rec as Dictionary)["influence"] = float((rec as Dictionary)["influence"]) + ruler_bonus
-				break
+		var p: HeelKawnian = pawn_by_id.get(pid) as HeelKawnian
+		if p != null and p.data != null:
+			(rec as Dictionary)["influence"] = p.data.calculate_influence(ranked.size())
+			# Life-path ruler bonus: pawns on ruler path gain influence boost.
+			if int(p.data.life_path) == 3:  # HeelKawnianData.LifePath.RULER
+				var lp_prog: int = int(p.data.life_path_progress)
+				var ruler_bonus: float = float(lp_prog) * 0.5  # +0.5 per progress level
+				(rec as Dictionary)["influence"] = float((rec as Dictionary)["influence"]) + ruler_bonus
 	ranked.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 		var ai: float = float(a.get("influence", 0.0))
 		var bi: float = float(b.get("influence", 0.0))
@@ -1338,13 +2814,30 @@ func to_save_dict() -> Dictionary:
 	var gf: Dictionary = {}
 	for k_any in _governance_form_by_center.keys():
 		gf[str(k_any)] = str(_governance_form_by_center[k_any])
-	return {"governance_forms": gf}
+	var hf: Dictionary = {}
+	for k_any in _historical_formal.keys():
+		var e: Variant = _historical_formal[k_any]
+		if e is Dictionary:
+			hf[str(k_any)] = (e as Dictionary).duplicate(true)
+	return {"governance_forms": gf, "historical_formal": hf}
 
 
 func from_save_dict(d: Variant) -> void:
 	_governance_form_by_center.clear()
+	_historical_formal.clear()
 	if d == null or not (d is Dictionary):
 		return
+	var hf_v: Variant = (d as Dictionary).get("historical_formal", {})
+	if hf_v is Dictionary:
+		for k_any in (hf_v as Dictionary).keys():
+			var ck: int = int(str(k_any))
+			var e_v: Variant = (hf_v as Dictionary)[k_any]
+			if ck >= 0 and e_v is Dictionary:
+				_historical_formal[ck] = (e_v as Dictionary).duplicate(true)
+				# A restored founding must not re-fire its chronicle/faction
+				# registration as if newly founded.
+				if bool((_historical_formal[ck] as Dictionary).get("active", false)):
+					_polity_formal_announced[ck] = true
 	var gf_v: Variant = (d as Dictionary).get("governance_forms", {})
 	if not (gf_v is Dictionary):
 		return
@@ -1406,12 +2899,12 @@ func propose_war_for_pawn(ruler_id: int, target_settlement_id: int) -> bool:
 	return true
 
 
-func _process_war_state(settlement_idx: int, pawns: Array[Pawn]) -> void:
+func _process_war_state(settlement_idx: int, pawns: Array[HeelKawnian]) -> void:
 	if settlement_idx < 0 or settlement_idx >= settlements.size() or not (settlements[settlement_idx] is Dictionary):
 		return
 	var st: Dictionary = settlements[settlement_idx] as Dictionary
 	var ws: Dictionary = _coerce_war_status_from_settlement(st)
-	var set_pawns: Array[Pawn] = _pawns_in_settlement(st, pawns)
+	var set_pawns: Array[HeelKawnian] = _pawns_in_settlement_indexed(st)
 	var center: int = int(st.get("center_region", -1))
 	if str(ws.get("state", "peace")) == "at_war":
 		_assign_military_hierarchy(set_pawns)
@@ -1435,13 +2928,13 @@ func _resolve_war_votes(settlement_idx: int) -> void:
 		return
 	var st: Dictionary = settlements[settlement_idx] as Dictionary
 	var ws: Dictionary = _coerce_war_status_from_settlement(st)
-	var pawns: Array[Pawn] = _pawns_in_settlement(st, _living_pawns())
+	var pawns: Array[HeelKawnian] = _pawns_in_settlement_indexed(st)
 	if pawns.is_empty():
 		ws["state"] = "peace"
 		st["war_status"] = ws
 		settlements[settlement_idx] = st
 		return
-	var council: Array[Pawn] = _top_influence(pawns, 5)
+	var council: Array[HeelKawnian] = _top_influence(pawns, 5)
 	var favor: int = 0
 	var against: int = 0
 	var vote_records: Array = []
@@ -1459,7 +2952,7 @@ func _resolve_war_votes(settlement_idx: int) -> void:
 		settlements[settlement_idx] = st
 		return
 	ws["state"] = "mobilizing"
-	var lords: Array[Pawn] = _top_influence_excluding(pawns, 20, council)
+	var lords: Array[HeelKawnian] = _top_influence_excluding(pawns, 20, council)
 	var total_weight: float = 0.0
 	var favor_weight: float = 0.0
 	for p in lords:
@@ -1481,7 +2974,7 @@ func _resolve_war_votes(settlement_idx: int) -> void:
 	st["war_status"] = ws
 	settlements[settlement_idx] = st
 	if ws["state"] == "at_war":
-		var set_pawns: Array[Pawn] = _pawns_in_settlement(st, _living_pawns())
+		var set_pawns: Array[HeelKawnian] = _pawns_in_settlement_indexed(st)
 		_assign_military_hierarchy(set_pawns)
 		var center: int = int(st.get("center_region", -1))
 		if center >= 0 and not bool(_war_command_announced.get(center, false)):
@@ -1492,7 +2985,7 @@ func _resolve_war_votes(settlement_idx: int) -> void:
 				_war_battle_spawned[center] = true
 
 
-func _pawns_in_settlement(st: Dictionary, pawns: Array[Pawn]) -> Array[Pawn]:
+func _pawns_in_settlement(st: Dictionary, pawns: Array[HeelKawnian]) -> Array[HeelKawnian]:
 	var regv: Variant = st.get("regions", PackedInt32Array())
 	if not (regv is PackedInt32Array):
 		return []
@@ -1500,7 +2993,7 @@ func _pawns_in_settlement(st: Dictionary, pawns: Array[Pawn]) -> Array[Pawn]:
 	var region_set: Dictionary = {}
 	for rk in regs:
 		region_set[int(rk)] = true
-	var out: Array[Pawn] = []
+	var out: Array[HeelKawnian] = []
 	for p in pawns:
 		if p.data == null:
 			continue
@@ -1510,33 +3003,37 @@ func _pawns_in_settlement(st: Dictionary, pawns: Array[Pawn]) -> Array[Pawn]:
 	return out
 
 
-func _top_influence(pawns: Array[Pawn], count: int) -> Array[Pawn]:
-	var arr: Array[Pawn] = pawns.duplicate()
-	arr.sort_custom(func(a: Pawn, b: Pawn) -> bool:
-		if a.data == null or b.data == null:
-			return false
-		if not is_equal_approx(a.data.influence, b.data.influence):
-			return a.data.influence > b.data.influence
-		return int(a.data.id) < int(b.data.id)
+func _top_influence(pawns: Array[HeelKawnian], count: int) -> Array[HeelKawnian]:
+	# Build index pairs, sort by influence, then pick top N — avoids array duplicate.
+	var scored: Array = []
+	for p in pawns:
+		if p.data != null:
+			scored.append({"p": p, "inf": p.data.influence, "id": int(p.data.id)})
+	scored.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		if not is_equal_approx(a["inf"], b["inf"]):
+			return a["inf"] > b["inf"]
+		return a["id"] < b["id"]
 	)
-	if arr.size() > count:
-		arr.resize(count)
-	return arr
+	var result: Array[HeelKawnian] = []
+	var limit: int = mini(count, scored.size())
+	for i in range(limit):
+		result.append(scored[i]["p"])
+	return result
 
 
-func _top_influence_excluding(pawns: Array[Pawn], count: int, excluded: Array[Pawn]) -> Array[Pawn]:
+func _top_influence_excluding(pawns: Array[HeelKawnian], count: int, excluded: Array[HeelKawnian]) -> Array[HeelKawnian]:
 	var blocked: Dictionary = {}
 	for p in excluded:
 		if p != null and p.data != null:
 			blocked[int(p.data.id)] = true
-	var filtered: Array[Pawn] = []
+	var filtered: Array[HeelKawnian] = []
 	for p in pawns:
 		if p.data != null and not blocked.has(int(p.data.id)):
 			filtered.append(p)
 	return _top_influence(filtered, count)
 
 
-func _council_vote_yes(p: Pawn) -> bool:
+func _council_vote_yes(p: HeelKawnian) -> bool:
 	if p == null or p.data == null:
 		return false
 	var pressure: float = float(ColonySimServices.get_food_pressure()) + float(ColonySimServices.get_housing_pressure())
@@ -1544,7 +3041,7 @@ func _council_vote_yes(p: Pawn) -> bool:
 	return score >= 1.0
 
 
-func _senate_vote_yes(p: Pawn) -> bool:
+func _senate_vote_yes(p: HeelKawnian) -> bool:
 	if p == null or p.data == null:
 		return false
 	var loyalty: float = float(p.data.affinities.get("diplomacy", 0.5))
@@ -1552,7 +3049,7 @@ func _senate_vote_yes(p: Pawn) -> bool:
 	return (loyalty + kills_proxy) >= 0.75
 
 
-func _assign_military_hierarchy(pawns: Array[Pawn]) -> void:
+func _assign_military_hierarchy(pawns: Array[HeelKawnian]) -> void:
 	if pawns.is_empty():
 		return
 	var ranked: Array[Dictionary] = []
@@ -1569,7 +3066,7 @@ func _assign_military_hierarchy(pawns: Array[Pawn]) -> void:
 		return int(a.get("id", 0)) < int(b.get("id", 0))
 	)
 	for i in range(ranked.size()):
-		var p: Pawn = ranked[i].pawn as Pawn
+		var p: HeelKawnian = ranked[i].pawn as HeelKawnian
 		if p == null or p.data == null:
 			continue
 		if i == 0:
@@ -1597,13 +3094,13 @@ func settlement_should_declare_war(src_idx: int, target_idx: int) -> bool:
 		+ float(ColonySimServices.get_materials_pressure())
 		+ float(ColonySimServices.get_haul_pressure())
 	) / 4.0
-	var living: Array[Pawn] = _living_pawns()
-	var src_score: float = _settlement_military_score(_pawns_in_settlement(src_st, living))
-	var dst_score: float = _settlement_military_score(_pawns_in_settlement(dst_st, living))
+	var living: Array[HeelKawnian] = _living_pawns()
+	var src_score: float = _settlement_military_score(_pawns_in_settlement_indexed(src_st))
+	var dst_score: float = _settlement_military_score(_pawns_in_settlement_indexed(dst_st))
 	return pressure >= 0.55 and src_score > dst_score
 
 
-func _settlement_military_score(pawns: Array[Pawn]) -> float:
+func _settlement_military_score(pawns: Array[HeelKawnian]) -> float:
 	var total: float = 0.0
 	for p in pawns:
 		if p == null or p.data == null:
@@ -1618,7 +3115,7 @@ func get_settlement_military_score(settlement_idx: int) -> float:
 	if settlement_idx < 0 or settlement_idx >= settlements.size() or not (settlements[settlement_idx] is Dictionary):
 		return 0.0
 	var st: Dictionary = settlements[settlement_idx] as Dictionary
-	return _settlement_military_score(_pawns_in_settlement(st, _living_pawns()))
+	return _settlement_military_score(_pawns_in_settlement_indexed(st))
 
 
 func _trigger_war_battle_spawn(src_settlement_id: int, target_settlement_id: int, strength: float) -> bool:
@@ -1642,12 +3139,12 @@ func get_war_profile_for_region(region_key: int) -> Dictionary:
 func update_settlement_intents(tick: int) -> void:
 	if tick % INTENT_UPDATE_INTERVAL_TICKS != 0:
 		return
-	var living_pawns: Array[Pawn] = _living_pawns()
+	var living_pawns: Array[HeelKawnian] = _living_pawns()
 	for i in range(settlements.size()):
 		if not (settlements[i] is Dictionary):
 			continue
 		var st: Dictionary = settlements[i] as Dictionary
-		var settlement_pawns: Array[Pawn] = _pawns_in_settlement(st, living_pawns)
+		var settlement_pawns: Array[HeelKawnian] = _pawns_in_settlement_indexed(st)
 		var local_food_pressure: float = _calculate_local_food_pressure(settlement_pawns)
 		var local_housing_pressure: float = _calculate_local_housing_pressure(st, settlement_pawns)
 		var war_state: String = _war_state_string_from_settlement(st)
@@ -1693,6 +3190,399 @@ func update_settlement_intents(tick: int) -> void:
 				"life_path_tally": lp_tally,
 			})
 		settlements[i] = st
+
+		# Cultural drift from meaning pressure: the world's memory shapes
+		# settlement identity over time. Famine → defensive. Safety → open.
+		_apply_meaning_drift(st, tick)
+		settlements[i] = st
+
+	# Diaspora pressure check: when food + housing + grudge pressure is high,
+	# pawns may leave to found a daughter settlement.
+	_check_diaspora_pressure(tick)
+	# Pressure situation detection: name emergent crises for readability.
+	_check_pressure_situations(tick)
+	# Generational shift: detect when founding generation dies off.
+	_check_generational_shift(tick)
+
+
+## Cultural drift from meaning pressure: the world's memory shapes settlement identity.
+## Settlements in famine-stricken or dangerous regions slowly drift toward DEFENSIVE.
+## Settlements in safe, fertile, learned regions slowly drift toward OPEN.
+## Drift is slow — culture doesn't flip overnight. It accumulates over many update cycles.
+func _apply_meaning_drift(st: Dictionary, tick: int) -> void:
+	var center_rk: int = int(st.get("center_region", -1))
+	if center_rk < 0:
+		return
+	# Only drift every 3rd intent update cycle (every ~1500 ticks)
+	if posmod(tick, INTENT_UPDATE_INTERVAL_TICKS * 3) != 0:
+		return
+	var tags: PackedStringArray = WorldMeaning.get_region_tags(center_rk)
+	var drift_score: float = 0.0
+	for tag in tags:
+		match tag:
+			# Danger/famine tags push toward DEFENSIVE
+			"famine_stricken":
+				drift_score -= 0.4
+			"hunger_place":
+				drift_score -= 0.25
+			"repeated_death", "blood_soaked":
+				drift_score -= 0.3
+			"graveyard":
+				drift_score -= 0.35
+			"cursed":
+				drift_score -= 0.5
+			"fire_prone":
+				drift_score -= 0.15
+			"ruined":
+				drift_score -= 0.1
+			# Myth formation: ancient danger drives stronger defensive drift
+			"old_death_place":
+				drift_score -= 0.35
+			"ancient_death_place":
+				drift_score -= 0.5
+			"old_famine":
+				drift_score -= 0.3
+			"ancient_famine":
+				drift_score -= 0.45
+			# Safety/abundance tags push toward OPEN
+			"safe_hearth":
+				drift_score += 0.3
+			"fertile":
+				drift_score += 0.2
+			"learned":
+				drift_score += 0.15
+			"welcoming":
+				drift_score += 0.1
+			"resilient":
+				drift_score += 0.2
+			"educated":
+				drift_score += 0.1
+			# Myth formation: ancient safety drives stronger open drift
+			"old_heart":
+				drift_score += 0.35
+			"ancient_heart":
+				drift_score += 0.5
+			"old_wisdom":
+				drift_score += 0.25
+			"ancient_wisdom":
+				drift_score += 0.35
+			# Ritual Echo System: active customs push toward OPEN (community bonds)
+			"burial_grove":
+				drift_score += 0.15  # shared grief = community
+			"teaching_ground":
+				drift_score += 0.2   # knowledge sharing = openness
+			"feast_ground":
+				drift_score += 0.15  # shared food = trust
+			"builder_yard":
+				drift_score += 0.1   # construction = investment
+			"gathering_place":
+				drift_score += 0.2   # crossroads = cosmopolitanism
+			# Faded customs: weaker but still present
+			"faded_burial_grove":
+				drift_score += 0.05
+			"faded_teaching_ground":
+				drift_score += 0.08
+			"faded_feast_ground":
+				drift_score += 0.05
+			"faded_builder_yard":
+				drift_score += 0.04
+			"faded_gathering_place":
+				drift_score += 0.08
+			# New meaning pipeline: conflict tags push toward DEFENSIVE
+			"war_torn":
+				drift_score -= 0.4
+			"grudge_haunted":
+				drift_score -= 0.2
+			"war_echo":
+				drift_score -= 0.25
+			"dangerous_ground":
+				drift_score -= 0.2
+			"blood_stained":
+				drift_score -= 0.1
+			"old_battleground":
+				drift_score -= 0.25
+			"ancient_battleground":
+				drift_score -= 0.4
+			"faded_war_echo":
+				drift_score -= 0.08
+			# New meaning pipeline: craft/trade/culture/authority push toward OPEN
+			"craftsman_quarter":
+				drift_score += 0.15  # industry = investment
+			"industrial":
+				drift_score += 0.1
+			"forge_echo":
+				drift_score += 0.12
+			"faded_forge_echo":
+				drift_score += 0.04
+			"governed":
+				drift_score += 0.1   # governance = stability
+			"seat_of_power":
+				drift_score += 0.2   # authority center = confidence
+			"trading_post":
+				drift_score += 0.15  # trade = openness
+			"merchant_quarter":
+				drift_score += 0.2
+			"market_echo":
+				drift_score += 0.12
+			"faded_market_echo":
+				drift_score += 0.04
+			"sacred":
+				drift_score += 0.15  # sacred = community
+			"hallowed":
+				drift_score += 0.25
+			"sanctuary_echo":
+				drift_score += 0.15
+			"faded_sanctuary_echo":
+				drift_score += 0.05
+			"storied":
+				drift_score += 0.1   # legacy = pride
+			"ancient_lineage":
+				drift_score += 0.2
+			"world_touched":
+				drift_score += 0.1
+			# Myth-amplified new tags
+			"old_forge":
+				drift_score += 0.08
+			"ancient_forge":
+				drift_score += 0.15
+			"old_throne":
+				drift_score += 0.1
+			"ancient_throne":
+				drift_score += 0.2
+			"old_market":
+				drift_score += 0.08
+			"ancient_market":
+				drift_score += 0.15
+			"old_sanctuary":
+				drift_score += 0.1
+			"ancient_sanctuary":
+				drift_score += 0.2
+	# Apply drift as tiny adjustments to scar_max and reputation_min
+	# These are the inputs to _derive_culture_type_v1_for_age
+	# Positive drift → more open → lower scar, higher reputation
+	# Negative drift → more defensive → higher scar, lower reputation
+	var scar_max: int = int(st.get("scar_max", 0))
+	var rep_min: int = int(st.get("reputation_min", 0))
+	if drift_score > 0.2:
+		# Drift toward OPEN: reduce scar, increase reputation
+		scar_max = maxi(0, scar_max - 1)
+		rep_min = mini(rep_min + 1, 5)
+	elif drift_score < -0.2:
+		# Drift toward DEFENSIVE: increase scar, decrease reputation
+		scar_max = mini(scar_max + 1, 5)
+		rep_min = maxi(rep_min - 1, -5)
+	st["scar_max"] = scar_max
+	st["reputation_min"] = rep_min
+	# Knowledge ecology: settlements with lost knowledge drift toward DEFENSIVE
+	# (knowledge sealed = cultural loss = fear of forgetting)
+	if KnowledgeSystem != null and KnowledgeSystem.has_method("get_knowledge_security_for_settlement"):
+		var ksec: Dictionary = KnowledgeSystem.get_knowledge_security_for_settlement(center_rk)
+		var lost_count: int = (ksec.get("lost", []) as Array).size()
+		if lost_count >= 2:
+			scar_max = mini(scar_max + 1, 5)  # Lost knowledge = cultural scar
+			rep_min = maxi(rep_min - 1, -5)
+		elif lost_count >= 1:
+			scar_max = mini(scar_max + 1, 5)  # Mild scar from knowledge loss
+	st["scar_max"] = scar_max
+	st["reputation_min"] = rep_min
+	# Recalculate culture type from the drifted values
+	st["culture_type"] = SettlementPlanner.get_culture_type_for_settlement(st)
+
+
+# === Diaspora Pressure Architecture ===
+# When a settlement reaches critical pressure (food + housing + social tension),
+# one or more pawns may leave to found a daughter settlement.
+# This is not scripted — it emerges from threshold crossing.
+
+const DIASPORA_CHECK_INTERVAL_TICKS: int = 2000
+const DIASPORA_CHECK_PHASE_OFFSET: int = 311
+const DIASPORA_FOOD_PRESSURE_THRESHOLD: float = 0.7
+const DIASPORA_HOUSING_PRESSURE_THRESHOLD: float = 0.7
+const DIASPORA_MIN_POPULATION: int = 8  # Settlement must have 8+ pawns for exile to happen
+const DIASPORA_MIN_EXILES: int = 2       # At least 2 pawns must leave together
+const DIASPORA_MAX_EXILES: int = 5       # Cap on group size
+const DIASPORA_GRUDGE_THRESHOLD: float = 0.3  # 30% of pawns must have active grudges
+
+## Check all settlements for diaspora pressure and trigger exile events.
+func _check_diaspora_pressure(tick: int) -> void:
+	if not GameManager.periodic_phase_due(tick, DIASPORA_CHECK_INTERVAL_TICKS, DIASPORA_CHECK_PHASE_OFFSET):
+		return
+	if ColonySimServices == null:
+		return
+	var food_pressure: float = ColonySimServices.get_food_pressure()
+	var housing_pressure: float = ColonySimServices.get_housing_pressure()
+	# Both pressures must be high simultaneously
+	if food_pressure < DIASPORA_FOOD_PRESSURE_THRESHOLD or housing_pressure < DIASPORA_HOUSING_PRESSURE_THRESHOLD:
+		return
+	# Find settlements with enough population and sufficient grudge density
+	for i in range(settlements.size()):
+		if not (settlements[i] is Dictionary):
+			continue
+		var st: Dictionary = settlements[i] as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		# Count living pawns in this settlement
+		var settlement_pawns: Array = []
+		var grudge_pawns: Array = []
+		for n in PawnAccess.find_pawns():
+			if n == null or not is_instance_valid(n):
+				continue
+			if not n.has_method("get"):
+				continue
+			var data_v: Variant = n.get("data")
+			if data_v == null:
+				continue
+			var pawn_sid: int = data_v.settlement_id
+			if pawn_sid != center_rk:
+				continue
+			settlement_pawns.append(n)
+			# Check for active grudges
+			var nn = data_v.get("neural_network") if data_v != null else null
+			if nn != null and nn.has_method("get_strongest_grudge_target_id"):
+				if nn.get_strongest_grudge_target_id() >= 0:  # Has an active grudge target
+					grudge_pawns.append(n)
+		if settlement_pawns.size() < DIASPORA_MIN_POPULATION:
+			continue
+		# Grudge density check
+		var grudge_ratio: float = float(grudge_pawns.size()) / float(settlement_pawns.size())
+		if grudge_ratio < DIASPORA_GRUDGE_THRESHOLD:
+			continue
+		# Diaspora pressure triggered! Select exile group
+		_trigger_exile(st, settlement_pawns, grudge_pawns, tick, food_pressure, housing_pressure)
+
+
+## Trigger an exile event: select a group of pawns to leave and found a daughter settlement.
+func _trigger_exile(parent_settlement: Dictionary, all_pawns: Array, grudge_pawns: Array, tick: int, food_pressure: float, housing_pressure: float) -> void:
+	var center_rk: int = int(parent_settlement.get("center_region", -1))
+	# Select exile group: prioritize pawns with strongest grudges
+	# Deterministic: sort by pawn id, then pick from grudge_pawns
+	var candidates: Array = []
+	for n in grudge_pawns:
+		if n == null or not is_instance_valid(n):
+			continue
+		var data_v: Variant = n.get("data")
+		if data_v == null:
+			continue
+		candidates.append({"node": n, "id": int(data_v.id)})
+	candidates.sort_custom(func(a, b): return int(a["id"]) < int(b["id"]))
+	# Pick exile group size (2-5, capped by available candidates)
+	var group_size: int = mini(DIASPORA_MAX_EXILES, maxi(DIASPORA_MIN_EXILES, candidates.size() / 2))
+	if candidates.size() < DIASPORA_MIN_EXILES:
+		return  # Not enough candidates
+	var exile_group: Array = []
+	for j in range(mini(group_size, candidates.size())):
+		exile_group.append(candidates[j]["node"])
+	if exile_group.size() < DIASPORA_MIN_EXILES:
+		return
+	# Find a suitable founding location (unclaimed region, 15+ tiles from parent)
+	var parent_center: Vector2i = SettlementPlanner._center_tile_of_region_key(center_rk)
+	var founding_tile: Vector2i = _find_exile_founding_tile(parent_center, tick)
+	if founding_tile.x < 0:
+		return  # No suitable location found
+	# Record the exile event in WorldMemory
+	var exile_ids: Array = []
+	for n in exile_group:
+		var data_v: Variant = n.get("data")
+		if data_v != null:
+			exile_ids.append(int(data_v.id))
+	var founding_rk: int = WorldMemory._region_key(founding_tile.x, founding_tile.y)
+	var pressure_chain: String = "food:%.2f+housing:%.2f+grudge:%.2f" % [food_pressure, housing_pressure, float(grudge_pawns.size()) / float(all_pawns.size())]
+	WorldMemory.record_event({
+		"type": "diaspora_exile",
+		"k": WorldMemory.Kind.MIGRATION_STARTED,
+		"r": founding_rk,
+		"t": tick,
+		"from_region": center_rk,
+		"to_region": founding_rk,
+		"exile_pawn_ids": exile_ids,
+		"parent_settlement": center_rk,
+		"pressure_chain": pressure_chain,
+	})
+	# Mark exiled pawns with diaspora state
+	for n in exile_group:
+		var data_v: Variant = n.get("data")
+		if data_v == null:
+			continue
+		data_v.settlement_id = -1  # Remove from parent settlement
+		data_v._diaspora_origin = center_rk  # Track origin for homesickness
+		data_v._diaspora_tick = tick
+		# Path the pawn toward the founding location
+		if n.has_method("autonomy_draft_goto"):
+			n.autonomy_draft_goto(founding_tile, "diaspora_exile", 0)
+	# Record founding pressure on the new settlement (will be created when pawns arrive)
+	_pending_diaspora_foundings[founding_rk] = {
+		"parent_settlement_id": center_rk,
+		"founding_pressure": pressure_chain,
+		"founding_tick": tick,
+		"exile_ids": exile_ids,
+	}
+
+
+## Pending diaspora foundings: region_key -> founding info
+## When pawns arrive and settle, the settlement is created with parent info.
+var _pending_diaspora_foundings: Dictionary = {}
+
+
+## Find a suitable tile for exile founding.
+## Must be unclaimed, passable, and 15+ tiles from parent center.
+func _find_exile_founding_tile(parent_center: Vector2i, tick: int) -> Vector2i:
+	var wd_node = get_node_or_null("/root/World")
+	if wd_node == null:
+		return Vector2i(-1, -1)
+	var wd = wd_node.get("data") if wd_node.has_method("get") else null
+	if wd == null:
+		return Vector2i(-1, -1)
+	if not wd.has_method("in_bounds"):
+		return Vector2i(-1, -1)
+	# Deterministic search: spiral outward from a seed offset
+	var seed_val: int = posmod(tick * 31 + parent_center.x * 9176 + parent_center.y * 131, 1000)
+	var angle_offset: float = float(seed_val % 360) * PI / 180.0
+	for dist in range(15, 40):
+		for angle_step in range(8):
+			var angle: float = angle_offset + float(angle_step) * PI / 4.0
+			var tx: int = int(round(parent_center.x + float(dist) * cos(angle)))
+			var ty: int = int(round(parent_center.y + float(dist) * sin(angle)))
+			if not wd.in_bounds(tx, ty):
+				continue
+			if not wd.is_passable(tx, ty):
+				continue
+			var rk: int = WorldMemory._region_key(tx, ty)
+			# Check if region is unclaimed
+			if _region_state.has(rk):
+				continue
+			return Vector2i(tx, ty)
+	return Vector2i(-1, -1)
+
+
+## When a settlement is built from regions, check if it's a diaspora founding
+## and apply parent settlement info.
+func _apply_diaspora_founding(st: Dictionary, center_rk: int) -> void:
+	if _pending_diaspora_foundings.has(center_rk):
+		var info: Dictionary = _pending_diaspora_foundings[center_rk]
+		st["parent_settlement_id"] = int(info.get("parent_settlement_id", -1))
+		st["founding_pressure"] = str(info.get("founding_pressure", ""))
+		st["founding_tick"] = int(info.get("founding_tick", -1))
+		# Copy degraded cultural tags from parent
+		var parent_id: int = int(info.get("parent_settlement_id", -1))
+		if parent_id >= 0:
+			var parent_st: Variant = get_settlement_at_region(parent_id)
+			if parent_st != null and parent_st is Dictionary:
+				var parent_tags: Variant = (parent_st as Dictionary).get("cultural_tags", [])
+				if parent_tags is Array:
+					# Degraded copy: keep 60% of tags (deterministic based on tick)
+					var kept_tags: Array = []
+					var tick_salt: int = int(info.get("founding_tick", 0))
+					for idx in range(parent_tags.size()):
+						if posmod(tick_salt + idx * 7, 10) < 6:  # 60% retention
+							kept_tags.append(parent_tags[idx])
+					st["cultural_tags"] = kept_tags
+		# Add founding pressure tag
+		var pressure: String = str(info.get("founding_pressure", ""))
+		if not pressure.is_empty():
+			var tags: Variant = st.get("cultural_tags", [])
+			if tags is Array:
+				tags.append("founded_by_exile:" + pressure)
+				st["cultural_tags"] = tags
+		_pending_diaspora_foundings.erase(center_rk)
 
 
 ## Derive settlement intent with life-path awareness. This is a v2 version
@@ -1748,7 +3638,7 @@ func _derive_settlement_intent_v2(
 
 ## Tally the life paths of all pawns in a settlement. Returns a dictionary
 ## with keys "farmer", "soldier", "ruler", "wanderer" and integer counts.
-func _tally_settlement_life_paths(pawns: Array[Pawn]) -> Dictionary:
+func _tally_settlement_life_paths(pawns: Array[HeelKawnian]) -> Dictionary:
 	var tally: Dictionary = {"farmer": 0, "soldier": 0, "ruler": 0, "wanderer": 0}
 	for p in pawns:
 		if p == null or p.data == null:
@@ -1776,7 +3666,7 @@ func _derive_settlement_intent(st: Dictionary, local_food_pressure: float, local
 	return INTENT_GROW
 
 
-func _calculate_local_food_pressure(pawns: Array[Pawn]) -> float:
+func _calculate_local_food_pressure(pawns: Array[HeelKawnian]) -> float:
 	if pawns.is_empty():
 		return 0.0
 	var hunger_sum: float = 0.0
@@ -1784,7 +3674,7 @@ func _calculate_local_food_pressure(pawns: Array[Pawn]) -> float:
 	for p in pawns:
 		if p == null or p.data == null:
 			continue
-		# PawnData.hunger is 0..100 with higher=better (less hungry),
+		# HeelKawnianData.hunger is 0..100 with higher=better (less hungry),
 		# so pressure is inverse normalized hunger.
 		hunger_sum += clamp(p.data.hunger, 0.0, 100.0)
 		count += 1
@@ -1794,7 +3684,7 @@ func _calculate_local_food_pressure(pawns: Array[Pawn]) -> float:
 	return clamp(1.0 - (avg_hunger / 100.0), 0.0, 1.0)
 
 
-func _calculate_local_housing_pressure(st: Dictionary, pawns: Array[Pawn]) -> float:
+func _calculate_local_housing_pressure(st: Dictionary, pawns: Array[HeelKawnian]) -> float:
 	if pawns.size() < 2:
 		return 0.0
 	var regv: Variant = st.get("regions", PackedInt32Array())
@@ -1836,7 +3726,7 @@ func _resource_bucket_for_job_type(job_type: int) -> String:
 		return "stone"
 	if job_type == Job.Type.MINE:
 		return "ore_proxy"
-	if job_type == Job.Type.FORAGE or job_type == Job.Type.HUNT:
+	if job_type == Job.Type.FORAGE or job_type == Job.Type.HUNT or job_type == Job.Type.FISH:
 		return "food"
 	if job_type == Job.Type.TRADE_HAUL:
 		return "trade"
@@ -1904,7 +3794,7 @@ func _emit_specialization_validation_log_if_needed(tick: int, settlement_idx: in
 		front_count = (fronts_v as Array).size()
 	print(
 			(
-					"[SPECIALIZATION_VALIDATE] tick=%d settlement_idx=%d center_region=%d committed_state=%s "
+                    "[SPECIALIZATION_VALIDATE] tick=%d settlement_idx=%d center_region=%d committed_state=%s "
 					+ "current_intent=%s rp_wood=%.4f rp_stone=%.4f rp_ore_proxy=%.4f rp_food=%.4f rp_trade=%.4f rp_total_relevant_jobs=%d "
 					+ "specialization_phase=%s specialization_channel=%s specialization_candidate_channel=%s "
 					+ "specialization_confidence=%d preferred_front_count=%d note=resource_pressure_job_proxy_not_stock_scarcity"
@@ -2110,6 +4000,7 @@ func _intent_allows_front_job(intent: String, job_type: int) -> bool:
 			return (
 				job_type == Job.Type.FORAGE
 				or job_type == Job.Type.HUNT
+				or job_type == Job.Type.FISH
 				or job_type == Job.Type.TRADE_HAUL
 				or job_type == Job.Type.CHOP
 			)
@@ -2364,7 +4255,7 @@ func _state_to_meaning_label(state: String) -> String:
 		"revivable":
 			return "scarred"
 		"recovering":
-			return "recovering"
+			return "scarred"  # recovering settlements are still scarred but healing
 		"abandoned":
 			return "bloodied"
 		"permanently_abandoned":
@@ -2396,3 +4287,829 @@ func get_resource_pressure_for_tile(tile_pos: Vector2i) -> Dictionary:
 		if rp_v is Dictionary:
 			return (rp_v as Dictionary).duplicate(true)
 	return _default_resource_pressure()
+
+
+# ============================================================
+## Law & Custom System
+# ============================================================
+
+## Laws affect: behavior, penalties, rewards
+## Structure: settlement_id -> Array of law dictionaries
+
+var _laws: Dictionary = {}  ## settlement_id -> Array[Dictionary]
+var _law_id_counter: int = 1
+
+
+## Add a law to a settlement
+## law_data should contain: type, description, penalties, rewards
+func add_law(settlement_id: int, law_data: Dictionary) -> int:
+	if settlement_id < 0:
+		push_error("[SettlementMemory] Invalid settlement_id for add_law")
+		return -1
+	
+	if not _laws.has(settlement_id):
+		_laws[settlement_id] = []
+	
+	var law_id: int = _law_id_counter
+	_law_id_counter += 1
+	
+	var law: Dictionary = {
+		"id": law_id,
+		"settlement_id": settlement_id,
+		"type": law_data.get("type", "custom"),
+		"description": law_data.get("description", ""),
+		"penalties": law_data.get("penalties", []),
+		"rewards": law_data.get("rewards", []),
+		"created_tick": GameManager.tick_count if (GameManager != null) else 0,
+		"active": true,
+	}
+	
+	(_laws[settlement_id] as Array).append(law)
+	
+	## Record in WorldMemory
+	if WorldMemory != null and WorldMemory.has_method("record_event"):
+		var pol_nm: String = ""
+		for s_any in settlements:
+			if s_any is Dictionary and int((s_any as Dictionary).get("center_region", -1)) == settlement_id:
+				pol_nm = str((s_any as Dictionary).get("polity_display_name", (s_any as Dictionary).get("name", "")))
+				break
+		WorldMemory.record_event({
+			"type": "law_added",
+			"settlement_id": settlement_id,
+			"law_id": law_id,
+			"law_type": law.get("type", "custom"),
+			"law_description": str(law.get("description", "")),
+			"polity_name": pol_nm,
+			"tick": GameManager.tick_count if (GameManager != null) else 0,
+		})
+	
+	return law_id
+
+
+## Remove a law from a settlement
+func remove_law(settlement_id: int, law_id: int) -> bool:
+	if not _laws.has(settlement_id):
+		return false
+	
+	var laws_array: Array = _laws[settlement_id] as Array
+	for i in range(laws_array.size() - 1, -1, -1):
+		var law: Dictionary = laws_array[i] as Dictionary
+		if int(law.get("id", -1)) == law_id:
+			laws_array.remove_at(i)
+			## Record in WorldMemory
+			if WorldMemory != null and WorldMemory.has_method("record_event"):
+				WorldMemory.record_event({
+					"type": "law_removed",
+					"settlement_id": settlement_id,
+					"law_id": law_id,
+					"tick": GameManager.tick_count if (GameManager != null) else 0,
+				})
+			return true
+	return false
+
+
+## Get all laws for a settlement
+func get_laws(settlement_id: int) -> Array:
+	if not _laws.has(settlement_id):
+		return []
+	return (_laws[settlement_id] as Array).duplicate(true)
+
+
+## Get a specific law by ID
+func get_law(settlement_id: int, law_id: int) -> Dictionary:
+	if not _laws.has(settlement_id):
+		return {}
+	
+	var laws_array: Array = _laws[settlement_id] as Array
+	for law_v in laws_array:
+		if law_v is Dictionary:
+			var law: Dictionary = law_v as Dictionary
+			if int(law.get("id", -1)) == law_id:
+				return law.duplicate(true)
+	return {}
+
+
+## Check if a pawn violates any laws
+## Returns: Array of violated law IDs
+func check_law_violations(settlement_id: int, pawn_data: Dictionary) -> Array:
+	var violations: Array = []
+	if not _laws.has(settlement_id):
+		return violations
+	var pawn_id: int = int(pawn_data.get("pawn_id", -1))
+	var food_pressure: float = 0.0
+	var warm_pressure: float = 0.0
+	if ColonySimServices != null:
+		food_pressure = ColonySimServices.get_food_pressure()
+		warm_pressure = ColonySimServices.get_warmth_pressure(settlement_id)
+	var laws_array: Array = _laws[settlement_id] as Array
+	for law_v in laws_array:
+		if law_v is not Dictionary:
+			continue
+		var law: Dictionary = law_v as Dictionary
+		if not law.get("active", true):
+			continue
+		var law_id: int = int(law.get("id", -1))
+		if law_id < 0:
+			continue
+		var law_type: String = str(law.get("type", ""))
+		match law_type:
+			"share_food_in_crisis":
+				if food_pressure >= 0.55 and _pawn_withholds_food_in_crisis(pawn_data):
+					violations.append(law_id)
+			"maintain_hearth":
+				if _pawn_neglects_hearth_duty(settlement_id, pawn_id, pawn_data, warm_pressure):
+					violations.append(law_id)
+			"no_theft":
+				if CrimeSystem != null and CrimeSystem.has_recent_crime(pawn_id, "theft", 600):
+					violations.append(law_id)
+			"egregore_mutual_aid":
+				if food_pressure >= 0.55 and _pawn_withholds_food_in_crisis(pawn_data):
+					violations.append(law_id)
+			"egregore_market_charter":
+				if CrimeSystem != null and CrimeSystem.has_recent_crime(pawn_id, "theft", 1200):
+					violations.append(law_id)
+			"egregore_martial_code":
+				if CrimeSystem != null and (CrimeSystem.has_recent_crime(pawn_id, "assault", 1200) or CrimeSystem.has_recent_crime(pawn_id, "murder", 2400)):
+					violations.append(law_id)
+			"egregore_austerity_rite":
+				if _pawn_hoards_resources_in_hardship(pawn_data, food_pressure):
+					violations.append(law_id)
+			_:
+				pass
+	return violations
+
+
+func _pawn_withholds_food_in_crisis(pawn_data: Dictionary) -> bool:
+	var carrying: int = int(pawn_data.get("carrying", Item.Type.NONE))
+	if not Item.is_food(carrying):
+		return false
+	if int(pawn_data.get("carrying_count", 0)) <= 0:
+		return false
+	if float(pawn_data.get("hunger", 100.0)) <= 32.0:
+		return false
+	if not bool(pawn_data.get("food_emergency", false)):
+		return false
+	var job_type: int = int(pawn_data.get("current_job_type", -1))
+	if job_type == Job.Type.TRADE_HAUL:
+		return false
+	return true
+
+
+func _pawn_neglects_hearth_duty(
+		settlement_id: int,
+		pawn_id: int,
+		pawn_data: Dictionary,
+		warm_pressure: float,
+) -> bool:
+	if warm_pressure < 0.35:
+		return false
+	if ColonySimServices == null:
+		return false
+	var hearths: int = ColonySimServices._hearth_count_for_scope(settlement_id)
+	var pending: int = ColonySimServices.count_pending_fire_pits_in_region(settlement_id)
+	var cold: int = ColonySimServices.count_cold_uncovered_pawns(settlement_id)
+	if cold <= 0 or hearths + pending > 0:
+		return false
+	var chief_id: int = get_construction_chief_pawn_id(settlement_id)
+	if pawn_id != chief_id:
+		return false
+	var carrying: int = int(pawn_data.get("carrying", Item.Type.NONE))
+	if carrying != Item.Type.WOOD:
+		return false
+	return int(pawn_data.get("current_job_type", -1)) < 0
+
+
+func _pawn_hoards_resources_in_hardship(pawn_data: Dictionary, food_pressure: float) -> bool:
+	if food_pressure < 0.45:
+		return false
+	var carrying_count: int = int(pawn_data.get("carrying_count", 0))
+	if carrying_count <= 0:
+		return false
+	if float(pawn_data.get("hunger", 100.0)) <= 40.0:
+		return false
+	if bool(pawn_data.get("food_emergency", false)):
+		return false
+	var job_type: int = int(pawn_data.get("current_job_type", -1))
+	# Hoarding is only flagged if the pawn is idle while hardship is active.
+	return job_type < 0
+
+
+## Save/Load support
+func _laws_to_save_dict() -> Dictionary:
+	return {
+		"laws": _laws.duplicate(true),
+		"law_id_counter": _law_id_counter,
+	}
+
+func _laws_from_save_dict(d: Dictionary) -> void:
+	_laws.clear()
+	_law_id_counter = 1
+
+	if d.has("laws"):
+		_laws = d["laws"].duplicate(true)
+	if d.has("law_id_counter"):
+		_law_id_counter = int(d["law_id_counter"])
+
+
+# === Pressure Situation Detector ===
+# When multiple pressures converge, detect and name the situation.
+# This makes emergent crises readable to the player.
+
+const SITUATION_CHECK_INTERVAL_TICKS: int = 500
+const SITUATION_CHECK_PHASE_OFFSET: int = 73
+
+## Current active situations per settlement: center_rk -> Array of { name, severity, tick }
+var _active_situations: Dictionary = {}
+
+## Detect pressure convergence situations for all settlements.
+func _check_pressure_situations(tick: int) -> void:
+	if not GameManager.periodic_phase_due(tick, SITUATION_CHECK_INTERVAL_TICKS, SITUATION_CHECK_PHASE_OFFSET):
+		return
+	if ColonySimServices == null:
+		return
+	var food_pressure: float = ColonySimServices.get_food_pressure()
+	var housing_pressure: float = ColonySimServices.get_housing_pressure()
+
+	for i in range(settlements.size()):
+		if not (settlements[i] is Dictionary):
+			continue
+		var st: Dictionary = settlements[i] as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		var situations: Array = []
+
+		# Count living pawns and check various pressures
+		var pop: int = 0
+		var elder_count: int = 0
+		var youth_count: int = 0
+		var grudge_count: int = 0
+		for n in PawnAccess.find_pawns():
+			if n == null or not is_instance_valid(n):
+				continue
+			if not n.has_method("get"):
+				continue
+			var data_v: Variant = n.get("data")
+			if data_v == null:
+				continue
+			if int(data_v.settlement_id) != center_rk:
+				continue
+			pop += 1
+			var pawn_age: int = int(data_v.age)
+			if pawn_age >= 60:
+				elder_count += 1
+			elif pawn_age < 18:
+				youth_count += 1
+			var nn = data_v.get("neural_network") if data_v != null else null
+			if nn != null and nn.has_method("get_strongest_grudge_target_id"):
+				if nn.get_strongest_grudge_target_id() >= 0:
+					grudge_count += 1
+
+		# Famine situation
+		if food_pressure >= 0.8:
+			situations.append({"name": "famine", "severity": 1.0, "tick": tick})
+		elif food_pressure >= 0.5:
+			situations.append({"name": "food_shortage", "severity": 0.5, "tick": tick})
+
+		# Overcrowding situation
+		if housing_pressure >= 0.8:
+			situations.append({"name": "overcrowding", "severity": 1.0, "tick": tick})
+		elif housing_pressure >= 0.5:
+			situations.append({"name": "housing_strain", "severity": 0.5, "tick": tick})
+
+		# Knowledge crisis
+		if KnowledgeSystem != null and KnowledgeSystem.has_method("get_knowledge_security_for_settlement"):
+			var ksec: Dictionary = KnowledgeSystem.get_knowledge_security_for_settlement(center_rk)
+			var lost_count: int = (ksec.get("lost", []) as Array).size()
+			var at_risk_count: int = (ksec.get("at_risk", []) as Array).size()
+			if lost_count >= 2:
+				situations.append({"name": "knowledge_crisis", "severity": 1.0, "tick": tick})
+			elif at_risk_count >= 3:
+				situations.append({"name": "knowledge_at_risk", "severity": 0.6, "tick": tick})
+
+		# Social tension
+		if pop > 0 and grudge_count > 0:
+			var grudge_ratio: float = float(grudge_count) / float(pop)
+			if grudge_ratio >= 0.5:
+				situations.append({"name": "social_crisis", "severity": 1.0, "tick": tick})
+			elif grudge_ratio >= 0.3:
+				situations.append({"name": "social_tension", "severity": 0.5, "tick": tick})
+
+		# Generational shift: elder majority dying off
+		if pop > 0 and elder_count >= pop / 2 and elder_count >= 3:
+			situations.append({"name": "generational_shift", "severity": 0.7, "tick": tick})
+
+		# Composite situations: when two or more pressures converge
+		var high_severity: int = 0
+		for s in situations:
+			if float(s.get("severity", 0.0)) >= 0.8:
+				high_severity += 1
+		if high_severity >= 2:
+			situations.append({"name": "convergence_crisis", "severity": 1.0, "tick": tick})
+
+		# Record new situations to WorldMemory
+		var prev_situations: Array = _active_situations.get(center_rk, [])
+		var prev_names: Dictionary = {}
+		for ps in prev_situations:
+			prev_names[str(ps.get("name", ""))] = true
+		for s in situations:
+			var s_name: String = str(s.get("name", ""))
+			if not prev_names.has(s_name):
+				# New situation detected — record it
+				WorldMemory.record_event({
+					"type": "pressure_situation",
+					"k": WorldMemory.Kind.SETTLEMENT_EVENT,
+					"r": center_rk,
+					"t": tick,
+					"situation": s_name,
+					"severity": float(s.get("severity", 0.0)),
+				})
+
+		_active_situations[center_rk] = situations
+
+
+## Get active situations for a settlement.
+func get_active_situations(center_rk: int) -> Array:
+	return _active_situations.get(center_rk, [])
+
+
+# === Generational Shift Tracker ===
+# Tracks when the founding generation dies off and a new generation takes over.
+
+## Founding generation: tick -> pawn_ids born within 1000 ticks of settlement founding
+var _founding_generation: Dictionary = {}  # center_rk -> Array of pawn_ids
+
+## Check for generational shifts. When the founding generation is mostly dead,
+## record a generational shift event.
+func _check_generational_shift(tick: int) -> void:
+	if not GameManager.periodic_phase_due(tick, 3000, 431):
+		return
+	for i in range(settlements.size()):
+		if not (settlements[i] is Dictionary):
+			continue
+		var st: Dictionary = settlements[i] as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		var founding_tick: int = int(st.get("founding_tick", -1))
+		if founding_tick < 0:
+			# Use birth_tick of oldest living pawn as proxy
+			var oldest_tick: int = 999999999
+			for n in PawnAccess.find_pawns():
+				if n == null or not is_instance_valid(n):
+					continue
+				if not n.has_method("get"):
+					continue
+				var data_v: Variant = n.get("data")
+				if data_v == null:
+					continue
+				if int(data_v.settlement_id) != center_rk:
+					continue
+				if int(data_v.birth_tick) < oldest_tick:
+					oldest_tick = int(data_v.birth_tick)
+			if oldest_tick < 999999999:
+				founding_tick = oldest_tick
+			else:
+				continue
+		# Identify founding generation: pawns born within 2000 ticks of founding
+		if not _founding_generation.has(center_rk):
+			var founders: Array = []
+			for n in PawnAccess.find_pawns():
+				if n == null or not is_instance_valid(n):
+					continue
+				if not n.has_method("get"):
+					continue
+				var data_v: Variant = n.get("data")
+				if data_v == null:
+					continue
+				if int(data_v.settlement_id) != center_rk:
+					continue
+				if absi(int(data_v.birth_tick) - founding_tick) <= 2000:
+					founders.append(int(data_v.id))
+			if founders.size() >= 2:
+				_founding_generation[center_rk] = founders
+		# Check if most founders are dead
+		if _founding_generation.has(center_rk):
+			var founders: Array = _founding_generation[center_rk]
+			var alive_count: int = 0
+			for fid in founders:
+				for n in PawnAccess.find_pawns():
+					if n == null or not is_instance_valid(n):
+						continue
+					if not n.has_method("get"):
+						continue
+					var data_v: Variant = n.get("data")
+					if data_v == null:
+						continue
+					if int(data_v.id) == int(fid):
+						alive_count += 1
+						break
+			# If 75%+ of founders are dead, generational shift
+			if founders.size() >= 2 and alive_count <= founders.size() / 4:
+				WorldMemory.record_event({
+					"type": "generational_shift",
+					"k": WorldMemory.Kind.SETTLEMENT_EVENT,
+					"r": center_rk,
+					"t": tick,
+					"founders_total": founders.size(),
+					"founders_alive": alive_count,
+				})
+				# Clear founding generation — shift recorded once
+				_founding_generation.erase(center_rk)
+
+
+# === Map polity identity (CK / Ages of Conflict style emergent borders) ===
+
+static func polity_id_for_center(center_rk: int) -> int:
+	return center_rk if center_rk >= 0 else -1
+
+
+static func color_for_polity_id(polity_id: int) -> Color:
+	if polity_id < 0:
+		return Color(0.55, 0.55, 0.55, 1.0)
+	var hue: float = fmod(
+			float(abs(polity_id)) * 0.618033988749895 + float((polity_id >> 10) & 0x3F) * 0.011,
+			1.0,
+	)
+	return Color.from_hsv(hue, 0.58, 0.88, 1.0)
+
+
+static func border_color_array_for_polity(polity_id: int) -> PackedFloat32Array:
+	var c: Color = color_for_polity_id(polity_id)
+	return PackedFloat32Array([c.r, c.g, c.b])
+
+
+func get_active_polity_count() -> int:
+	var seen: Dictionary = {}
+	for st_any in settlements:
+		if not (st_any is Dictionary):
+			continue
+		var st: Dictionary = st_any as Dictionary
+		if not _is_polity_visible(st):
+			continue
+		var pid: int = int(st.get("polity_id", -1))
+		if pid < 0:
+			continue
+		seen[pid] = true
+	return seen.size()
+
+
+func get_polity_at_region(region_key: int) -> Dictionary:
+	var st_v: Variant = get_settlement_at_region(region_key)
+	if st_v is not Dictionary:
+		return {}
+	return get_polity_summary(st_v as Dictionary)
+
+
+func get_polity_summary(st: Dictionary) -> Dictionary:
+	var pid: int = int(st.get("polity_id", -1))
+	var formal: bool = bool(st.get("is_formal_settlement", false))
+	var nm: String = str(st.get("polity_display_name", st.get("name", "")))
+	var bc: PackedFloat32Array = st.get("border_color", PackedFloat32Array()) as PackedFloat32Array
+	return {
+		"polity_id": pid,
+		"display_name": nm,
+		"border_color": bc,
+		"is_formal": formal,
+		"proto_stable": bool(st.get("polity_proto_stable", false)),
+		"center_region": int(st.get("center_region", -1)),
+	}
+
+
+func is_polity_visible(st: Dictionary) -> bool:
+	if bool(st.get("is_formal_settlement", false)):
+		return true
+	return bool(st.get("polity_proto_stable", false))
+
+
+func _is_polity_visible(st: Dictionary) -> bool:
+	return is_polity_visible(st)
+
+
+func _settlement_buildings_count(st: Dictionary) -> int:
+	var total: int = int(st.get("buildings_constructed", 0))
+	if total > 0:
+		return total
+	var regions_v: Variant = st.get("regions", null)
+	if regions_v is PackedInt32Array:
+		for rk in regions_v as PackedInt32Array:
+			var m: Dictionary = WorldMeaning.get_region_meaning(int(rk))
+			total += int(m.get("buildings_constructed", 0))
+	return total
+
+
+func _is_proto_polity_stable(st: Dictionary) -> bool:
+	if bool(st.get("is_formal_settlement", false)):
+		return true
+	var pop: int = int(st.get("population", 0))
+	if pop < 1:
+		return false
+	var buildings: int = _settlement_buildings_count(st)
+	if buildings >= 1:
+		return true
+	var kind: String = str(st.get("settlement_kind", "proto_site"))
+	return kind == "camp" or kind == "outpost"
+
+
+func _region_label_from_key(region_key: int) -> String:
+	if region_key < 0:
+		return "the wilds"
+	var rx: int = region_key & 0xFFFF
+	var ry: int = (region_key >> 16) & 0xFFFF
+	return "the %d·%d marches" % [rx, ry]
+
+
+func _ticks_to_winters(from_tick: int) -> int:
+	var now: int = GameManager.tick_count if GameManager != null else 0
+	var elapsed: int = maxi(0, now - from_tick) if from_tick >= 0 else now
+	return maxi(1, elapsed / TICKS_PER_WINTER)
+
+
+func _assign_polity_display_name(st: Dictionary) -> String:
+	var existing: String = str(st.get("name", "")).strip_edges()
+	if not existing.is_empty():
+		return existing
+	var center_rk: int = int(st.get("center_region", -1))
+	if NameGenerator != null and NameGenerator.has_method("generate_settlement_name"):
+		var gen: String = NameGenerator.generate_settlement_name(center_rk)
+		if not gen.is_empty():
+			return gen
+	return _region_label_from_key(center_rk).capitalize()
+
+
+func _apply_polity_identity() -> void:
+	for i in range(settlements.size()):
+		if not (settlements[i] is Dictionary):
+			continue
+		var st: Dictionary = settlements[i] as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		if center_rk < 0:
+			continue
+		var pid: int = polity_id_for_center(center_rk)
+		st["polity_id"] = pid
+		st["border_color"] = border_color_array_for_polity(pid)
+		var regions_v: Variant = st.get("regions", null)
+		var region_n: int = 0
+		if regions_v is PackedInt32Array:
+			region_n = (regions_v as PackedInt32Array).size()
+		st["polity_region_count"] = region_n
+		st["buildings_constructed"] = _settlement_buildings_count(st)
+		var stable: bool = _is_proto_polity_stable(st)
+		st["polity_proto_stable"] = stable
+		if stable:
+			var display: String = _assign_polity_display_name(st)
+			st["polity_display_name"] = display
+			if str(st.get("name", "")).is_empty():
+				st["name"] = display
+				st["name_resolved"] = true
+		else:
+			st["polity_display_name"] = ""
+		settlements[i] = st
+
+
+func _chronicle_polity_events() -> void:
+	if WorldMemory == null:
+		return
+	var tick_now: int = GameManager.tick_count if GameManager != null else 0
+	for st_any in settlements:
+		if not (st_any is Dictionary):
+			continue
+		var st: Dictionary = st_any as Dictionary
+		var center_rk: int = int(st.get("center_region", -1))
+		if center_rk < 0 or not _is_polity_visible(st):
+			continue
+		var region_n: int = int(st.get("polity_region_count", 0))
+		var prev_n: int = int(_polity_last_region_count.get(center_rk, region_n))
+		var pop: int = int(st.get("population", 0))
+		var prev_pop_key: String = "pop_%d" % center_rk
+		var prev_pop: int = int(_polity_last_region_count.get(prev_pop_key, pop))
+		if region_n > prev_n and pop >= prev_pop + POLITY_BORDER_GROWTH_POP_DELTA:
+			var polity_nm: String = str(st.get("polity_display_name", st.get("name", "Unnamed")))
+			var narrative: String = (
+                    "The borders of [b]%s[/b] swelled as families crossed into %s "
+					+ "(%d regions now hold their hearths)."
+					% [polity_nm, _region_label_from_key(center_rk), region_n]
+			)
+			WorldMemory.record_event({
+				"type": "territorial_growth",
+				"k": WorldMemory.Kind.SETTLEMENT_EVENT,
+				"r": center_rk,
+				"t": tick_now,
+				"polity_id": int(st.get("polity_id", center_rk)),
+				"polity_name": polity_nm,
+				"regions_before": prev_n,
+				"regions_after": region_n,
+				"population": pop,
+				"narrative": narrative,
+			})
+		_polity_last_region_count[center_rk] = region_n
+		_polity_last_region_count[prev_pop_key] = pop
+
+
+## Deferred: flag formal neighbors sharing a ruler house for future merge resolution.
+func _evaluate_polity_merge_stubs() -> void:
+	var formal_indices: Array[int] = []
+	for i in range(settlements.size()):
+		if not (settlements[i] is Dictionary):
+			continue
+		var st0: Dictionary = settlements[i] as Dictionary
+		st0["merge_eligible_stub"] = false
+		settlements[i] = st0
+		if bool(st0.get("is_formal_settlement", false)):
+			formal_indices.append(i)
+	for ii in range(formal_indices.size()):
+		var idx_a: int = formal_indices[ii]
+		var a: Dictionary = settlements[idx_a] as Dictionary
+		var ckr_a: int = int(a.get("center_region", -1))
+		if ckr_a < 0:
+			continue
+		var tile_a: Vector2i = SettlementPlanner._center_tile_of_region_key(ckr_a)
+		var house_a: String = _ruler_house_key_for_settlement(a)
+		for jj in range(ii + 1, formal_indices.size()):
+			var idx_b: int = formal_indices[jj]
+			var b: Dictionary = settlements[idx_b] as Dictionary
+			var ckr_b: int = int(b.get("center_region", -1))
+			if ckr_b < 0:
+				continue
+			if house_a.is_empty() or house_a != _ruler_house_key_for_settlement(b):
+				continue
+			var tile_b: Vector2i = SettlementPlanner._center_tile_of_region_key(ckr_b)
+			var dx: int = tile_a.x - tile_b.x
+			var dy: int = tile_a.y - tile_b.y
+			if dx * dx + dy * dy > POLITY_MERGE_DISTANCE_TILES * POLITY_MERGE_DISTANCE_TILES:
+				continue
+			a["merge_eligible_stub"] = true
+			b["merge_eligible_stub"] = true
+			settlements[idx_a] = a
+			settlements[idx_b] = b
+
+
+func _seed_emergent_community_laws(tick: int) -> void:
+	if tick % 400 != 0:
+		return
+	if ColonySimServices == null:
+		return
+	var food_p: float = ColonySimServices.get_food_pressure()
+	var warm_p: float = ColonySimServices.get_warmth_pressure()
+	for st_v in settlements:
+		if st_v is not Dictionary:
+			continue
+		var st: Dictionary = st_v as Dictionary
+		if not bool(st.get("is_formal_settlement", false)):
+			continue
+		var ckr: int = int(st.get("center_region", -1))
+		if ckr < 0:
+			continue
+		var existing: Array = get_laws(ckr)
+		if existing.size() >= 4:
+			continue
+		var has_types: Dictionary = {}
+		for law_v in existing:
+			if law_v is Dictionary:
+				has_types[str((law_v as Dictionary).get("type", ""))] = true
+		if food_p >= 0.55 and not has_types.has("share_food_in_crisis"):
+			add_law(ckr, {
+				"type": "share_food_in_crisis",
+				"description": "Households must bring surplus food to the common store when hunger rises.",
+				"penalties": ["withhold_food"],
+				"rewards": ["community_trust"],
+			})
+		if warm_p >= 0.35 and not has_types.has("maintain_hearth"):
+			add_law(ckr, {
+				"type": "maintain_hearth",
+				"description": "Every camp must keep a living fire for cooks and the freezing.",
+				"penalties": ["neglect_hearth"],
+				"rewards": ["warmth_safety"],
+			})
+		if int(st.get("population", 0)) >= 12 and not has_types.has("no_theft"):
+			add_law(ckr, {
+				"type": "no_theft",
+				"description": "Taking from another's carry or stockpile without leave is outlawed.",
+				"penalties": ["theft"],
+				"rewards": ["order"],
+			})
+
+
+func _pawn_display_name_for_id(pawn_id: int) -> String:
+	if pawn_id < 0:
+		return "no one"
+	for p_any in PawnAccess.find_alive_pawns():
+		if not (p_any is HeelKawnian):
+			continue
+		var p: HeelKawnian = p_any as HeelKawnian
+		if p == null or p.data == null or int(p.data.id) != pawn_id:
+			continue
+		var nm: String = str(p.data.display_name).strip_edges()
+		if not nm.is_empty():
+			return nm
+		return "HeelKawnian #%d" % pawn_id
+	return "a heir"
+
+
+func _process_polity_house_merges(tick: int) -> void:
+	var active_pairs: Dictionary = {}
+	for i in range(settlements.size()):
+		if not (settlements[i] is Dictionary):
+			continue
+		var st_a: Dictionary = settlements[i] as Dictionary
+		if not bool(st_a.get("merge_eligible_stub", false)):
+			continue
+		if not bool(st_a.get("is_formal_settlement", false)):
+			continue
+		var ckr_a: int = int(st_a.get("center_region", -1))
+		for j in range(i + 1, settlements.size()):
+			if not (settlements[j] is Dictionary):
+				continue
+			var st_b: Dictionary = settlements[j] as Dictionary
+			if not bool(st_b.get("merge_eligible_stub", false)):
+				continue
+			if not bool(st_b.get("is_formal_settlement", false)):
+				continue
+			var ckr_b: int = int(st_b.get("center_region", -1))
+			if ckr_a < 0 or ckr_b < 0:
+				continue
+			var pk: String = "%d|%d" % [mini(ckr_a, ckr_b), maxi(ckr_a, ckr_b)]
+			active_pairs[pk] = {"a": i, "b": j}
+	var stale: Array = []
+	for pk in _polity_merge_stub_since.keys():
+		if not active_pairs.has(pk):
+			stale.append(pk)
+	for pk in stale:
+		_polity_merge_stub_since.erase(pk)
+	for pk in active_pairs.keys():
+		var pair: Dictionary = active_pairs[pk] as Dictionary
+		var idx_a: int = int(pair.get("a", -1))
+		var idx_b: int = int(pair.get("b", -1))
+		if idx_a < 0 or idx_b < 0:
+			continue
+		if not _polity_merge_stub_since.has(pk):
+			_polity_merge_stub_since[pk] = tick
+			continue
+		var since: int = int(_polity_merge_stub_since[pk])
+		if tick - since < POLITY_MERGE_STUB_TICKS:
+			continue
+		_execute_polity_house_merge(idx_a, idx_b, tick)
+		_polity_merge_stub_since.erase(pk)
+
+
+func _execute_polity_house_merge(idx_a: int, idx_b: int, tick: int) -> void:
+	if idx_a < 0 or idx_b < 0 or idx_a >= settlements.size() or idx_b >= settlements.size():
+		return
+	var st_a: Dictionary = settlements[idx_a] as Dictionary
+	var st_b: Dictionary = settlements[idx_b] as Dictionary
+	var pop_a: int = int(st_a.get("population", 0))
+	var pop_b: int = int(st_b.get("population", 0))
+	var absorb_idx: int = idx_a
+	var keep_idx: int = idx_b
+	if pop_b > pop_a:
+		absorb_idx = idx_b
+		keep_idx = idx_a
+	var absorb: Dictionary = settlements[absorb_idx] as Dictionary
+	var keep: Dictionary = settlements[keep_idx] as Dictionary
+	var sr_v: Variant = absorb.get("regions", null)
+	var tr_v: Variant = keep.get("regions", null)
+	if sr_v is PackedInt32Array and tr_v is PackedInt32Array:
+		var sr: PackedInt32Array = sr_v as PackedInt32Array
+		var tr: PackedInt32Array = tr_v as PackedInt32Array
+		for rk in sr:
+			if not tr.has(rk):
+				tr.append(rk)
+		keep["regions"] = tr
+	keep["population"] = int(keep.get("population", 0)) + int(absorb.get("population", 0))
+	keep["buildings"] = int(keep.get("buildings", 0)) + int(absorb.get("buildings", 0))
+	keep["merge_eligible_stub"] = false
+	settlements[keep_idx] = keep
+	settlements.remove_at(absorb_idx)
+	var nm_keep: String = str(keep.get("polity_display_name", keep.get("name", "realm")))
+	var nm_abs: String = str(absorb.get("polity_display_name", absorb.get("name", "camp")))
+	if WorldMemory != null:
+		WorldMemory.record_event({
+			"type": "polity_merged",
+			"k": WorldMemory.Kind.SETTLEMENT_EVENT,
+			"tick": tick,
+			"polity_name": nm_keep,
+			"absorbed_name": nm_abs,
+			"center_region": int(keep.get("center_region", -1)),
+			"narrative": "%s absorbed the kindred realm of %s under one banner." % [nm_keep, nm_abs],
+		})
+	var main: Node = Engine.get_main_loop().root.get_node_or_null("Main") if Engine.get_main_loop() != null else null
+	if main != null:
+		var overlay: Node = main.get_node_or_null("WorldViewport/TerritoryOverlay")
+		if overlay != null and overlay.has_method("invalidate_territories"):
+			overlay.call("invalidate_territories")
+
+
+func _ruler_house_key_for_settlement(st: Dictionary) -> String:
+	var center_rk: int = int(st.get("center_region", -1))
+	if FactionManager != null and FactionManager.has_method("get_house_for_zone"):
+		var house: Dictionary = FactionManager.get_house_for_zone(str(center_rk))
+		if not house.is_empty():
+			return str(house.get("house_id", ""))
+	var ruler_id: int = int(st.get("current_ruler_id", -1))
+	if ruler_id < 0:
+		return ""
+	for p_any in PawnAccess.find_alive_pawns():
+		if not (p_any is HeelKawnian):
+			continue
+		var p: HeelKawnian = p_any as HeelKawnian
+		if p == null or not is_instance_valid(p) or p.data == null:
+			continue
+		if int(p.data.id) == ruler_id:
+			return "household_%d" % int(p.data.household_id)
+	return ""

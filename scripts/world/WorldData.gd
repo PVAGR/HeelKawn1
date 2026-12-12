@@ -23,6 +23,7 @@ var moisture: PackedFloat32Array
 
 var world_seed: int = 0
 
+static var current: WorldData = null
 
 func _init() -> void:
 	biomes.resize(TILE_COUNT)
@@ -56,6 +57,10 @@ func get_feature(x: int, y: int) -> int:
 	return features[index(x, y)]
 
 
+func set_feature(x: int, y: int, val: int) -> void:
+	features[index(x, y)] = val
+
+
 func get_elevation(x: int, y: int) -> float:
 	return elevation[index(x, y)]
 
@@ -71,6 +76,8 @@ static func is_tile_walkable(data: WorldData, x: int, y: int) -> bool:
 	if not data.in_bounds(x, y):
 		return false
 	var i: int = data.index(x, y)
+	if int(data.features[i]) == TileFeature.Type.FORD:
+		return true  # Ford makes any tile crossable
 	if not Biome.is_passable(data.biomes[i]):
 		return false
 	if int(data.features[i]) == TileFeature.Type.WALL:

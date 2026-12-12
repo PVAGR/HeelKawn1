@@ -10,6 +10,7 @@ extends Control
 var selected_agent_id: int = -1
 var refresh_interval: float = 1.0
 var time_since_refresh: float = 0.0
+var _last_refresh_agents: Array[Dictionary] = []
 
 func _ready() -> void:
 	# Connect button signals
@@ -37,9 +38,22 @@ func _refresh_agent_list() -> void:
 	if agent_list == null or AIAgentManager == null:
 		return
 	
-	agent_list.clear()
-	
+	# Get agent status efficiently
 	var agents: Array[Dictionary] = AIAgentManager.get_all_agent_status()
+	
+	# Early exit if no changes detected
+	if _last_refresh_agents.size() == agents.size():
+		var changed = false
+		for i in range(agents.size()):
+			if agents[i].get("agent_id", -1) != _last_refresh_agents[i].get("agent_id", -1):
+				changed = true
+				break
+		if not changed:
+			return
+	
+	_last_refresh_agents = agents.duplicate(true)
+	
+	agent_list.clear()
 	
 	for agent_status in agents:
 		var agent_id: int = agent_status.get("agent_id", -1)
@@ -55,7 +69,7 @@ func _refresh_agent_list() -> void:
 		
 		var status_text: String = "Agent %d (%s) - Goals: %d" % [agent_id, type_name, goal_count]
 		if controlled_pawn_id >= 0:
-			status_text += " - Pawn: %d" % controlled_pawn_id
+			status_text += " - HeelKawnian: %d" % controlled_pawn_id
 		else:
 			status_text += " - Spectator"
 		
@@ -101,7 +115,7 @@ func _update_agent_details() -> void:
 	var details_text: String = ""
 	details_text += "[b]Agent %d (%s)[/b]\n\n" % [selected_agent_id, type_name]
 	details_text += "[b]Status:[/b]\n"
-	details_text += "Controlled Pawn: %d\n" % (controlled_pawn_id if controlled_pawn_id >= 0 else "None (Spectator)")
+	details_text += "Controlled HeelKawnian: %d\n" % (controlled_pawn_id if controlled_pawn_id >= 0 else "None (Spectator)")
 	details_text += "Active Goals: %d\n" % goal_count
 	details_text += "Memory Size: %d observations\n" % memory_size
 	details_text += "Last Decision: Tick %d\n\n" % last_decision
@@ -117,7 +131,7 @@ func _update_agent_details() -> void:
 	if controlled_pawn_id >= 0:
 		var pawn_obs: Dictionary = ObservationAPI.observe_pawn(controlled_pawn_id)
 		if not pawn_obs.has("error"):
-			details_text += "[b]Controlled Pawn:[/b]\n"
+			details_text += "[b]Controlled HeelKawnian:[/b]\n"
 			details_text += "Name: %s\n" % pawn_obs.get("display_name", "Unknown")
 			details_text += "Health: %d%%\n" % pawn_obs.get("health_percentage", 0)
 			details_text += "Hunger: %.0f\n" % pawn_obs.get("hunger", 0)

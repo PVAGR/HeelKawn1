@@ -43,8 +43,6 @@ func process(world: World, main: Node2D, from_memory_dirty: bool) -> void:
 	for p in ps.pawns:
 		if p != null and is_instance_valid(p) and p.data != null:
 			alive0 += 1
-	if alive0 == 0:
-		return
 	var eligible: Array[Dictionary] = _gather_eligible_settlements()
 	if eligible.is_empty():
 		return
@@ -102,16 +100,49 @@ func process(world: World, main: Node2D, from_memory_dirty: bool) -> void:
 		if spawned_count <= 0:
 			continue
 		_last_rebirth_tick_by_center[ck2] = now1
-		MythMemory.register_rebirth_success(ckey)
-		WorldMemory.record_event({
-			"type": "settlement_rebirth",
-			"tick": now1,
-			"center_region": ckey,
-			"spawned_count": spawned_count,
-			"culture_name": str(s.get("culture_name", "")),
-			"state": str(s.get("state", "")),
-			"tradition": inherited.duplicate(true),
-		})
+		MemoryManager.register_myth_rebirth_success(ckey)
+		# Determine lineage continuity: check recent events for native-born pawns
+		var lineage_found: bool = false
+		var recent_events: Array = WorldMemory.get_recent_events_for_settlement(center_region, 1024, true)
+		for ev in recent_events:
+			var et: String = str(ev.get("type", "")).to_lower()
+			if et == "pawn_death" or et == "pawn_birth" or et == "generational_birth":
+				if ev.has("birth_settlement"):
+					if int(ev.get("birth_settlement", -1)) == center_region:
+						lineage_found = true
+						break
+		# Choose a base settlement name (try HistoricalSimulation if available)
+		var base_name: String = ""
+		var hist: Node = get_node_or_null("/root/HistoricalSimulation")
+		if hist != null and hist.has_method("_get_random_settlement_name"):
+			base_name = str(hist.call("_get_random_settlement_name"))
+		if base_name == "":
+			base_name = str(s.get("culture_name", "settlement")).capitalize()
+		# Apply lineage-based naming
+		if lineage_found:
+			s["settlement_name"] = "Continued %s" % base_name
+			WorldMemory.record_event({
+				"type": "settlement_revival_with_lineage",
+				"tick": now1,
+				"center_region": ckey,
+				"spawned_count": spawned_count,
+				"culture_name": str(s.get("culture_name", "")),
+				"state": str(s.get("state", "")),
+				"settlement_name": str(s.get("settlement_name", "")),
+				"tradition": inherited.duplicate(true),
+			})
+		else:
+			s["settlement_name"] = "New %s" % base_name
+			WorldMemory.record_event({
+				"type": "settlement_new_foundation",
+				"tick": now1,
+				"center_region": ckey,
+				"spawned_count": spawned_count,
+				"culture_name": str(s.get("culture_name", "")),
+				"state": str(s.get("state", "")),
+				"settlement_name": str(s.get("settlement_name", "")),
+				"tradition": inherited.duplicate(true),
+			})
 
 
 func _rebirth_spawn_target_count(now_tick: int, center_region: int) -> int:
@@ -182,8 +213,11 @@ func _prune_rebirth_tile_cache(eligible: Array[Dictionary]) -> void:
 func get_rebirth_eligibility(world: World, settlement: Dictionary) -> Dictionary:
 	var now: int = GameManager.tick_count
 	var state_now: String = str(settlement.get("state", ""))
-	if state_now != "revivable":
-		return {"ok": false, "reason": "state_not_revivable"}
+	# Accept both revivable AND recovering states for rebirth spawning
+	# Canonical flow: abandoned → revivable → recovering → active
+	# Both revivable and recovering settlements can receive new pawns
+	if state_now != "revivable" and state_now != "recovering":
+		return {"ok": false, "reason": "state_not_revivable_or_recovering"}
 	var scar_max: int = int(settlement.get("scar_max", 0))
 	if scar_max >= 3:
 		return {"ok": false, "reason": "scar_level_gte_3"}
@@ -220,7 +254,9 @@ func _gather_eligible_settlements() -> Array[Dictionary]:
 		if st is not Dictionary:
 			continue
 		var d: Dictionary = st as Dictionary
-		if str(d.get("state", "")) != "revivable":
+		var state_str: String = str(d.get("state", ""))
+		# Accept both revivable AND recovering states (canonical flow)
+		if state_str != "revivable" and state_str != "recovering":
 			continue
 		var reg2: Variant = d.get("regions", null)
 		if not (reg2 is PackedInt32Array):
@@ -275,8 +311,8 @@ func _sort_settlements_rebirth_order(arr: Array[Dictionary]) -> void:
 	arr.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 		var ac: int = int(a.get("center_region", -1))
 		var bc: int = int(b.get("center_region", -1))
-		var ap: float = float(IntentMemory.settlement_pressure.get(ac, 1.0))
-		var bp: float = float(IntentMemory.settlement_pressure.get(bc, 1.0))
+		var ap: float = float(MemoryManager.get_settlement_pressure().get(ac, 1.0))
+		var bp: float = float(MemoryManager.get_settlement_pressure().get(bc, 1.0))
 		if ap != bp:
 			return ap < bp
 		var ascar: int = int(a.get("scar_max", 99))
@@ -379,7 +415,7 @@ func _score_rebirth_tile(
 	if is_struct_neighbor:
 		score += TILE_SCORE_STRUCT_NEIGHBOR
 	var road_mul: float = RoadMemory.get_path_weight_mul(t.x, t.y)
-	var trade_mul: float = TradeMemory.get_trade_path_weight_mul(t.x, t.y)
+	var trade_mul: float = EconomyManager.get_trade_path_weight_mul(t.x, t.y)
 	score += int(round((1.12 - road_mul) * TILE_SCORE_ROAD_WEIGHT))
 	score += int(round((1.10 - trade_mul) * TILE_SCORE_TRADE_WEIGHT))
 	var mdist: int = abs(t.x - center.x) + abs(t.y - center.y)

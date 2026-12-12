@@ -1,6 +1,12 @@
 extends Node
+## Emitted after recompute() finishes updating all region meanings.
+signal meaning_changed
 ## Phase 2.2: deterministic, derived metrics from WorldMemory only.
 ## No writes to WorldMemory, no world mutation, no UI. Interpretation only (RNG allowed only for labeled non-canonical presentation tiers — default paths stay deterministic-from-facts).
+##
+## Phase 5+: Pressure event detection — monitors regional death concentration
+## and emits pressure_event signals via EventBus when thresholds are crossed.
+## This drives emergent behavior (famine → conflict, exodus, hoarding).
 
 ## Matches WorldMemory Kind enum (keep in sync; literal ints avoid autoload class timing).
 const KIND_PAWN_DEATH: int = 0
@@ -13,6 +19,33 @@ const KIND_STARVATION_EVENT: int = 9
 const KIND_MIGRATION_STARTED: int = 10
 const KIND_MIGRATION_COMPLETED: int = 11
 const KIND_TEACHING_EVENT: int = 12
+const KIND_FOOD_EVENT: int = 13
+const KIND_WORK_EVENT: int = 14
+const KIND_SETTLEMENT_EVENT: int = 15
+const KIND_CRAFT_EVENT: int = 16
+const KIND_AUTHORITY_EVENT: int = 17
+const KIND_TRADE_EVENT: int = 18
+const KIND_CONFLICT_EVENT: int = 19
+const KIND_LEGACY_EVENT: int = 20
+const KIND_CULTURE_EVENT: int = 21
+const KIND_INJURY_EVENT: int = 22
+const KIND_WORLD_EVENT: int = 23
+
+## Pressure event tuning
+const PRESSURE_CHECK_INTERVAL_TICKS: int = 500
+const PRESSURE_DEATH_THRESHOLD: int = 5
+const PRESSURE_DEATH_WINDOW_TICKS: int = 1000
+const PRESSURE_PHASE_OFFSET_TICKS: int = 73  # Offset to avoid clustering with other periodic checks
+
+## Track which regions have already emitted pressure events (to avoid spam)
+## region_key -> last pressure tick
+var _pressure_emitted_by_region: Dictionary = {}
+
+## Global meaning tokens aggregation
+var _global_meaning_tokens: Dictionary = {}
+
+## Pawn meanings: pawn_id -> derived meanings (Meaning Tokens, not ethics)
+var meaning_by_pawn: Dictionary = {}
 
 ## region_key (int) -> aggregated entry Dictionary
 var meaning_by_region: Dictionary = {}
@@ -26,23 +59,47 @@ var meaning_by_bloodline: Dictionary = {}
 ## Time period meanings: time period -> derived meanings
 var meaning_by_period: Dictionary = {}
 
+## Cursor for incremental recompute: index of last processed event.
+var _last_recompute_event_index: int = 0
+
+
+func _ready() -> void:
+	add_to_group("tickable")
+	if TickManager != null:
+		TickManager.mark_tickable_cache_dirty()
+
+
+func _on_world_tick(tick_number: int) -> void:
+	# Periodic pressure check for regional stress detection
+	if GameManager != null and GameManager.periodic_phase_due(tick_number, PRESSURE_CHECK_INTERVAL_TICKS, PRESSURE_PHASE_OFFSET_TICKS):
+		_check_regional_pressure(tick_number)
+
 
 func recompute() -> void:
-	meaning_by_region.clear()
-	meaning_by_settlement.clear()
-	meaning_by_bloodline.clear()
-	meaning_by_period.clear()
+	# If events were evicted (swap-pop), counts are stale — full rebuild needed.
+	if WorldMemory._eviction_occurred:
+		meaning_by_region.clear()
+		meaning_by_settlement.clear()
+		meaning_by_bloodline.clear()
+		meaning_by_period.clear()
+		_last_recompute_event_index = 0
+		WorldMemory._eviction_occurred = false
 
-	# Public snapshot; WorldMemory is not modified by this.
-	var ev: Variant = WorldMemory.to_save_dict().get("events", [])
-	if not (ev is Array):
+	# Incremental: only process new events since last recompute.
+	var ev: Array[Dictionary] = WorldMemory.get_events()
+	var ev_count: int = ev.size()
+
+	if _last_recompute_event_index >= ev_count:
+		# No new events — skip
 		return
 
-	# Count pawn/animal deaths and other events per region
-	for item in ev:
+	# Process only new events
+	var start_idx: int = _last_recompute_event_index
+	for i in range(start_idx, ev_count):
+		var item: Variant = ev[i]
 		if not item is Dictionary:
 			continue
-		var e: Dictionary = item
+		var e: Dictionary = item as Dictionary
 		if not e.has("r") or not e.has("k"):
 			continue
 		var rk: int = int(e["r"])
@@ -51,18 +108,26 @@ func recompute() -> void:
 		if not meaning_by_region.has(rk):
 			meaning_by_region[rk] = _default_region_entry()
 		var rec: Dictionary = meaning_by_region[rk]
+		# Track first event tick for myth formation (age-based tag amplification)
+		if int(rec.get("first_event_tick", -1)) < 0 or t < int(rec.get("first_event_tick", 999999999)):
+			rec["first_event_tick"] = t
 
 		match k:
 			KIND_PAWN_DEATH:
 				rec["pawn_deaths"] = int(rec["pawn_deaths"]) + 1
+				rec["total_deaths"] = int(rec["total_deaths"]) + 1
+				rec["last_death_tick"] = t
 			KIND_ANIMAL_DEATH:
 				rec["animal_deaths"] = int(rec["animal_deaths"]) + 1
+				rec["total_deaths"] = int(rec["total_deaths"]) + 1
 			KIND_BUILDING_CONSTRUCTED:
 				rec["buildings_constructed"] = int(rec.get("buildings_constructed", 0)) + 1
+				rec["last_build_tick"] = t
 			KIND_BUILDING_DESTROYED:
 				rec["buildings_destroyed"] = int(rec.get("buildings_destroyed", 0)) + 1
 			KIND_FIRE_STARTED:
 				rec["fires_started"] = int(rec.get("fires_started", 0)) + 1
+				rec["last_fire_tick"] = t
 			KIND_FIRE_EXTINGUISHED:
 				rec["fires_extinguished"] = int(rec.get("fires_extinguished", 0)) + 1
 			KIND_STARVATION_EVENT:
@@ -73,12 +138,76 @@ func recompute() -> void:
 				rec["migrations_completed"] = int(rec.get("migrations_completed", 0)) + 1
 			KIND_TEACHING_EVENT:
 				rec["teaching_events"] = int(rec.get("teaching_events", 0)) + 1
-		
+				rec["last_teaching_tick"] = t
+			KIND_FOOD_EVENT:
+				rec["food_events"] = int(rec.get("food_events", 0)) + 1
+				rec["last_food_tick"] = t
+			KIND_WORK_EVENT:
+				rec["work_events"] = int(rec.get("work_events", 0)) + 1
+				rec["last_work_tick"] = t
+			KIND_SETTLEMENT_EVENT:
+				rec["settlement_events"] = int(rec.get("settlement_events", 0)) + 1
+				rec["last_settlement_tick"] = t
+			KIND_CRAFT_EVENT:
+				rec["craft_events"] = int(rec.get("craft_events", 0)) + 1
+				rec["last_craft_tick"] = t
+			KIND_AUTHORITY_EVENT:
+				rec["authority_events"] = int(rec.get("authority_events", 0)) + 1
+				rec["last_authority_tick"] = t
+			KIND_TRADE_EVENT:
+				rec["trade_events"] = int(rec.get("trade_events", 0)) + 1
+				rec["last_trade_tick"] = t
+			KIND_CONFLICT_EVENT:
+				rec["conflict_events"] = int(rec.get("conflict_events", 0)) + 1
+				rec["last_conflict_tick"] = t
+			KIND_LEGACY_EVENT:
+				rec["legacy_events"] = int(rec.get("legacy_events", 0)) + 1
+				rec["last_legacy_tick"] = t
+			KIND_CULTURE_EVENT:
+				rec["culture_events"] = int(rec.get("culture_events", 0)) + 1
+				rec["last_culture_tick"] = t
+			KIND_INJURY_EVENT:
+				rec["injury_events"] = int(rec.get("injury_events", 0)) + 1
+				rec["last_injury_tick"] = t
+			KIND_WORLD_EVENT:
+				rec["world_events"] = int(rec.get("world_events", 0)) + 1
+				rec["last_world_tick"] = t
+
+		# Also process string-typed WorldMemory events for knowledge and lineage
+		var typ: String = str(e.get("type", "")).to_lower()
+		match typ:
+			"literature_recorded", "book_written":
+				rec["literature_recorded"] = int(rec.get("literature_recorded", 0)) + 1
+				rec["last_literature_tick"] = t
+			"settlement_revival_with_lineage":
+				rec["continuity_count"] = int(rec.get("continuity_count", 0)) + 1
+			"settlement_new_foundation":
+				rec["stranger_count"] = int(rec.get("stranger_count", 0)) + 1
+			"pawn_death":
+				rec["death_count"] = int(rec.get("death_count", 0)) + 1
+
+		# Read impact from ProgressionSystem
+		if has_node("/root/ProgressionSystem"):
+			var ps = get_node("/root/ProgressionSystem")
+			var total_impact = 0
+			if ps.has_method("get_all_impact_in_region"):
+				total_impact = ps.call("get_all_impact_in_region", rk)
+			elif ps.has_method("get_impact"):
+				total_impact = ps.call("get_impact", rk)
+
+			if total_impact > 1000:
+				rec["influential_here"] = true
+			if total_impact > 5000:
+				rec["legendary_land"] = true
+
 		var last: int = int(rec["last_death_tick"])
 		if t > last:
 			rec["last_death_tick"] = t
-	
-	# Derive total_deaths and death_density
+
+	_last_recompute_event_index = ev_count
+	meaning_changed.emit()
+
+	# Derive total_deaths and death_density (only for regions that got new events)
 	for rk in meaning_by_region.keys():
 		var r2: Dictionary = meaning_by_region[rk]
 		var pdc: int = int(r2.get("pawn_deaths", 0))
@@ -86,10 +215,19 @@ func recompute() -> void:
 		var tot: int = pdc + adc
 		r2["total_deaths"] = tot
 		r2["death_density"] = classify_death_density(tot)
-		r2["meaning_label"] = describe_meaning_label(tot)
-		r2["tags"] = _compute_region_tags(r2)
-	
-	# Derive enhanced meanings
+		# Lineage-based meaning overrides
+		var continuity_count: int = int(r2.get("continuity_count", 0))
+		var stranger_count: int = int(r2.get("stranger_count", 0))
+		var death_count: int = int(r2.get("death_count", 0))
+		if continuity_count > 1:
+			r2["meaning_label"] = "resilient"
+		elif death_count > 5 and stranger_count > 0:
+			r2["meaning_label"] = "cursed"
+		else:
+			r2["meaning_label"] = "scarred"
+		r2["tags"] = _compute_region_tags(r2, GameManager.tick_count)
+
+	# Derive enhanced meanings (these still iterate all events — acceptable for now)
 	_derive_settlement_meanings(ev)
 	_derive_bloodline_meanings(ev)
 	_derive_period_meanings(ev)
@@ -97,7 +235,7 @@ func recompute() -> void:
 
 func get_region_meaning(region_key: int) -> Dictionary:
 	if meaning_by_region.has(region_key):
-		return (meaning_by_region[region_key] as Dictionary).duplicate(true)
+		return meaning_by_region[region_key] as Dictionary
 	return _default_region_entry()
 
 
@@ -134,6 +272,23 @@ func get_region_meaning_summary(region_key: int) -> Dictionary:
 	return out
 
 
+## Public API: deterministic region tags derived from recorded world facts.
+## Returns a PackedStringArray of tag strings for the given region_key.
+## No mutation, no RNG, no UI. Tags are computed from WorldMemory event data.
+func get_region_tags(region_key: int) -> PackedStringArray:
+	var meaning: Dictionary = get_region_meaning(region_key)
+	var tags_val: Variant = meaning.get("tags", PackedStringArray())
+	if tags_val is PackedStringArray:
+		return tags_val
+	if tags_val is Array:
+		var psa: PackedStringArray = PackedStringArray()
+		for item in (tags_val as Array):
+			if item is String:
+				psa.append(item)
+		return psa
+	return PackedStringArray()
+
+
 func get_cultural_style(region_key: int) -> String:
 	var tags: PackedStringArray = get_zone_tags(str(region_key))
 	if "myth_origin" in tags:
@@ -162,11 +317,15 @@ func get_wildlife_trend(region_key: int) -> String:
 
 func _default_region_entry() -> Dictionary:
 	return {
+		"continuity_count": 0,
+		"stranger_count": 0,
+		"death_count": 0,
 		"pawn_deaths": 0,
 		"animal_deaths": 0,
 		"total_deaths": 0,
 		"death_density": "none",
 		"last_death_tick": -1,
+		"first_event_tick": -1,
 		"buildings_constructed": 0,
 		"buildings_destroyed": 0,
 		"fires_started": 0,
@@ -175,13 +334,42 @@ func _default_region_entry() -> Dictionary:
 		"migrations_started": 0,
 		"migrations_completed": 0,
 		"teaching_events": 0,
+		"food_events": 0,
+		"work_events": 0,
+		# Echo tracking: last tick of each action type for custom tag formation
+		"last_teaching_tick": -1,
+		"last_food_tick": -1,
+		"last_work_tick": -1,
+		"last_build_tick": -1,
+		"last_fire_tick": -1,
+		# New meaning pipeline categories
+		"settlement_events": 0,
+		"craft_events": 0,
+		"authority_events": 0,
+		"trade_events": 0,
+		"conflict_events": 0,
+		"legacy_events": 0,
+		"culture_events": 0,
+		"injury_events": 0,
+		"world_events": 0,
+		"literature_recorded": 0,
+		"last_settlement_tick": -1,
+		"last_craft_tick": -1,
+		"last_authority_tick": -1,
+		"last_trade_tick": -1,
+		"last_conflict_tick": -1,
+		"last_legacy_tick": -1,
+		"last_culture_tick": -1,
+		"last_injury_tick": -1,
+		"last_world_tick": -1,
+		"last_literature_tick": -1,
 		"tags": PackedStringArray(),
 	}
 
 
-func _compute_region_tags(data: Dictionary) -> PackedStringArray:
+func _compute_region_tags(data: Dictionary, current_tick: int = 0) -> PackedStringArray:
 	var tags: PackedStringArray = []
-	
+
 	var buildings_built: int = int(data.get("buildings_constructed", 0))
 	var buildings_destroyed: int = int(data.get("buildings_destroyed", 0))
 	var fires_started: int = int(data.get("fires_started", 0))
@@ -189,6 +377,14 @@ func _compute_region_tags(data: Dictionary) -> PackedStringArray:
 	var teaching_events: int = int(data.get("teaching_events", 0))
 	var migrations_completed: int = int(data.get("migrations_completed", 0))
 	var total_deaths: int = int(data.get("total_deaths", 0))
+
+	# Myth formation: compute age of this region's memory
+	var first_tick: int = int(data.get("first_event_tick", -1))
+	var age_ticks: int = 0
+	if first_tick >= 0 and current_tick > first_tick:
+		age_ticks = current_tick - first_tick
+	var is_ancient: bool = age_ticks >= 10000  # ~55 in-world years at 180 ticks/day
+	var is_old: bool = age_ticks >= 5000      # ~28 in-world years
 	
 	# Construction tags
 	if buildings_built >= 10:
@@ -227,7 +423,234 @@ func _compute_region_tags(data: Dictionary) -> PackedStringArray:
 		tags.append("graveyard")
 	if total_deaths >= 5:
 		tags.append("blood_soaked")
+	if total_deaths >= 2:
+		tags.append("repeated_death")
 	
+	# Hunger-place: starvation in an inhabited region
+	if starvation_events >= 1 and buildings_built >= 1:
+		tags.append("hunger_place")
+	
+	# Safe-hearth: shelter + knowledge + no deaths
+	if total_deaths == 0 and buildings_built >= 1 and teaching_events >= 1:
+		tags.append("safe_hearth")
+
+	# Food activity tags
+	var food_events: int = int(data.get("food_events", 0))
+	if food_events >= 10:
+		tags.append("fertile")
+	if food_events >= 5:
+		tags.append("farmed")
+
+	# Work activity tags
+	var work_events: int = int(data.get("work_events", 0))
+	if work_events >= 15:
+		tags.append("busy")
+	if work_events >= 5:
+		tags.append("active")
+
+	# Craft district tags
+	var craft_events: int = int(data.get("craft_events", 0))
+	if craft_events >= 10:
+		tags.append("craftsman_quarter")
+	if craft_events >= 5:
+		tags.append("industrial")
+
+	# Authority seat tags
+	var authority_events: int = int(data.get("authority_events", 0))
+	if authority_events >= 5:
+		tags.append("governed")
+	if authority_events >= 10:
+		tags.append("seat_of_power")
+
+	# Trade hub tags
+	var trade_events: int = int(data.get("trade_events", 0))
+	if trade_events >= 3:
+		tags.append("trading_post")
+	if trade_events >= 6:
+		tags.append("merchant_quarter")
+
+	# Conflict zone tags
+	var conflict_events: int = int(data.get("conflict_events", 0))
+	if conflict_events >= 5:
+		tags.append("war_torn")
+	if conflict_events >= 2:
+		tags.append("grudge_haunted")
+
+	# Legacy ground tags
+	var legacy_events: int = int(data.get("legacy_events", 0))
+	if legacy_events >= 5:
+		tags.append("storied")
+	if legacy_events >= 10:
+		tags.append("ancient_lineage")
+
+	# Culture site tags
+	var culture_events: int = int(data.get("culture_events", 0))
+	if culture_events >= 3:
+		tags.append("sacred")
+	if culture_events >= 6:
+		tags.append("hallowed")
+
+	# Knowledge & Literature tags (Phase 5)
+	var literature_count: int = int(data.get("literature_recorded", 0))
+	if literature_count >= 10:
+		tags.append("great_library")
+	elif literature_count >= 5:
+		tags.append("scriptorium")
+	elif literature_count >= 1:
+		tags.append("literate")
+
+	# Mythic age amplification (deterministic from fact density * time)
+	if is_ancient:
+		if total_deaths > 10:
+			tags.append("eternal_grave")
+		if literature_count > 5:
+			tags.append("fabled_archive")
+		if authority_events > 10:
+			tags.append("old_capital")
+
+	# Injury tags
+	var injury_events: int = int(data.get("injury_events", 0))
+	if injury_events >= 5:
+		tags.append("dangerous_ground")
+	if injury_events >= 2:
+		tags.append("blood_stained")
+
+	# World event tags
+	var world_events: int = int(data.get("world_events", 0))
+	if world_events >= 2:
+		tags.append("world_touched")
+
+	# Myth formation: time amplifies meaning. Old events become legend.
+	# Ancient death places are feared more. Ancient safe hearths are revered.
+	if is_ancient:
+		if total_deaths >= 2:
+			tags.append("ancient_death_place")  # Stronger aversion than repeated_death
+		if starvation_events >= 1:
+			tags.append("ancient_famine")  # Deep cultural memory of hunger
+		if total_deaths == 0 and buildings_built >= 1:
+			tags.append("ancient_heart")  # Revered safe place — pilgrimage worthy
+		if teaching_events >= 2:
+			tags.append("ancient_wisdom")  # Knowledge shrine — seek teaching here
+	elif is_old:
+		if total_deaths >= 3:
+			tags.append("old_death_place")  # Moderate aversion
+		if starvation_events >= 2:
+			tags.append("old_famine")  # Cultural memory forming
+		if total_deaths == 0 and buildings_built >= 1:
+			tags.append("old_heart")  # Respected safe place
+		if teaching_events >= 3:
+			tags.append("old_wisdom")  # Established learning place
+		# Myth amplification for new categories
+		if craft_events >= 5:
+			tags.append("old_forge")  # Historic workshop district
+		if authority_events >= 3:
+			tags.append("old_throne")  # Former seat of power
+		if conflict_events >= 3:
+			tags.append("old_battleground")  # Remembered war
+		if culture_events >= 2:
+			tags.append("old_sanctuary")  # Former sacred site
+		if trade_events >= 2:
+			tags.append("old_market")  # Historic trade route
+	elif is_ancient:
+		# Ancient amplification for new categories
+		if craft_events >= 5:
+			tags.append("ancient_forge")  # Legendary workshop
+		if authority_events >= 3:
+			tags.append("ancient_throne")  # Mythic seat of power
+		if conflict_events >= 3:
+			tags.append("ancient_battleground")  # Legendary war site
+		if culture_events >= 2:
+			tags.append("ancient_sanctuary")  # Pilgrimage destination
+		if trade_events >= 2:
+			tags.append("ancient_market")  # Legendary trade crossroads
+
+	# Ritual Echo System: repeated actions at same region form customs.
+	# Custom tags emerge when an action type is repeated enough within a recency window.
+	# If no reinforcing event for 5000+ ticks, the custom fades (faded_ prefix).
+	var ECHO_RECENCY_TICKS: int = 500   # Action must be recent to count as echo
+	var ECHO_FADE_TICKS: int = 5000     # Custom fades if no reinforcement for this long
+
+	# Burial grove: 3+ pawn deaths with recent activity
+	var last_death_t: int = int(data.get("last_death_tick", -1))
+	if total_deaths >= 3 and last_death_t >= 0:
+		if current_tick - last_death_t <= ECHO_FADE_TICKS:
+			if current_tick - last_death_t <= ECHO_RECENCY_TICKS:
+				tags.append("burial_grove")
+			else:
+				tags.append("faded_burial_grove")
+
+	# Teaching ground: 5+ teaching events with recent activity
+	var last_teach_t: int = int(data.get("last_teaching_tick", -1))
+	if teaching_events >= 5 and last_teach_t >= 0:
+		if current_tick - last_teach_t <= ECHO_FADE_TICKS:
+			if current_tick - last_teach_t <= ECHO_RECENCY_TICKS:
+				tags.append("teaching_ground")
+			else:
+				tags.append("faded_teaching_ground")
+
+	# Feast ground: 8+ food events with recent activity
+	var last_food_t: int = int(data.get("last_food_tick", -1))
+	if food_events >= 8 and last_food_t >= 0:
+		if current_tick - last_food_t <= ECHO_FADE_TICKS:
+			if current_tick - last_food_t <= ECHO_RECENCY_TICKS:
+				tags.append("feast_ground")
+			else:
+				tags.append("faded_feast_ground")
+
+	# Builder yard: 5+ building events with recent activity
+	var last_build_t: int = int(data.get("last_build_tick", -1))
+	if buildings_built >= 5 and last_build_t >= 0:
+		if current_tick - last_build_t <= ECHO_FADE_TICKS:
+			if current_tick - last_build_t <= ECHO_RECENCY_TICKS:
+				tags.append("builder_yard")
+			else:
+				tags.append("faded_builder_yard")
+
+	# Gathering place: 10+ work events + 3+ migrations with recent activity
+	var last_work_t: int = int(data.get("last_work_tick", -1))
+	if work_events >= 10 and migrations_completed >= 3 and last_work_t >= 0:
+		if current_tick - last_work_t <= ECHO_FADE_TICKS:
+			if current_tick - last_work_t <= ECHO_RECENCY_TICKS:
+				tags.append("gathering_place")
+			else:
+				tags.append("faded_gathering_place")
+
+	# Forge echo: 5+ craft events with recent activity
+	var last_craft_t: int = int(data.get("last_craft_tick", -1))
+	if craft_events >= 5 and last_craft_t >= 0:
+		if current_tick - last_craft_t <= ECHO_FADE_TICKS:
+			if current_tick - last_craft_t <= ECHO_RECENCY_TICKS:
+				tags.append("forge_echo")
+			else:
+				tags.append("faded_forge_echo")
+
+	# War echo: 3+ conflict events with recent activity
+	var last_conflict_t: int = int(data.get("last_conflict_tick", -1))
+	if conflict_events >= 3 and last_conflict_t >= 0:
+		if current_tick - last_conflict_t <= ECHO_FADE_TICKS:
+			if current_tick - last_conflict_t <= ECHO_RECENCY_TICKS:
+				tags.append("war_echo")
+			else:
+				tags.append("faded_war_echo")
+
+	# Market echo: 3+ trade events with recent activity
+	var last_trade_t: int = int(data.get("last_trade_tick", -1))
+	if trade_events >= 3 and last_trade_t >= 0:
+		if current_tick - last_trade_t <= ECHO_FADE_TICKS:
+			if current_tick - last_trade_t <= ECHO_RECENCY_TICKS:
+				tags.append("market_echo")
+			else:
+				tags.append("faded_market_echo")
+
+	# Sanctuary echo: 3+ culture events with recent activity
+	var last_culture_t: int = int(data.get("last_culture_tick", -1))
+	if culture_events >= 3 and last_culture_t >= 0:
+		if current_tick - last_culture_t <= ECHO_FADE_TICKS:
+			if current_tick - last_culture_t <= ECHO_RECENCY_TICKS:
+				tags.append("sanctuary_echo")
+			else:
+				tags.append("faded_sanctuary_echo")
+
 	return tags
 
 
@@ -618,6 +1041,205 @@ func get_tracked_region_count() -> int:
 
 func get_tracked_settlement_count() -> int:
 	return meaning_by_settlement.size()
+
+
+# ==================== PRESSURE EVENT DETECTION ====================
+
+## Check all regions for pressure conditions (death concentration)
+## Called every PRESSURE_CHECK_INTERVAL_TICKS ticks via _on_world_tick
+func _check_regional_pressure(tick: int) -> void:
+	# Recompute meanings first to ensure data is fresh
+	recompute()
+
+	# Scan all tracked regions for death concentration
+	for region_key in meaning_by_region.keys():
+		var rec: Dictionary = meaning_by_region[region_key]
+
+		# Count recent pawn deaths in this region within the window
+		var recent_deaths: int = _count_recent_pawn_deaths_in_region(int(region_key), tick, PRESSURE_DEATH_WINDOW_TICKS)
+
+		if recent_deaths < PRESSURE_DEATH_THRESHOLD:
+			continue
+
+		# Check cooldown — don't spam pressure events for the same region
+		var last_pressure_tick: int = int(_pressure_emitted_by_region.get(region_key, -999999))
+		if tick - last_pressure_tick < PRESSURE_CHECK_INTERVAL_TICKS:
+			continue
+
+		# Determine pressure type based on death causes and regional context
+		var pressure_type: String = _determine_pressure_type(int(region_key), rec, recent_deaths)
+		var intensity: float = _calculate_pressure_intensity(recent_deaths, rec)
+
+		# Mark this region as pressure-emitted
+		_pressure_emitted_by_region[region_key] = tick
+
+		# Emit pressure_event via EventBus
+		var payload: Dictionary = {
+			"region_id": int(region_key),
+			"pressure_type": pressure_type,
+			"intensity": intensity,
+			"tick": tick,
+			"recent_deaths": recent_deaths,
+		}
+		if EventBus != null:
+			EventBus.emit("pressure_event", payload)
+
+
+## Count pawn deaths in a region within the last N ticks
+func _count_recent_pawn_deaths_in_region(region_key: int, current_tick: int, window_ticks: int) -> int:
+	# Fast path: use cumulative pawn_deaths from meaning_by_region
+	# If total deaths are below threshold, no need to scan events
+	var rec: Dictionary = meaning_by_region.get(region_key, {})
+	var total_pawn_deaths: int = int(rec.get("pawn_deaths", 0))
+	if total_pawn_deaths < PRESSURE_DEATH_THRESHOLD:
+		return 0  # Not enough deaths in this region even cumulatively
+
+	var count: int = 0
+	if WorldMemory == null:
+		return 0
+	var events: Array[Dictionary] = WorldMemory.get_events()
+	var cutoff_tick: int = current_tick - window_ticks
+	# Scan backwards from newest events for early exit
+	for i in range(events.size() - 1, -1, -1):
+		var e: Dictionary = events[i]
+		var event_tick: int = int(e.get("t", 0))
+
+		# Early exit: events are roughly time-ordered; once we're past the window, stop
+		if event_tick < cutoff_tick:
+			break
+
+		# Check for pawn death events (Kind-based or type-based)
+		var is_pawn_death: bool = false
+		if e.has("k") and int(e["k"]) == KIND_PAWN_DEATH:
+			is_pawn_death = true
+		elif str(e.get("type", "")) == "pawn_death":
+			is_pawn_death = true
+
+		if not is_pawn_death:
+			continue
+
+		var event_region: int = int(e.get("r", -1))
+		if event_region == region_key:
+			count += 1
+	return count
+
+
+## Determine the type of pressure based on regional context
+func _determine_pressure_type(region_key: int, rec: Dictionary, recent_deaths: int) -> String:
+	# Starvation events indicate famine
+	var starvation_events: int = int(rec.get("starvation_events", 0))
+	# Conflict events indicate conflict
+	var conflict_events: int = int(rec.get("conflict_events", 0))
+	# Migration events indicate exodus
+	var migrations_started: int = int(rec.get("migrations_started", 0))
+
+	# Primary pressure type from dominant cause
+	if starvation_events >= 2 and conflict_events < 2:
+		return "famine"
+	if conflict_events >= 2 and starvation_events < 2:
+		return "conflict"
+	if migrations_started >= 2:
+		return "exodus"
+
+	# Composite: multiple causes → classify by dominant
+	if starvation_events >= conflict_events and starvation_events >= migrations_started:
+		return "famine"
+	if conflict_events >= migrations_started:
+		return "conflict"
+	return "exodus"
+
+
+## Calculate pressure intensity (0.0 to 1.0) based on death count and context
+func _calculate_pressure_intensity(recent_deaths: int, rec: Dictionary) -> float:
+	# Base intensity from death count
+	var intensity: float = clampf(float(recent_deaths) / 15.0, 0.0, 1.0)
+
+	# Amplify for starvation (famine is more severe)
+	var starvation_events: int = int(rec.get("starvation_events", 0))
+	if starvation_events >= 3:
+		intensity = minf(1.0, intensity * 1.3)
+
+	# Amplify for conflict escalation
+	var conflict_events: int = int(rec.get("conflict_events", 0))
+	if conflict_events >= 3:
+		intensity = minf(1.0, intensity * 1.2)
+
+	return clampf(intensity, 0.0, 1.0)
+
+
+# === Landmark Naming ===
+
+## Generate a descriptive landmark name for a tile based on its meaning profile.
+## Uses deterministic hashing of region events to produce consistent, evocative names.
+func generate_landmark_name(tile: Vector2i) -> String:
+	var rk: int = _region_key(tile.x, tile.y)
+	if not meaning_by_region.has(rk):
+		return _fallback_landmark_name(tile)
+	var rec: Dictionary = meaning_by_region[rk]
+	# Determine primary thematic element from event counts
+	var death_count: int = int(rec.get("deaths", 0))
+	var building_count: int = int(rec.get("buildings", 0))
+	var fire_count: int = int(rec.get("fires", 0))
+	var conflict_count: int = int(rec.get("conflicts", 0))
+	var legacy_count: int = int(rec.get("legacies", 0))
+
+	var prefix: String = ""
+	var suffix: String = ""
+	var total: int = death_count + building_count + fire_count + conflict_count + legacy_count
+
+	if total == 0:
+		return _fallback_landmark_name(tile)
+
+	# Determine dominant theme
+	var max_count: int = max(death_count, building_count, fire_count, conflict_count, legacy_count)
+	match max_count:
+		death_count:
+			var death_prefixes: Array[String] = ["Bone", "Ghost", "Ash", "Silent", "Grey"]
+			var death_suffixes: Array[String] = ["Field", "Mound", "Glen", "Pass", "Hollow"]
+			prefix = death_prefixes[absi(rk * 7 + 3) % death_prefixes.size()]
+			suffix = death_suffixes[absi(rk * 13 + 5) % death_suffixes.size()]
+		building_count:
+			var build_prefixes: Array[String] = ["Old", "Stone", "Broken", "High", "Fallen"]
+			var build_suffixes: Array[String] = ["Wall", "Tower", "Gate", "Hall", "Bridge"]
+			prefix = build_prefixes[absi(rk * 11 + 7) % build_prefixes.size()]
+			suffix = build_suffixes[absi(rk * 17 + 9) % build_suffixes.size()]
+		fire_count:
+			var fire_prefixes: Array[String] = ["Scorched", "Ember", "Smoke", "Cinder", "Burnt"]
+			var fire_suffixes: Array[String] = ["Ridge", "Flat", "Copse", "Bank", "Fen"]
+			prefix = fire_prefixes[absi(rk * 5 + 11) % fire_prefixes.size()]
+			suffix = fire_suffixes[absi(rk * 19 + 13) % fire_suffixes.size()]
+		conflict_count:
+			var war_prefixes: Array[String] = ["Blood", "Spear", "War", "Iron", "Rust"]
+			var war_suffixes: Array[String] = ["Ground", "Rise", "Dale", "Heap", "Barrow"]
+			prefix = war_prefixes[absi(rk * 23 + 17) % war_prefixes.size()]
+			suffix = war_suffixes[absi(rk * 29 + 19) % war_suffixes.size()]
+		legacy_count:
+			var lore_prefixes: Array[String] = ["Moss", "Rune", "Elder", "Deep", "Lost"]
+			var lore_suffixes: Array[String] = ["Stone", "Well", "Cairn", "Shrine", "Grove"]
+			prefix = lore_prefixes[absi(rk * 31 + 23) % lore_prefixes.size()]
+			suffix = lore_suffixes[absi(rk * 37 + 27) % lore_suffixes.size()]
+
+	# Territorial suffix from settlement proximity
+	var sm: Node = get_node_or_null("/root/SettlementMemory")
+	if sm != null and sm.has_method("get_state_at_region"):
+		var nearby_state: String = sm.get_state_at_region(rk)
+		if nearby_state == "abandoned" or nearby_state == "permanently_abandoned":
+			suffix += " of Mourning"
+	return "%s %s" % [prefix, suffix]
+
+
+func _fallback_landmark_name(tile: Vector2i) -> String:
+	var fallbacks: Array[String] = [
+		"The Quiet Place", "The Lone Stone", "The Wanderer's Rest",
+		"The Forgotten Path", "The Edge of Maps", "The Nameless Spot",
+	]
+	return fallbacks[absi(tile.x * 41 + tile.y * 43) % fallbacks.size()]
+
+
+func _region_key(tx: int, ty: int) -> int:
+	if WorldMemory != null:
+		return WorldMemory._region_key(tx, ty)
+	return -1
 
 
 # === Phase 4: Settlement Cause Analysis ===

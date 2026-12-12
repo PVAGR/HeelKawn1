@@ -1,36 +1,48 @@
 # HeelKawn
 
-**Official repository:** [github.com/PVAGR/HeelKawn1](https://github.com/PVAGR/HeelKawn1) (`main`).  
-**This machine:** work only in this clone (the folder that contains this repo's `.git/`) for this project—do not split edits across other HeelKawn-named folders. Scope and push workflow: [`docs/CANONICAL_REPOSITORY.md`](docs/CANONICAL_REPOSITORY.md). One-command save: `powershell -File tools/Commit-PushMain.ps1 -Message "your message"`.
+A deterministic 2D persistent simulation universe built in Godot 4.6.2.
 
----
+HeelKawn is a memory and consequence simulator where history is written by actions, not scripts. HeelKawnians survive, gather, build, teach, migrate, and form authority without player babysitting. The world is replayable from seed + inputs.
 
-> **⚠️ AI AGENTS: READ AI_README.md FIRST**
->
-> Before working on this repository, you MUST read `AI_README.md` at the repository root. It contains the canonical source of truth for:
-> - The deterministic kernel choice
-> - Current development phase (Phase 2: The Kernel)
-> - Core world laws and philosophy
-> - Implementation rules and forbidden patterns
->
-> **All AI agents must align with AI_README.md before making any changes.**
+## Project Identity
 
----
+- **Engine**: Godot 4.6.2 (GL Compatibility renderer)
+- **Language**: GDScript (with C#/Mono integration in `dotnet/`)
+- **Repository**: `github.com/PVAGR/HeelKawn1`
+- **License**: MIT
 
-HeelKawn is a deterministic Godot 4.6 world simulation.
+## Getting Started
 
-- The world remembers facts and evolves without RNG in history.
-- Settlements and ecology evolve autonomously.
-- The player is an observer/chronicler, not a commander.
+1. Open `project.godot` in Godot 4.6.2
+2. Run the main scene (`scenes/main/Main.tscn`)
+3. Use F10 for debug diagnostics and observation tools
 
-Kernel status: complete (memory -> meaning -> persistence -> culture).
+## Read Order (AI Agents)
 
-**Documentation:**
-- `AI_README.md` — Canonical AI instructions and kernel rules (READ FIRST for all AI agents)
-- `docs/HEELKAWN_STATE.md` — Canonical project state
-- `docs/LLM_ONBOARDING.md` — Cross-LLM continuity
-- `docs/SESSION_LOG.md` — Session tracking
-- `docs/CURSOR_MASTER_PLANNING_SPEC.md` — Tiered canon, lore vs kernel scope, planning priorities
-- `docs/HEELKAWN_STANDALONE_MASTER_PLAN.md` — Standalone spectator/incarnation build order and feature master plan
-- `docs/OBSERVER_TOOLKIT.md` — Observer automation (speed sweeps, timeline, canon guards)
-- `docs/OBSERVER_CLEANUP_LOG.md` — Observer-driven cleanup decisions
+1. `AGENTS.md` -- operating manual, kernel rules, progress log (single source of truth)
+2. `docs/HEELKAWN_STATE.md` -- authoritative current status
+3. `docs/PHASE_TRACKER.md` -- 0.1 → 1.0 phase plan and current position
+4. `docs/lore/` -- game canon
+
+## Quality Gate
+
+```bash
+bash tools/ai/sim-quality-gate.sh
+```
+
+## Structure
+
+- `autoloads/` -- core singleton managers (WorldMemory, WorldMeaning, SettlementMemory, etc.)
+- `scripts/` -- game logic by domain (ai, camera, career, combat, data, kernel, memory, pawn, ui, world, etc.)
+- `scenes/` -- scene files (main, pawn, stockpile, ui, world)
+- `tests/` -- test scripts
+- `tools/` -- utility and verification scripts
+- `docs/` -- planning, specs, verification notes
+- `docs/WORLD_BIBLE/` -- canon, glossary, master index
+
+## Core Principles
+
+- **Deterministic kernel**: same causes produce same outcomes
+- **No unseeded RNG**: all randomness through WorldRNG seeded streams
+- **No UI lies**: UI claims must be backed by active simulation
+- **Impact-based persistence**: memory persists by impact, not random decay

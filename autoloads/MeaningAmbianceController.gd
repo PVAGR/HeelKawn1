@@ -5,7 +5,7 @@ extends Node
 ##
 ## Wires to:
 ## - WorldMeaning.recompute() via signal or poll-on-meaning-change
-## - Pawn behavior via global meaning_label accessor
+## - HeelKawnian behavior via global meaning_label accessor
 ## - SettlementPlanner via memorial spawn hooks
 
 const MEANING_TRANSITION_TICKS_AUDIO: int = 30   # 3 seconds at 10 ticks/sec
@@ -26,6 +26,7 @@ var _world_env: WorldEnvironment = null
 
 ## Particle system reference (if using GPUParticles2D/3D for ambient effects)
 var _ambient_particles: Node = null
+var _ui_update_accumulator: float = 0.0
 
 
 func _ready() -> void:
@@ -52,7 +53,11 @@ func _ready() -> void:
 	_update_meaning_snapshot()
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
+	_ui_update_accumulator += delta
+	if _ui_update_accumulator < 0.25:
+		return
+	_ui_update_accumulator = 0.0
 	# Process active transitions
 	for rk in _transitions.keys():
 		var ts: Dictionary = _transitions[rk]
@@ -64,8 +69,16 @@ func _process(_delta: float) -> void:
 			_meaning_by_region[rk] = ts["to_label"]
 
 
+var _last_tick: int = -1000
+
 func _tick() -> void:
 	# Called by GameManager or Main on tick; poll for meaning changes
+	# Throttle: meaning labels change slowly, no need to check every tick
+	if GameManager != null:
+		var now: int = GameManager.tick_count
+		if now - _last_tick < 20:
+			return
+		_last_tick = now
 	_update_meaning_snapshot()
 
 
@@ -103,8 +116,8 @@ func _start_transition(region_key: int, from_label: String, to_label: String) ->
 
 
 func _notify_pawns_of_meaning_change(_region_key: int, _new_label: String) -> void:
-	# Placeholder: broadcast to Pawn instances via signal or direct call
-	# Implementation in Pawn.gd will poll MeaningAmbianceController.get_region_label()
+	# Placeholder: broadcast to HeelKawnian instances via signal or direct call
+	# Implementation in HeelKawnian.gd will poll MeaningAmbianceController.get_region_label()
 	pass
 
 
@@ -193,11 +206,11 @@ func get_max_cluster_size_for_region(region_key: int) -> int:
 	return 4
 
 
-## Get particle density multiplier (for WorldEnvironment or custom particles)
+## Get particle density multiplier (for WorldEnvironment or custom particles) - now live
 func get_particle_density_multiplier_for_region(region_key: int) -> float:
 	var label: String = str(_meaning_by_region.get(region_key, "quiet"))
 	match label:
-		"quiet": return 0.3
+		"quiet": return FoliageSystem.foliage_density(region_key & 0xFFFF, (region_key >> 16) & 0xFFFF)
 		"scarred": return 0.6
 		"bloodied": return 0.9
 		"grave": return 1.2

@@ -4,6 +4,20 @@ class_name SettlementAI
 
 const _WM = preload("res://autoloads/WorldMemory.gd")
 
+## Safe leader or first resident, or -1 if no residents
+func _leader_or_first_resident() -> int:
+	if leader_id >= 0:
+		return leader_id
+	if not resident_agents.is_empty():
+		return resident_agents[0]
+	return -1
+
+## Safe enum key name lookup — returns "UNKNOWN" if out of range
+static func _safe_enum_name(keys: Array, value: int) -> String:
+	if value >= 0 and value < keys.size():
+		return keys[value]
+	return "UNKNOWN"
+
 # Autoload references (accessed via Engine.get_singleton or get_node)
 var CollapseSystem = null
 var AuthoritySystem = null
@@ -144,9 +158,12 @@ func _settlement_salt(extra: int = 0) -> int:
 func _pick_resident(label: String, extra: int = 0) -> int:
 	if resident_agents.is_empty():
 		return -1
-	var ordered: Array[int] = resident_agents.duplicate()
+	var ordered = resident_agents.duplicate()
 	ordered.sort()
-	return ordered[WorldRNG.index_for(_settlement_stream(label), ordered.size(), _settlement_salt(extra))]
+	var idx := WorldRNG.index_for(_settlement_stream(label), ordered.size(), _settlement_salt(extra))
+	if idx < 0 or idx >= ordered.size():
+		return -1
+	return ordered[idx]
 var technological_level: int = 0  # 0-100
 
 # Leadership properties
@@ -224,6 +241,9 @@ func _select_new_leader() -> void:
 
 func _tribal_leadership_selection() -> void:
 	# Select based on age and wisdom (simplified)
+	if resident_agents.size() == 0:
+		leader_id = -1
+		return
 	leader_id = resident_agents[0]  # First agent as elder
 	decision_making_process = "consensus"
 	
@@ -237,8 +257,8 @@ func _chieftain_selection() -> void:
 	decision_making_process = "authoritarian"
 	
 	# AuthoritySystem: grant military authority to chief
-	if AuthoritySystem != null and leader_id >= 0:
-		AuthoritySystem.grant_authority(leader_id, AuthoritySystem.AuthorityContext.MILITARY, 0.3, "chieftain_selection")
+	if FactionManager != null and leader_id >= 0:
+		FactionManager.grant_authority(leader_id, FactionManager.AuthorityContext.MILITARY, 0.3, "chieftain_selection")
 
 func _monarch_selection() -> void:
 	# Similar to chief but with more formal structure
@@ -246,8 +266,8 @@ func _monarch_selection() -> void:
 	decision_making_process = "decrees"
 	
 	# AuthoritySystem: grant civil authority to monarch
-	if AuthoritySystem != null and leader_id >= 0:
-		AuthoritySystem.grant_authority(leader_id, AuthoritySystem.AuthorityContext.CIVIL, 0.4, "monarch_selection")
+	if FactionManager != null and leader_id >= 0:
+		FactionManager.grant_authority(leader_id, FactionManager.AuthorityContext.CIVIL, 0.4, "monarch_selection")
 
 func _republic_election() -> void:
 	# Most respected agent
@@ -255,8 +275,8 @@ func _republic_election() -> void:
 	decision_making_process = "voting"
 	
 	# AuthoritySystem: grant civil authority through election
-	if AuthoritySystem != null and leader_id >= 0:
-		AuthoritySystem.grant_authority(leader_id, AuthoritySystem.AuthorityContext.CIVIL, 0.35, "republic_election")
+	if FactionManager != null and leader_id >= 0:
+		FactionManager.grant_authority(leader_id, FactionManager.AuthorityContext.CIVIL, 0.35, "republic_election")
 
 func _theocratic_selection() -> void:
 	# Most spiritually-influential agent
@@ -264,8 +284,8 @@ func _theocratic_selection() -> void:
 	decision_making_process = "divine_guidance"
 	
 	# AuthoritySystem: grant religious authority
-	if AuthoritySystem != null and leader_id >= 0:
-		AuthoritySystem.grant_authority(leader_id, AuthoritySystem.AuthorityContext.RELIGIOUS, 0.4, "theocratic_selection")
+	if FactionManager != null and leader_id >= 0:
+		FactionManager.grant_authority(leader_id, FactionManager.AuthorityContext.RELIGIOUS, 0.4, "theocratic_selection")
 
 func _technocratic_selection() -> void:
 	# Most skilled/knowledgeable agent
@@ -273,8 +293,8 @@ func _technocratic_selection() -> void:
 	decision_making_process = "expert_consensus"
 	
 	# AuthoritySystem: grant knowledge authority
-	if AuthoritySystem != null and leader_id >= 0:
-		AuthoritySystem.grant_authority(leader_id, AuthoritySystem.AuthorityContext.KNOWLEDGE, 0.35, "technocratic_selection")
+	if FactionManager != null and leader_id >= 0:
+		FactionManager.grant_authority(leader_id, FactionManager.AuthorityContext.KNOWLEDGE, 0.35, "technocratic_selection")
 
 # === Collective Decision Making ===
 
@@ -283,7 +303,7 @@ func propose_collective_goal(goal_type: String, proposer_id: int, base_priority:
 	var neural_priority_modifier = _get_neural_priority_modifier(goal_type)
 	var adjusted_priority = base_priority + neural_priority_modifier
 	
-	var goal = CollectiveGoal.new(goal_type, proposer_id, adjusted_priority)
+	var goal = CollectiveGoal.new(goal_type, adjusted_priority)
 	goal.supporters.append(proposer_id)
 	
 	# Check if goal aligns with development focus
@@ -308,6 +328,8 @@ func propose_collective_goal(goal_type: String, proposer_id: int, base_priority:
 				current_support += 1
 	
 	# Check if goal has enough support
+	if resident_agents.is_empty():
+		return false
 	if float(current_support) / float(resident_agents.size()) >= support_threshold:
 		collective_goals.append(goal)
 		historical_events.append("Collective goal approved: %s (priority: %d, neural modifier: %d)" % [goal_type, adjusted_priority, neural_priority_modifier])
@@ -420,13 +442,13 @@ func enter_emergency_mode(reason: String) -> void:
 	var essential_goals = ["gather_food", "build_shelter", "defend_settlement"]
 	var i = collective_goals.size() - 1
 	while i >= 0:
-		if not collective_goals[i].type in essential_goals:
+		if collective_goals[i].goal_type not in essential_goals:
 			collective_goals.remove_at(i)
 		i -= 1
 	
 	# Propose emergency goals
-	propose_collective_goal("gather_food", leader_id if leader_id >= 0 else resident_agents[0], 95)
-	propose_collective_goal("defend_settlement", leader_id if leader_id >= 0 else resident_agents[0], 90)
+	propose_collective_goal("gather_food", _leader_or_first_resident(), 95)
+	propose_collective_goal("defend_settlement", _leader_or_first_resident(), 90)
 	
 	historical_events.append("Emergency mode activated: %s" % reason)
 
@@ -453,8 +475,8 @@ func handle_collapse_warning_event(event_data: Dictionary) -> void:
 		enter_emergency_mode("world_collapse_warning")
 	
 	# Propose defensive goals
-	propose_collective_goal("defend_settlement", leader_id if leader_id >= 0 else resident_agents[0], 90)
-	propose_collective_goal("gather_food", leader_id if leader_id >= 0 else resident_agents[0], 85)
+	propose_collective_goal("defend_settlement", _leader_or_first_resident(), 90)
+	propose_collective_goal("gather_food", _leader_or_first_resident(), 85)
 	
 	historical_events.append("Responded to collapse warning: risk=%.2f, trust=%.2f" % [collapse_risk, trust_level])
 
@@ -470,8 +492,8 @@ func handle_knowledge_crisis_event(event_data: Dictionary) -> void:
 		development_focus = DevelopmentFocus.KNOWLEDGE
 	
 	# Propose knowledge goals
-	propose_collective_goal("preserve_knowledge", leader_id if leader_id >= 0 else resident_agents[0], 80)
-	propose_collective_goal("build_library", leader_id if leader_id >= 0 else resident_agents[0], 75)
+	propose_collective_goal("preserve_knowledge", _leader_or_first_resident(), 80)
+	propose_collective_goal("build_library", _leader_or_first_resident(), 75)
 	
 	historical_events.append("Responded to knowledge crisis: scarcity=%.2f, teaching=%.2f" % [knowledge_scarcity, teaching_activity])
 
@@ -486,7 +508,7 @@ func handle_authority_vacuum_event(event_data: Dictionary) -> void:
 		_trigger_emergency_leadership_selection()
 	
 	# Propose stability goals
-	propose_collective_goal("defend_settlement", leader_id if leader_id >= 0 else resident_agents[0], 85)
+	propose_collective_goal("defend_settlement", _leader_or_first_resident(), 85)
 	
 	historical_events.append("Responded to authority vacuum: civil=%.2f, military=%.2f" % [civil_auth, military_auth])
 
@@ -498,11 +520,11 @@ func handle_historical_discovery_event(event_data: Dictionary) -> void:
 	
 	# Propose memorial or exploration goals
 	if development_focus == DevelopmentFocus.ARTISTIC:
-		propose_collective_goal("build_monument", leader_id if leader_id >= 0 else resident_agents[0], 70)
+		propose_collective_goal("build_monument", _leader_or_first_resident(), 70)
 	elif development_focus == DevelopmentFocus.KNOWLEDGE:
-		propose_collective_goal("preserve_knowledge", leader_id if leader_id >= 0 else resident_agents[0], 70)
+		propose_collective_goal("preserve_knowledge", _leader_or_first_resident(), 70)
 	else:
-		propose_collective_goal("explore_territory", leader_id if leader_id >= 0 else resident_agents[0], 65)
+		propose_collective_goal("explore_territory", _leader_or_first_resident(), 65)
 	
 	historical_events.append("Responded to historical discovery: layering=%.2f, ruins=%.2f" % [historical_layering, ruin_density])
 
@@ -517,7 +539,7 @@ func handle_environmental_degradation_event(event_data: Dictionary) -> void:
 	development_focus = DevelopmentFocus.SURVIVAL
 	
 	# Propose resource conservation goals
-	var proposer_env: int = leader_id if leader_id >= 0 else (resident_agents[0] if not resident_agents.is_empty() else -1)
+	var proposer_env: int = _leader_or_first_resident()
 	if proposer_env >= 0:
 		propose_collective_goal("resource_conservation", proposer_env, 90)
 	
@@ -534,7 +556,7 @@ func handle_economic_boom_event(event_data: Dictionary) -> void:
 		development_focus = DevelopmentFocus.EXPANSION
 	
 	# Propose investment goals
-	var proposer_boom: int = leader_id if leader_id >= 0 else (resident_agents[0] if not resident_agents.is_empty() else -1)
+	var proposer_boom: int = _leader_or_first_resident()
 	if proposer_boom >= 0:
 		propose_collective_goal("infrastructure_investment", proposer_boom, 80)
 	
@@ -551,7 +573,7 @@ func handle_market_crash_event(event_data: Dictionary) -> void:
 	development_focus = DevelopmentFocus.SURVIVAL
 	
 	# Propose economic recovery goals
-	var proposer_crash: int = leader_id if leader_id >= 0 else (resident_agents[0] if not resident_agents.is_empty() else -1)
+	var proposer_crash: int = _leader_or_first_resident()
 	if proposer_crash >= 0:
 		propose_collective_goal("economic_recovery", proposer_crash, 90)
 	
@@ -564,7 +586,7 @@ func handle_religious_schism_event(event_data: Dictionary) -> void:
 	var religious_fervor = event_data.get("religious_fervor", 0.0)
 	
 	# Propose unity goals
-	var proposer_schism: int = leader_id if leader_id >= 0 else (resident_agents[0] if not resident_agents.is_empty() else -1)
+	var proposer_schism: int = _leader_or_first_resident()
 	if proposer_schism >= 0:
 		propose_collective_goal("religious_unity", proposer_schism, 80)
 	
@@ -583,7 +605,7 @@ func handle_religious_conversion_event(event_data: Dictionary) -> void:
 	religious_fervor = min(religious_fervor + 0.05, 1.0)
 	
 	# Propose integration goals
-	var proposer_convert: int = leader_id if leader_id >= 0 else (resident_agents[0] if not resident_agents.is_empty() else -1)
+	var proposer_convert: int = _leader_or_first_resident()
 	if proposer_convert >= 0:
 		propose_collective_goal("religious_integration", proposer_convert, 70)
 	
@@ -682,7 +704,10 @@ func check_treaty_expiry() -> void:
 		if age >= treaty.get("duration", 5000):
 			# Treaty expired
 			active_treaties.remove_at(i)
-			historical_events.append("Peace treaty with settlement %d expired" % treaty["parties"][0] if treaty["parties"][0] != settlement_id else treaty["parties"][1])
+			var parties = treaty.get("parties", [])
+			if parties.size() >= 2:
+				var other_id = parties[0] if parties[0] != settlement_id else parties[1]
+				historical_events.append("Peace treaty with settlement %d expired" % other_id)
 		
 		i -= 1
 
@@ -797,11 +822,14 @@ func _develop_new_norms() -> void:
 				available_norms.append(candidate_norm)
 		if available_norms.is_empty():
 			return
-		var norm_name: String = available_norms[WorldRNG.index_for(
+		var norm_idx := WorldRNG.index_for(
 			_settlement_stream("new_norm"),
 			available_norms.size(),
 			_settlement_salt(cultural_norms.size() * 43)
-		)]
+		)
+		if norm_idx < 0 or norm_idx >= available_norms.size():
+			return
+		var norm_name: String = available_norms[norm_idx]
 		var norm: CulturalNorm = CulturalNorm.new(norm_name, "Emergent cultural practice")
 		cultural_norms.append(norm)
 
@@ -870,15 +898,15 @@ func _update_government_type() -> void:
 	
 	if population > 30 and government_type == GovernmentType.TRIBAL:
 		government_type = GovernmentType.CHIEFDOM
-		historical_events.append("Government evolved from %s to %s" % [GovernmentType.keys()[previous_government], GovernmentType.keys()[government_type]])
+		historical_events.append("Government evolved from %s to %s" % [_safe_enum_name(GovernmentType.keys(), previous_government), _safe_enum_name(GovernmentType.keys(), government_type)])
 	elif population > 60 and government_type == GovernmentType.CHIEFDOM:
 		previous_government = government_type
 		government_type = GovernmentType.MONARCHY
-		historical_events.append("Government evolved from %s to %s" % [GovernmentType.keys()[previous_government], GovernmentType.keys()[government_type]])
+		historical_events.append("Government evolved from %s to %s" % [_safe_enum_name(GovernmentType.keys(), previous_government), _safe_enum_name(GovernmentType.keys(), government_type)])
 	elif population > 120 and government_type == GovernmentType.MONARCHY:
 		previous_government = government_type
 		government_type = GovernmentType.REPUBLIC
-		historical_events.append("Government evolved from %s to %s" % [GovernmentType.keys()[previous_government], GovernmentType.keys()[government_type]])
+		historical_events.append("Government evolved from %s to %s" % [_safe_enum_name(GovernmentType.keys(), previous_government), _safe_enum_name(GovernmentType.keys(), government_type)])
 
 # === Economic Management ===
 
@@ -964,6 +992,10 @@ func update() -> void:
 
 ## Called by TickManager via AIAgentManager forwarding
 func _on_world_tick(tick_number: int) -> void:
+	# Throttle: settlement AI doesn't need to run every tick.
+	# Culture/economy/goals evolve on longer timescales.
+	if tick_number % 10 != 0:
+		return
 	update()
 
 func _process_collective_goals() -> void:
@@ -971,6 +1003,8 @@ func _process_collective_goals() -> void:
 	
 	for i in range(collective_goals.size()):
 		var goal: CollectiveGoal = collective_goals[i]
+		if goal.expected_duration <= 0:
+			continue
 		goal.progress += 1.0 / float(goal.expected_duration)
 		
 		if goal.progress >= 1.0:
@@ -1013,7 +1047,7 @@ func _propose_automatic_goals() -> void:
 		# Higher priority in scarred regions (survival focus)
 		if death_density in ["medium", "high"]:
 			priority = 90
-		propose_collective_goal("gather_food", leader_id if leader_id >= 0 else resident_agents[0], priority)
+		propose_collective_goal("gather_food", _leader_or_first_resident(), priority)
 	
 	# Propose shelter building if population growing
 	if population > 10 and wood_stock > 5.0:
@@ -1021,7 +1055,7 @@ func _propose_automatic_goals() -> void:
 		# Higher priority in grave regions (need protection)
 		if meaning_label == "grave":
 			priority = 85
-		propose_collective_goal("build_shelter", leader_id if leader_id >= 0 else resident_agents[0], priority)
+		propose_collective_goal("build_shelter", _leader_or_first_resident(), priority)
 	
 	# Propose research if knowledge-focused
 	if development_focus == DevelopmentFocus.KNOWLEDGE and population > 15:
@@ -1035,11 +1069,11 @@ func _propose_automatic_goals() -> void:
 			var teaching_weight: float = WorldAI.get_teaching_priority_weight()
 			priority = int(priority * (1.0 + teaching_weight))
 		
-		propose_collective_goal("research_technology", leader_id if leader_id >= 0 else resident_agents[0], priority)
+		propose_collective_goal("research_technology", _leader_or_first_resident(), priority)
 	
 	# Propose memorial/remembering in scarred regions
 	if death_density in ["medium", "high"] and population > 5:
-		propose_collective_goal("honor_dead", leader_id if leader_id >= 0 else resident_agents[0], 65)
+		propose_collective_goal("honor_dead", _leader_or_first_resident(), 65)
 
 # === Public Interface ===
 
@@ -1047,7 +1081,7 @@ func get_settlement_status() -> Dictionary:
 	return {
 		"name": settlement_name,
 		"population": population,
-		"government": GovernmentType.keys()[government_type],
+		"government": _safe_enum_name(GovernmentType.keys(), government_type),
 		"focus": DevelopmentFocus.keys()[development_focus],
 		"technological_level": technological_level,
 		"active_goals": collective_goals.size(),

@@ -30,6 +30,11 @@ const RECOVERY_RATES: Dictionary = {
 	InjuryType.INFECTION:    0.02,   # infection needs treatment
 }
 
+## Throttle injury event recording — don't spam WorldMemory with identical events.
+## Key: pawn_id, Value: last injury tick
+var _last_injury_event_tick: Dictionary = {}
+const INJURY_EVENT_THROTTLE_TICKS: int = 60  # Only record one injury per pawn per 60 ticks
+
 const MOBILITY_PENALTIES: Dictionary = {
 	InjuryType.CUT:          0.0,   # minor cut doesn't slow you
 	InjuryType.BURN:         0.15,  # burns reduce mobility
@@ -61,7 +66,7 @@ func _on_game_tick(_tick: int) -> void:
 
 
 ## Apply an injury to a pawn.
-func apply_injury(pawn: Pawn, injury_type: int, severity: float, source: String = "unknown") -> void:
+func apply_injury(pawn: Node, injury_type: int, severity: float, source: String = "unknown") -> void:
 	var pd = pawn.get_pawn_data()
 	if pd == null:
 		return
@@ -84,33 +89,41 @@ func apply_injury(pawn: Pawn, injury_type: int, severity: float, source: String 
 	# Update pain based on total injury severity
 	_recalculate_pain(pd)
 	
-	WorldMemory.record_event({
-		"type": "injury",
-		"pawn_id": int(pd.id),
-		"pawn_name": pd.display_name,
-		"injury_type": type_name,
-		"severity": int(new_severity),
-		"source": source,
-		"tick": GameManager.tick_count,
-		"tile": {"x": pd.tile_pos.x, "y": pd.tile_pos.y},
-	})
+	# Throttle injury event recording — don't spam WorldMemory
+	var pawn_id: int = int(pd.id)
+	var tick_now: int = GameManager.tick_count
+	var last_tick: int = _last_injury_event_tick.get(pawn_id, -INJURY_EVENT_THROTTLE_TICKS)
+	if tick_now - last_tick >= INJURY_EVENT_THROTTLE_TICKS:
+		_last_injury_event_tick[pawn_id] = tick_now
+		WorldMemory.record_event({
+			"type": "injury",
+			"pawn_id": pawn_id,
+			"pawn_name": pd.display_name,
+			"injury_type": type_name,
+			"severity": int(new_severity),
+			"source": source,
+			"tick": tick_now,
+			"tile": {"x": pd.tile_pos.x, "y": pd.tile_pos.y},
+		})
 	
-	if GameManager.verbose_logs():
-		print("[BodyRisk] %s suffered %s (severity=%.0f, source=%s)" % [
-			pd.display_name, type_name, new_severity, source
-		])
+	if GameManager.verbose_logs() and TickBudgetManager != null:
+		TickBudgetManager.log_throttled(
+			"BodyRisk.suffered",
+			"[BodyRisk] %s suffered %s (severity=%.0f, source=%s)" % [
+				pd.display_name, type_name, new_severity, source
+			]
+		)
 
 
 ## Tick all pawn injuries: recover, check for complications.
 func _tick_pawn_injuries() -> void:
-	var pawns = get_tree().get_nodes_in_group("pawns")
+	var pawns: Array = PawnAccess.find_pawns()
 	for p in pawns:
-		if p is Pawn:
-			_tick_pawn_injury_recovery(p)
+		_tick_pawn_injury_recovery(p)
 
 
 ## Process recovery for a single pawn's injuries.
-func _tick_pawn_injury_recovery(pawn: Pawn) -> void:
+func _tick_pawn_injury_recovery(pawn: Node) -> void:
 	var pd = pawn.get_pawn_data()
 	if pd == null or pd.injuries.is_empty():
 		return
@@ -142,8 +155,11 @@ func _tick_pawn_injury_recovery(pawn: Pawn) -> void:
 		
 		if new_severity <= 0.0:
 			pd.injuries.erase(injury_name)
-			if GameManager.verbose_logs():
-				print("[BodyRisk] %s recovered from %s" % [pd.display_name, injury_name])
+			if GameManager.verbose_logs() and TickBudgetManager != null:
+				TickBudgetManager.log_throttled(
+					"BodyRisk.recovered",
+					"[BodyRisk] %s recovered from %s" % [pd.display_name, injury_name]
+				)
 			recovered_any = true
 	
 	if recovered_any or not pd.injuries.is_empty():
@@ -151,7 +167,7 @@ func _tick_pawn_injury_recovery(pawn: Pawn) -> void:
 
 
 ## Recalculate pawn's pain level based on current injuries.
-func _recalculate_pain(pd: PawnData) -> void:
+func _recalculate_pain(pd: HeelKawnianData) -> void:
 	var total_pain: float = 0.0
 	for injury_name in pd.injuries:
 		var severity: float = float(pd.injuries[injury_name])
@@ -161,28 +177,15 @@ func _recalculate_pain(pd: PawnData) -> void:
 
 
 ## Check if there's a healer pawn nearby.
-func _has_healer_nearby(pawn: Pawn, radius: int = 12) -> bool:
-	var pd = pawn.get_pawn_data()
-	if pd == null:
-		return false
-	
-	var pawns = get_tree().get_nodes_in_group("pawns")
-	for p in pawns:
-		if p is Pawn and p != pawn:
-			var other_pd = p.get_pawn_data()
-			if other_pd == null:
-				continue
-			# Check if pawn has healing profession or knowledge
-			if other_pd.current_profession == PawnData.Profession.NONE:  # Would need actual healer profession
-				continue
-			var dist: float = pd.tile_pos.distance_to(other_pd.tile_pos)
-			if dist <= radius:
-				return true
+## Currently no healer profession exists, so this always returns false.
+## Preserving the structure for when a healer profession is added.
+func _has_healer_nearby(pawn: Node, radius: int = 12) -> bool:
+	# No healer profession exists yet — skip the O(n²) scan entirely.
+	# TODO: Re-enable when HeelKawnianData.Profession.HEALER is added.
 	return false
 
-
 ## Calculate total mobility penalty from all injuries (0.0 = no penalty, 1.0 = immobilized).
-func get_mobility_penalty(pd: PawnData) -> float:
+func get_mobility_penalty(pd: HeelKawnianData) -> float:
 	if pd.injuries.is_empty():
 		return 0.0
 	
@@ -197,7 +200,7 @@ func get_mobility_penalty(pd: PawnData) -> float:
 
 
 ## Calculate work efficiency penalty from injuries.
-func get_work_efficiency_penalty(pd: PawnData) -> float:
+func get_work_efficiency_penalty(pd: HeelKawnianData) -> float:
 	if pd.injuries.is_empty():
 		return 0.0
 	
@@ -212,7 +215,7 @@ func get_work_efficiency_penalty(pd: PawnData) -> float:
 
 
 ## Check if pawn is immobilized (broken bone with high severity).
-func is_immobilized(pd: PawnData) -> bool:
+func is_immobilized(pd: HeelKawnianData) -> bool:
 	var broken_severity: float = float(pd.injuries.get("broken_bone", 0.0))
 	return broken_severity > 60.0
 
@@ -241,6 +244,6 @@ static func _injury_type_from_name(name: String) -> int:
 	return InjuryType.CUT
 
 
-static func _infection_roll_salt(pd: PawnData, injury_name: String, severity: float, source: String) -> int:
+static func _infection_roll_salt(pd: HeelKawnianData, injury_name: String, severity: float, source: String) -> int:
 	var tick: int = GameManager.tick_count if GameManager != null else 0
 	return int(pd.id) * 1000003 + tick * 9176 + int(severity * 10.0) + hash(injury_name) + hash(source)

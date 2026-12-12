@@ -103,8 +103,8 @@ func _get_pawn_info_text() -> String:
 		return ""
 	
 	# Try to get pawn from sprite
-	var pawn: Pawn = null
-	if target_sprite.get_parent() is Pawn:
+	var pawn: HeelKawnian = null
+	if target_sprite.get_parent() is HeelKawnian:
 		pawn = target_sprite.get_parent()
 	elif target_sprite.has_method("get_pawn"):
 		pawn = target_sprite.call("get_pawn")
@@ -258,7 +258,7 @@ func get_current_text() -> String:
 
 # === Static Helper Methods ===
 
-static func create_for_pawn(pawn: Pawn, parent: Node = null) -> DynamicSpriteText:
+static func create_for_pawn(pawn: HeelKawnian, parent: Node = null) -> DynamicSpriteText:
 	var text_node: DynamicSpriteText = DynamicSpriteText.new()
 	text_node.text_mode = TextMode.PAWN_INFO
 	
@@ -290,11 +290,10 @@ static func create_for_agent(agent_id: int, parent: Node = null) -> DynamicSprit
 		pawn_id = agent_status.get("controlled_pawn_id", -1)
 	
 	if pawn_id >= 0:
-		# Find pawn in world
-		var pawn_spawner: PawnSpawner = GameManager.get_node("/root/Main/PawnSpawner")
-		if pawn_spawner:
-			for pawn in pawn_spawner.pawns:
-				if pawn != null and pawn.data != null and pawn.data.id == pawn_id:
-					return create_for_pawn(pawn, parent)
+		# Find pawn via PawnAccess to avoid cyclic reference
+		if PawnAccess != null and PawnAccess.has_method("find_pawn_by_id"):
+			var pawn: HeelKawnian = PawnAccess.call("find_pawn_by_id", pawn_id)
+			if pawn != null and is_instance_valid(pawn) and pawn.data != null:
+				return create_for_pawn(pawn, parent)
 	
 	return text_node

@@ -3,7 +3,9 @@ extends Node
 ## (read-only; posts via Main + JobManager). Not every tick: memory-dirty or interval.
 ## Culture: derived from settlement scar_max + reputation_min (read-only; not stored).
 
-const PLANNING_INTERVAL_TICKS: int = 2000
+const PLANNING_INTERVAL_TICKS: int = 500  # Base cadence (1x/normal)
+const PLANNING_INTERVAL_TICKS_FAST: int = 900
+const PLANNING_INTERVAL_TICKS_VERY_FAST: int = 1400
 const CORE_BOX_R: int = 2
 const VILLAGE_SPAN: int = 7
 ## First perimeter: OPEN uses a larger initial ring (loose), DEF a tighter one (fortified).
@@ -32,10 +34,32 @@ const PLANNER_MAX_SETTLEMENTS_PER_PASS: int = 5
 const PLANNER_BED_SCAN_CAP: int = 24
 const PLANNER_BED_PATH_PROBE_CAP: int = 4
 const PLANNER_WALL_SCAN_CAP: int = 256
+## Minimum ticks between repeated planner posts of the same build category per settlement.
+const BUILD_INTENT_COOLDOWN_TICKS: int = 1200
 
 var _last_plan_tick: int = -1_000_000_000
+## Keys: "center_rk:build_type" → tick when that category was last posted.
+var _last_build_intent_tick: Dictionary = {}
 @onready var SpatialManager = get_node_or_null("/root/SpatialManager") # ARCHITECT T006
 var _plan_rr_cursor: int = 0
+## Real pass budget: bounds the 47ms hotspot without aborting mid-mutation
+## (job posts are atomic; a budget break only defers lower-priority rules to
+## the next pass, and the round-robin cursor preserves coverage). Same
+## cursor-spreading convention as the construction seeder.
+const PLANNER_PASS_BUDGET_USEC: int = 8000
+static var _plan_budget_usec: int = 8000
+static var _plan_start_usec: int = 0
+## Last-pass telemetry for diagnostics.
+static var _plan_last_usec: int = 0
+static var _plan_last_processed: int = 0
+static var _plan_last_budget_hit: bool = false
+
+
+## Budget check: true once the current pass consumed its time slice.
+static func _budget_exceeded() -> bool:
+	if _plan_start_usec <= 0:
+		return false
+	return Time.get_ticks_usec() - _plan_start_usec >= _plan_budget_usec
 
 
 func plan(world: World, main: Node2D, from_memory_dirty: bool) -> void:
@@ -43,25 +67,31 @@ func plan(world: World, main: Node2D, from_memory_dirty: bool) -> void:
 		return
 	if not from_memory_dirty:
 		var t0: int = GameManager.tick_count
-		if t0 - _last_plan_tick < PLANNING_INTERVAL_TICKS:
+		if t0 - _last_plan_tick < _planner_interval_ticks():
 			return
 		var open_backpressure_limit: int = _planner_open_job_backpressure_limit()
 		if open_backpressure_limit > 0 and JobManager.open_count() >= open_backpressure_limit:
 			return
 	_last_plan_tick = GameManager.tick_count
+	if ColonySimServices != null:
+		ColonySimServices.begin_settlement_construction_pass()
 	if not main.has_method("settlement_planner_count_pawns_in_regions"):
 		return
-	var settlements: Array = SettlementMemory.settlements
+	var settlements: Array = SettlementMemory.get_formal_settlements()
 	var total: int = settlements.size()
 	if total <= 0:
 		return
+	_plan_start_usec = Time.get_ticks_usec()
+	_plan_budget_usec = PLANNER_PASS_BUDGET_USEC
+	_plan_last_budget_hit = false
 	var start_idx: int = _plan_rr_cursor % total
 	var max_settlements: int = _planner_pass_settlement_limit()
-	var budget_usec: int = _planner_pass_budget_usec()
-	var started_usec: int = Time.get_ticks_usec()
 	var processed: int = 0
 	var scanned: int = 0
 	while scanned < total and processed < max_settlements:
+		if _budget_exceeded():
+			_plan_last_budget_hit = true
+			break
 		var idx: int = (start_idx + scanned) % total
 		scanned += 1
 		var s: Variant = settlements[idx]
@@ -95,70 +125,77 @@ func plan(world: World, main: Node2D, from_memory_dirty: bool) -> void:
 			continue
 		_plan_one_settlement(world, main, d, planning_regions)
 		processed += 1
-		if Time.get_ticks_usec() - started_usec >= budget_usec:
-			break
 	_plan_rr_cursor = (start_idx + scanned) % total
+	_plan_last_usec = Time.get_ticks_usec() - _plan_start_usec
+	_plan_last_processed = processed
+	_plan_start_usec = 0
 
 
 static func _planner_pass_settlement_limit() -> int:
-	if GameManager == null:
-		return PLANNER_MAX_SETTLEMENTS_PER_PASS
-	var gs: float = GameManager.game_speed
-	if gs >= 50.0:
-		return 1
-	if gs >= 12.0:
-		return 2
-	if gs >= 3.0:
-		return 3
 	return PLANNER_MAX_SETTLEMENTS_PER_PASS
 
 
-static func _planner_pass_budget_usec() -> int:
+## Read-only planner telemetry for the [CONSTRUCTION_PERF] marker.
+static func get_planner_snapshot() -> Dictionary:
+	return {
+		"last_usec": _plan_last_usec,
+		"last_processed": _plan_last_processed,
+		"budget_hit": _plan_last_budget_hit,
+		"budget_usec": PLANNER_PASS_BUDGET_USEC,
+		"over_budget": _plan_last_usec > PLANNER_PASS_BUDGET_USEC,
+	}
+
+
+static func _planner_interval_ticks() -> int:
 	if GameManager == null:
-		return 12_000
+		return PLANNING_INTERVAL_TICKS
 	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return 6_000
-	if gs >= 50.0:
-		return 7_000
 	if gs >= 26.0:
-		return 9_000
+		return PLANNING_INTERVAL_TICKS_VERY_FAST
 	if gs >= 12.0:
-		return 12_000
-	if gs >= 3.0:
-		return 16_000
-	return 20_000
+		return PLANNING_INTERVAL_TICKS_FAST
+	return PLANNING_INTERVAL_TICKS
+
+
+static func _planner_pass_budget_usec() -> int:
+	return PLANNER_PASS_BUDGET_USEC
 
 
 static func _planner_open_job_backpressure_limit() -> int:
-	if GameManager == null:
+	# Prevent planner from flooding the queue at high sim speeds.
+	# Lower speed -> higher queue tolerance; high speed -> tighter cap.
+	if JobManager == null:
 		return -1
+	if GameManager == null:
+		return 420
 	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return 80
-	if gs >= 50.0:
-		return 96
 	if gs >= 26.0:
-		return 112
+		return 200
 	if gs >= 12.0:
-		return 128
-	if gs >= 3.0:
-		return 160
-	return -1
+		return 280
+	if gs >= 6.0:
+		return 340
+	return 420
 
 
 func _plan_one_settlement(
 		world: World, main: Node2D, settlement: Dictionary, planning_regions: PackedInt32Array
 ) -> void:
+	if _budget_exceeded():
+		return
 	var data: WorldData = world.data
 	var center_rk: int = int(settlement.get("center_region", planning_regions[0]))
 	var intent: int = SettlementPlanner._intent_for_settlement(center_rk)
 	var center: Vector2i = SettlementPlanner._center_tile_of_region_key(center_rk)
 	var pawns: int = int(main.call("settlement_planner_count_pawns_in_regions", planning_regions))
 	var feature_summary: Dictionary = _scan_region_feature_summary(data, planning_regions)
+	if _budget_exceeded():
+		return
 	var bed_n: int = int(feature_summary.get("bed_n", 0))
 	var wall_n: int = int(feature_summary.get("wall_n", 0))
 	var door_n: int = int(feature_summary.get("door_n", 0))
+	var fire_pit_n: int = int(feature_summary.get("fire_pit_n", 0))
+	var storage_hut_n: int = int(feature_summary.get("storage_hut_n", 0))
 	var stage: int = _derive_settlement_stage(
 			world, data, center, planning_regions, bed_n, wall_n, door_n, feature_summary
 	)
@@ -168,99 +205,139 @@ func _plan_one_settlement(
 			scar_m, repm, AgeMemory.get_current_age_index()
 	)
 	_plan_one_settlement_culture(
-			world, main, data, center, planning_regions, cult, intent, pawns, bed_n, wall_n, door_n, stage, feature_summary
+			world, main, data, settlement, center, planning_regions, cult, intent, pawns, bed_n, wall_n, door_n, stage, feature_summary
 	)
 
 
 ## Culture branches: rule order, gates, and tile sort only (one action per run).
 func _plan_one_settlement_culture(
-		world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array,
-		cult: int, intent: int, pawns: int, bed_n: int, wall_n: int, door_n: int, stage: int,
-		feature_summary: Dictionary
+		world: World, main: Node2D, data: WorldData, settlement: Dictionary, center: Vector2i,
+		regions: PackedInt32Array, cult: int, intent: int, pawns: int, bed_n: int, wall_n: int,
+		door_n: int, stage: int, feature_summary: Dictionary
 ) -> void:
-	var order: Array[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+	var fire_pit_n: int = int(feature_summary.get("fire_pit_n", 0))
+	var storage_hut_n: int = int(feature_summary.get("storage_hut_n", 0))
+	var center_rk: int = int(settlement.get("center_region", -1))
+	var build_priorities: Dictionary = {}
+	if ColonySimServices != null and center_rk >= 0:
+		var features_for_pri: Dictionary = {
+			"bed": bed_n,
+			"wall": wall_n,
+			"door": door_n,
+			"hearth": fire_pit_n,
+			"storage_hut": storage_hut_n,
+			"farm": int(feature_summary.get("farm_n", 0)),
+			"workshop": int(feature_summary.get("workshop_n", 0)),
+			"granary": int(feature_summary.get("granary_n", 0)),
+			"apothecary": int(feature_summary.get("apothecary_n", 0)),
+			"library": int(feature_summary.get("library_n", 0)),
+			"market": int(feature_summary.get("market_n", 0)),
+			"barracks": int(feature_summary.get("barracks_n", 0)),
+			"cellar": int(feature_summary.get("cellar_n", 0)),
+		}
+		build_priorities = ColonySimServices.compute_settlement_build_priorities(
+				center_rk, pawns, features_for_pri, false)
+	var order: Array[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
 	if cult == CULTURE_OPEN:
-		# Beds + zone before fortifying; sprawl (tile picks below).
-		order = [1, 6, 4, 2, 3, 5, 7, 8, 9, 10]
+		# Beds + zone before fortifying; sprawl (tile picks below). Farms early.
+		order = [1, 6, 4, 2, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 17, 19, 20, 22, 21, 24, 23, 25]
 	elif cult == CULTURE_DEFENSIVE:
-		# Wall expansion before stockpile; compact defaults.
-		order = [1, 2, 3, 5, 4, 6, 7, 8, 9, 10]
-	if intent == IntentMemory.INTENT_GROW:
+		# Wall expansion before stockpile; compact defaults. Military early.
+		order = [1, 2, 3, 5, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 23, 18, 16, 17, 19, 20, 21, 22, 24, 25]
+	if intent == MemoryManager.INTENT_GROW:
 		if cult == CULTURE_OPEN:
-			order = [1, 6, 4, 5, 2, 3, 7, 8, 9, 10]
+			order = [1, 6, 4, 5, 2, 3, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 22, 17, 19, 20, 21, 24, 23, 25]
 		elif cult == CULTURE_DEFENSIVE:
-			order = [1, 2, 3, 6, 5, 4, 7, 8, 9, 10]
+			order = [1, 2, 3, 6, 5, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 23, 18, 16, 17, 19, 20, 21, 22, 24, 25]
 		else:
-			order = [1, 6, 4, 2, 3, 5, 7, 8, 9, 10]
-	elif intent == IntentMemory.INTENT_ABANDON:
-		order = [1, 3, 7, 10, 2, 4, 5, 6, 8, 9]
+			order = [1, 6, 4, 2, 3, 5, 7, 8, 9, 10, 16, 18, 17, 19, 20, 21, 22, 23, 24, 25]
+	elif intent == MemoryManager.INTENT_RECOVER:
+		# Recovery chains rebuild the settlement core first, then safety,
+		# then expansion and institutions once the settlement can stand again.
+		order = [1, 11, 12, 2, 3, 4, 6, 7, 10, 5, 8, 13, 14, 15, 16, 18, 17, 19, 20, 21, 22, 24, 23, 25]
+	elif intent == MemoryManager.INTENT_ABANDON:
+		order = [1, 3, 7, 10, 2, 4, 5, 6, 8, 9, 11, 12, 13, 14, 15, 23, 24, 18, 16, 17, 19, 20, 21, 22, 25]
 	for rid: int in order:
+		if _budget_exceeded():
+			return
 		match rid:
 			1:
-				var need_bed: bool = pawns > bed_n and pawns < bed_n + 2
-				if intent == IntentMemory.INTENT_GROW:
-					need_bed = pawns >= bed_n and pawns < bed_n + 3
-				elif intent == IntentMemory.INTENT_ABANDON:
-					need_bed = pawns > bed_n and pawns <= bed_n + 1
+				var open_beds: int = JobManager.count_pending_by_type(Job.Type.BUILD_BED)
+				# Post beds whenever there's a deficit AND we don't already have
+				# too many pending bed jobs (cap prevents spam).
+				var need_bed: bool = pawns > bed_n + open_beds and open_beds < 3
+				if intent == MemoryManager.INTENT_GROW:
+					need_bed = pawns > bed_n + open_beds and open_beds < 4
+				elif intent == MemoryManager.INTENT_ABANDON:
+					need_bed = pawns > bed_n + open_beds and pawns <= bed_n + open_beds + 1
 				if need_bed:
+					if not can_post_build_intent(settlement, "bed", Job.Type.BUILD_BED, center):
+						continue
 					var tbed: Vector2i = _pick_bed_tile_culture(
 							world, main, center, regions, cult
 					)
 					if tbed.x >= 0 and bool(main.call("settlement_planner_post_bed", tbed)):
-						return
+						mark_build_intent_posted(settlement, "bed")
+						continue
 			2:
-				if bed_n > 0 and wall_n == 0:
+				var open_walls: int = JobManager.count_pending_by_type(Job.Type.BUILD_WALL)
+				if bed_n > 0 and wall_n + open_walls == 0:
 					if cult == CULTURE_OPEN and bed_n < 2:
 						continue
 					var tw: Vector2i = _pick_perimeter_wall_tile_culture(
 							world, main, center, regions, cult
 					)
-					if tw.x >= 0 and bool(main.call("settlement_planner_post_wall", tw)):
-						return
+					if tw.x >= 0 and BuildPlacementChecker.wall_is_safe(tw, world) and bool(main.call("settlement_planner_post_wall", tw)):
+						continue
 			3:
-				if wall_n > 0 and door_n == 0:
+				var open_doors: int = JobManager.count_pending_by_type(Job.Type.BUILD_DOOR)
+				if wall_n > 0 and door_n + open_doors == 0:
 					if cult == CULTURE_OPEN and pawns < 3:
 						continue
 					var td: Vector2i = _pick_door_tile_culture(
 							world, main, data, center, regions, cult
 					)
 					if td.x >= 0 and bool(main.call("settlement_planner_post_door", td)):
-						return
+						continue
 			4:
-				if intent == IntentMemory.INTENT_ABANDON:
+				if intent == MemoryManager.INTENT_ABANDON:
 					continue
 				if not _settlement_touched_by_any_zone(center, regions, data):
 					var r4: Rect2i = _zone_rect_3x3_anchored_at(center, data)
 					if r4.size.x > 0 and bool(main.call("settlement_planner_post_zone_rect", r4)):
-						return
+						continue
 			5:
-				if intent == IntentMemory.INTENT_ABANDON:
+				if intent == MemoryManager.INTENT_ABANDON:
 					continue
 				if cult == CULTURE_OPEN and bed_n < OPEN_BED2_BEFORE_EXPAND:
-					if intent != IntentMemory.INTENT_GROW:
+					if intent != MemoryManager.INTENT_GROW:
 						continue
-				if intent == IntentMemory.INTENT_GROW and pawns < 2:
+				if intent == MemoryManager.INTENT_GROW and pawns < 2:
 					continue
 				if wall_n > 0 and _wall_bbox_too_small(data, regions, VILLAGE_SPAN, feature_summary):
 					var texp: Vector2i = _pick_expansion_wall_tile_culture(
 							world, main, data, center, regions, cult, feature_summary
 					)
-					if texp.x >= 0 and bool(main.call("settlement_planner_post_wall", texp)):
-						return
+					if texp.x >= 0 and BuildPlacementChecker.wall_is_safe(texp, world) and bool(main.call("settlement_planner_post_wall", texp)):
+						continue
 			6:
-				if intent == IntentMemory.INTENT_ABANDON:
+				if intent == MemoryManager.INTENT_ABANDON:
 					continue
-				var can_bed2: bool = pawns >= bed_n + 2
-				if intent == IntentMemory.INTENT_GROW:
-					can_bed2 = pawns >= bed_n + 1
+				var open_beds6: int = JobManager.count_pending_by_type(Job.Type.BUILD_BED)
+				var can_bed2: bool = pawns + 2 > bed_n + open_beds6 and open_beds6 < 3
+				if intent == MemoryManager.INTENT_GROW:
+					can_bed2 = pawns > bed_n + open_beds6 and open_beds6 < 4
 				if can_bed2:
 					if cult == CULTURE_DEFENSIVE and door_n == 0 and wall_n > 0:
+						continue
+					if not can_post_build_intent(settlement, "bed", Job.Type.BUILD_BED, center):
 						continue
 					var tbed2: Vector2i = _pick_bed_tile_culture(
 							world, main, center, regions, cult
 					)
 					if tbed2.x >= 0 and bool(main.call("settlement_planner_post_bed", tbed2)):
-						return
+						mark_build_intent_posted(settlement, "bed")
+						continue
 			7:
 				if wall_n > 0 and bed_n > 0 and not _path_bed_to_center_exists(
 						world, data, center, regions
@@ -269,30 +346,30 @@ func _plan_one_settlement_culture(
 							world, main, data, center, regions, cult
 					)
 					if tdoor2.x >= 0 and bool(main.call("settlement_planner_post_door", tdoor2)):
-						return
+						continue
 			8:
-				if intent == IntentMemory.INTENT_ABANDON:
+				if intent == MemoryManager.INTENT_ABANDON:
 					continue
 				var need_p: int = (
 						OPEN_VILLAGE_WALL_PAWNS
 						if cult == CULTURE_OPEN
 						else (DEF_VILLAGE_WALL_PAWNS if cult == CULTURE_DEFENSIVE else 6)
 				)
-				if intent == IntentMemory.INTENT_GROW:
+				if intent == MemoryManager.INTENT_GROW:
 					need_p = maxi(2, need_p - 2)
 				if stage == 1 and pawns >= need_p:
 					var t8: Vector2i = _pick_expansion_wall_tile_culture(
 							world, main, data, center, regions, cult, feature_summary
 					)
-					if t8.x >= 0 and bool(main.call("settlement_planner_post_wall", t8)):
-						return
+					if t8.x >= 0 and BuildPlacementChecker.wall_is_safe(t8, world) and bool(main.call("settlement_planner_post_wall", t8)):
+						continue
 			9:
-				if intent == IntentMemory.INTENT_ABANDON:
+				if intent == MemoryManager.INTENT_ABANDON:
 					continue
 				var d2sp: int = _door2_min_span_culture(cult)
 				if _wall_bbox_too_small(data, regions, d2sp, feature_summary) or door_n >= 2:
 					continue
-				if intent == IntentMemory.INTENT_GROW and pawns >= 6:
+				if intent == MemoryManager.INTENT_GROW and pawns >= 6:
 					d2sp = maxi(4, d2sp - 1)
 				if cult == CULTURE_OPEN and not (
 						pawns >= OPEN_DOOR2_PAWNS or bed_n >= OPEN_DOOR2_BEDS
@@ -304,20 +381,382 @@ func _plan_one_settlement_culture(
 				if t9.x >= 0 and bool(main.call("settlement_planner_post_door", t9)):
 					return
 			10:
-				if intent == IntentMemory.INTENT_ABANDON:
+				if intent == MemoryManager.INTENT_ABANDON:
 					continue
 				if stage >= 1:
 					var t10: Vector2i = _first_interior_bbox_wall_door(
 							world, main, data, center, regions, cult, feature_summary
 					)
 					if t10.x >= 0 and bool(main.call("settlement_planner_post_door", t10)):
-						return
+						continue
+			11:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				var open_fire_pits: int = JobManager.count_pending_by_type(Job.Type.BUILD_FIRE_PIT)
+				var warmth_press_rule: float = float(build_priorities.get("warmth_press", 0.0))
+				var warmth_ok: bool = bool(build_priorities.get("warmth_satisfied", false))
+				var need_hearth: bool = (
+						not warmth_ok
+						and warmth_press_rule > 0.08
+						and (bed_n >= 1 or pawns <= 2)
+				)
+				if need_hearth and fire_pit_n + open_fire_pits < 2:
+					var center_rk_fire: int = WorldMemory._region_key(center.x, center.y) if WorldMemory != null else -1
+					var hearths_needed: int = 1
+					if ColonySimServices != null and center_rk_fire >= 0:
+						hearths_needed = ColonySimServices.regional_hearths_needed(center_rk_fire)
+						if not ColonySimServices.can_seed_fire_pit(center_rk_fire, center, fire_pit_n, hearths_needed):
+							continue
+					if not can_post_build_intent(settlement, "fire_pit", Job.Type.BUILD_FIRE_PIT, center):
+						continue
+					var t11: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+					if t11.x >= 0 and bool(main.call("settlement_planner_post_fire_pit", t11)):
+						mark_build_intent_posted(settlement, "fire_pit")
+						continue
+			12:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				var open_storage: int = JobManager.count_pending_by_type(Job.Type.BUILD_STORAGE_HUT)
+				var storage_press_rule: float = float(build_priorities.get("storage_press", 0.0))
+				var storage_need_n: int = int(build_priorities.get("storage_needed", 0))
+				if (storage_press_rule > 0.18 or storage_need_n > 0) and storage_hut_n + open_storage < 2:
+					if not can_post_build_intent(settlement, "storage_hut", Job.Type.BUILD_STORAGE_HUT, center):
+						continue
+					var t12: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+					if t12.x >= 0 and bool(main.call("settlement_planner_post_storage_hut", t12)):
+						mark_build_intent_posted(settlement, "storage_hut")
+						continue
+			13:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if wall_n >= 2 and pawns >= 3:
+					var t13: Vector2i = _pick_defend_tile(world, main, data, center, regions)
+					if t13.x >= 0 and bool(main.call("settlement_planner_post_protect", t13)):
+						continue
+			14:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if stage >= 2 and pawns >= 4:
+					var t14: Vector2i = _pick_defend_tile(world, main, data, center, regions)
+					if t14.x >= 0 and bool(main.call("settlement_planner_post_defend", t14)):
+						continue
+			15:
+				# Territory expansion: growing settlements claim adjacent regions
+				# as TERRITORY zones so pawns prefer building/working there.
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 3 and intent == MemoryManager.INTENT_GROW:
+					_expand_territory_zone(world, main, data, center, regions)
+			# Phase 6: Agriculture — farms when settlement has enough pawns
+			16:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 3 and stage >= 1:
+					var farm_type: int = _pick_farm_type_for_settlement(regions, data)
+					if farm_type >= 0:
+						if not can_post_build_intent(settlement, "farm", farm_type, center):
+							continue
+						var tfarm: Vector2i = _pick_farm_tile(world, main, data, center, regions)
+						if tfarm.x >= 0 and bool(main.call("settlement_planner_post_job", tfarm, farm_type)):
+							mark_build_intent_posted(settlement, "farm")
+							return
+			# Phase 6: Production — workshop when settlement has enough pawns
+			17:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 5 and stage >= 1:
+					var workshop_n: int = int(feature_summary.get("workshop_n", 0))
+					if workshop_n < 1:
+						var tws: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tws.x >= 0 and bool(main.call("settlement_planner_post_job", tws, Job.Type.BUILD_WORKSHOP)):
+							return
+			# Phase 6: Granary — food storage for growing settlements
+			18:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 4 and stage >= 1:
+					var granary_n: int = int(feature_summary.get("granary_n", 0))
+					if granary_n < 1:
+						var tgr: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tgr.x >= 0 and bool(main.call("settlement_planner_post_job", tgr, Job.Type.BUILD_GRANARY)):
+							return
+			# Phase 6: Road — connect settlement to nearby settlements
+			19:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 5 and stage >= 2:
+					var road_n: int = int(feature_summary.get("road_n", 0))
+					if road_n < 3:
+						var troad: Vector2i = _pick_road_tile(world, main, data, center, regions)
+						if troad.x >= 0 and bool(main.call("settlement_planner_post_job", troad, Job.Type.BUILD_ROAD)):
+							return
+			# Phase 6: Maritime — boatyard/dock near water
+			20:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 6 and stage >= 2:
+					var boatyard_n: int = int(feature_summary.get("boatyard_n", 0))
+					if boatyard_n < 1 and _has_water_nearby(data, center, regions):
+						var tby: Vector2i = _pick_waterside_tile(world, main, data, center, regions)
+						if tby.x >= 0 and bool(main.call("settlement_planner_post_job", tby, Job.Type.BUILD_BOATYARD)):
+							return
+			# Phase 6: Knowledge — library/school for advanced settlements
+			21:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 8 and stage >= 2:
+					var library_n: int = int(feature_summary.get("library_n", 0))
+					if library_n < 1:
+						var tlib: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tlib.x >= 0 and bool(main.call("settlement_planner_post_job", tlib, Job.Type.BUILD_LIBRARY)):
+							return
+			# Phase 6: Market — trade hub for settlements with trade routes
+			22:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 6 and stage >= 2:
+					var market_n: int = int(feature_summary.get("market_n", 0))
+					if market_n < 1:
+						var tmkt: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tmkt.x >= 0 and bool(main.call("settlement_planner_post_job", tmkt, Job.Type.BUILD_MARKET)):
+							return
+			# Phase 6: Military — barracks for settlements under threat
+			23:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 6 and stage >= 2:
+					var barracks_n: int = int(feature_summary.get("barracks_n", 0))
+					if barracks_n < 1:
+						var tbar: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tbar.x >= 0 and bool(main.call("settlement_planner_post_job", tbar, Job.Type.BUILD_BARRACKS)):
+							return
+			# Phase 6: Apothecary — medicine for settlements with injuries
+			24:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 5 and stage >= 1:
+					var apothecary_n: int = int(feature_summary.get("apothecary_n", 0))
+					if apothecary_n < 1:
+						var tapo: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tapo.x >= 0 and bool(main.call("settlement_planner_post_job", tapo, Job.Type.BUILD_APOTHECARY)):
+							return
+			# Phase 6: Cellar — advanced storage for mature settlements
+			25:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 7 and stage >= 2:
+					var cellar_n: int = int(feature_summary.get("cellar_n", 0))
+					if cellar_n < 1:
+						var tcel: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tcel.x >= 0 and bool(main.call("settlement_planner_post_job", tcel, Job.Type.BUILD_CELLAR)):
+							return
+			# Phase 5A: Woodshop — carpentry workshop near forest tiles
+			26:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 4 and stage >= 1:
+					var woodshop_n: int = int(feature_summary.get("woodshop_n", 0))
+					if woodshop_n < 1:
+						var tws: Vector2i = _pick_woodshop_tile(world, main, data, center, regions)
+						if tws.x >= 0 and bool(main.call("settlement_planner_post_job", tws, Job.Type.BUILD_WOODSHOP)):
+							return
+			# Phase 5A: Market Stall — near trade routes or gateway
+			27:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 5 and stage >= 1:
+					var market_stall_n: int = int(feature_summary.get("market_stall_n", 0))
+					if market_stall_n < 1:
+						var tms: Vector2i = _pick_market_tile(world, main, data, center, regions)
+						if tms.x >= 0 and bool(main.call("settlement_planner_post_job", tms, Job.Type.BUILD_MARKET_STALL)):
+							return
+			# Phase 5A: Cook Hut — food preparation when food is stable
+			28:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 4 and stage >= 1:
+					var cook_hut_n: int = int(feature_summary.get("cook_hut_n", 0))
+					if cook_hut_n < 1:
+						var tch: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tch.x >= 0 and bool(main.call("settlement_planner_post_job", tch, Job.Type.BUILD_COOK_HUT)):
+							return
+			# Phase 5A: Dining Table + Chair — community eating space
+			29:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 3 and stage >= 1:
+					var table_n: int = int(feature_summary.get("dining_table_n", 0))
+					var chair_n: int = int(feature_summary.get("chair_n", 0))
+					if table_n < 1:
+						var tdt: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tdt.x >= 0 and bool(main.call("settlement_planner_post_job", tdt, Job.Type.BUILD_DINING_TABLE)):
+							mark_build_intent_posted(settlement, "dining_table")
+							return
+					elif chair_n < 1:
+						var tch2: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tch2.x >= 0 and bool(main.call("settlement_planner_post_job", tch2, Job.Type.BUILD_CHAIR)):
+							mark_build_intent_posted(settlement, "chair")
+							return
+			# Phase 5A: Farm Field — tilled field for crops
+			30:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 3 and stage >= 1:
+					var farm_field_n: int = int(feature_summary.get("farm_field_n", 0))
+					if farm_field_n < 2:  # Build 2 farm fields before other production
+						var tff: Vector2i = _pick_farm_tile(world, main, data, center, regions)
+						if tff.x >= 0 and bool(main.call("settlement_planner_post_job", tff, Job.Type.BUILD_FARM_FIELD)):
+							mark_build_intent_posted(settlement, "farm_field")
+							return
+			# Phase 5A: Boat Workshop — near water for boat building
+			31:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 6 and stage >= 2:
+					var boat_workshop_n: int = int(feature_summary.get("boat_workshop_n", 0))
+					if boat_workshop_n < 1 and _has_water_nearby(data, center, regions):
+						var tbw: Vector2i = _pick_waterside_tile(world, main, data, center, regions)
+						if tbw.x >= 0 and bool(main.call("settlement_planner_post_job", tbw, Job.Type.BUILD_BOAT_WORKSHOP)):
+							return
+			# Phase 5A: Counter — market display surface for trade
+			32:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 5 and stage >= 2:
+					var counter_n: int = int(feature_summary.get("counter_n", 0))
+					if counter_n < 1:
+						var tcnt: Vector2i = _pick_infrastructure_tile(world, main, data, center, regions)
+						if tcnt.x >= 0 and bool(main.call("settlement_planner_post_job", tcnt, Job.Type.BUILD_COUNTER)):
+							return
+			# Phase 5A: GateWay — detect and mark gateway entry for trade routes
+			33:
+				if intent == MemoryManager.INTENT_ABANDON:
+					continue
+				if pawns >= 2 and stage >= 1:
+					_detect_and_seed_gateway(world, main, data, center, regions)
+
+
+## Claim adjacent regions as TERRITORY zones for a growing settlement.
+## HeelKawnians actively expand their territory by building at the frontier.
+## This registers 1-ring of adjacent regions around the settlement's existing
+## regions as TERRITORY zones, giving pawns priority bias to build there.
+func _expand_territory_zone(
+		world: World, main: Node2D, data: WorldData,
+		center: Vector2i, regions: PackedInt32Array
+) -> void:
+	if ZoneRegistry == null:
+		return
+	# Build set of existing region keys
+	var existing: Dictionary = {}
+	for rk in regions:
+		existing[int(rk)] = true
+	# Find adjacent regions not yet claimed
+	var adjacent: Dictionary = {}
+	for rk in regions:
+		var rx: int = int(rk) & 0xFFFF
+		var ry: int = (int(rk) >> 16) & 0xFFFF
+		# 4-connected neighbors
+		for off in [Vector2i(0, -1), Vector2i(0, 1), Vector2i(1, 0), Vector2i(-1, 0)]:
+			var nrx: int = rx + off.x
+			var nry: int = ry + off.y
+			var nkey: int = (nrx & 0xFFFF) | ((nry & 0xFFFF) << 16)
+			if not existing.has(nkey) and not adjacent.has(nkey):
+				# Check that the region is passable (has at least some passable tiles)
+				var crx: int = nrx * 16 + 8
+				var cry: int = nry * 16 + 8
+				if data.in_bounds(crx, cry) and Biome.is_passable(data.get_biome(crx, cry)):
+					adjacent[nkey] = true
+	# Register adjacent regions as TERRITORY zones
+	for nkey in adjacent:
+		var nrx: int = int(nkey) & 0xFFFF
+		var nry: int = (int(nkey) >> 16) & 0xFFFF
+		var rect: Rect2i = Rect2i(nrx * 16, nry * 16, 16, 16)
+		ZoneRegistry.register(ZoneRegistry.ZoneType.TERRITORY, rect)
+
+
+## Pick a farm type based on settlement needs and terrain.
+func _pick_farm_type_for_settlement(regions: PackedInt32Array, data: WorldData) -> int:
+	# Default: wheat (most reliable food source)
+	# TODO: check terrain moisture for corn, check for herb needs
+	return Job.Type.BUILD_FARM_WHEAT
+
+
+## Pick a tile for a farm — prefer fertile soil near settlement center.
+func _pick_farm_tile(world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array) -> Vector2i:
+	# Search for fertile soil tiles first, then any passable tile
+	for radius in range(2, 10):
+		for dx in range(-radius, radius + 1):
+			for dy in range(-radius, radius + 1):
+				if abs(dx) != radius and abs(dy) != radius:
+					continue
+				var t: Vector2i = center + Vector2i(dx, dy)
+				if not data.in_bounds(t.x, t.y):
+					continue
+				var feat: int = data.get_feature(t.x, t.y)
+				if feat == TileFeature.Type.FERTILE_SOIL:
+					if Biome.is_passable(data.get_biome(t.x, t.y)):
+						return t
+	# Fallback: any passable tile near center
+	return _pick_infrastructure_tile(world, main, data, center, regions)
+
+
+## Pick a tile for a road — prefer tiles between settlements.
+func _pick_road_tile(world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array) -> Vector2i:
+	# Simple: pick a passable tile in a direction away from center
+	var offsets: Array[Vector2i] = [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]
+	for dist in range(2, 8):
+		for off in offsets:
+			var t: Vector2i = center + off * dist
+			if data.in_bounds(t.x, t.y):
+				var feat: int = data.get_feature(t.x, t.y)
+				if feat == TileFeature.Type.NONE and Biome.is_passable(data.get_biome(t.x, t.y)):
+					return t
+	return Vector2i(-1, -1)
+
+
+## Check if there's water adjacent to any of the settlement's regions.
+func _has_water_nearby(data: WorldData, center: Vector2i, regions: PackedInt32Array) -> bool:
+	# Check tiles near center for water biome
+	for radius in range(1, 20):
+		for dx in range(-radius, radius + 1):
+			for dy in range(-radius, radius + 1):
+				if abs(dx) != radius and abs(dy) != radius:
+					continue
+				var t: Vector2i = center + Vector2i(dx, dy)
+				if data.in_bounds(t.x, t.y):
+					var biome: int = data.get_biome(t.x, t.y)
+					if biome == Biome.Type.WATER:
+						return true
+	return false
+
+
+## Pick a tile adjacent to water for maritime buildings.
+func _pick_waterside_tile(world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array) -> Vector2i:
+	# Find water tiles, then pick a passable tile adjacent to them
+	for radius in range(1, 20):
+		for dx in range(-radius, radius + 1):
+			for dy in range(-radius, radius + 1):
+				if abs(dx) != radius and abs(dy) != radius:
+					continue
+				var t: Vector2i = center + Vector2i(dx, dy)
+				if not data.in_bounds(t.x, t.y):
+					continue
+				var biome: int = data.get_biome(t.x, t.y)
+				if biome == Biome.Type.WATER:
+					# Check adjacent tiles for a buildable spot
+					for adj in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
+						var at: Vector2i = t + adj
+						if data.in_bounds(at.x, at.y):
+							var feat: int = data.get_feature(at.x, at.y)
+							if feat == TileFeature.Type.NONE and Biome.is_passable(data.get_biome(at.x, at.y)):
+								return at
+	return Vector2i(-1, -1)
 
 
 static func _intent_for_settlement(center_region: int) -> int:
 	if center_region < 0:
-		return IntentMemory.INTENT_HOLD
-	return int(IntentMemory.settlement_intent.get(center_region, IntentMemory.INTENT_HOLD))
+		return MemoryManager.INTENT_HOLD
+	return int(MemoryManager.get_settlement_intent().get(center_region, MemoryManager.INTENT_HOLD))
 
 
 ## Deterministic, exclusive: worst survival context wins. Later Ages nudge away from [OPEN] without hard overrides.
@@ -393,12 +832,16 @@ func _pick_farthest_bed_tile(
 	var region_lookup: Dictionary = _regions_lookup(regions)
 	for dy in range(-12, 13):
 		for dx in range(-12, 13):
+			if _budget_exceeded():
+				break
 			var t := Vector2i(center.x + dx, center.y + dy)
 			if not _tile_belongs_to_lookup(t, region_lookup):
 				continue
 			if not bool(main.call("settlement_planner_is_valid_bed_site", t)):
 				continue
 			cands.append(t)
+		if _budget_exceeded():
+			break
 	if cands.is_empty():
 		return Vector2i(-1, -1)
 	_sort_tiles_farthest_first_remnant(cands, center, _world)
@@ -413,6 +856,70 @@ func _pick_expansion_wall_tile_culture(
 	if cult == CULTURE_OPEN:
 		return _pick_expansion_wall_tile(world, main, data, center, regions, true, feature_summary)
 	return _pick_expansion_wall_tile(world, main, data, center, regions, false, feature_summary)
+
+
+## Pick a tile near center for infrastructure (fire pit, storage hut).
+func _pick_infrastructure_tile(
+		world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array
+) -> Vector2i:
+	var region_lookup: Dictionary = _regions_lookup(regions)
+	var cands: Array[Vector2i] = []
+	for dy in range(-4, 5):
+		for dx in range(-4, 5):
+			var t := Vector2i(center.x + dx, center.y + dy)
+			if not _tile_belongs_to_lookup(t, region_lookup):
+				continue
+			if not data.in_bounds(t.x, t.y):
+				continue
+			if data.get_feature(t.x, t.y) != TileFeature.Type.NONE:
+				continue
+			if not Biome.is_passable(data.get_biome(t.x, t.y)):
+				continue
+			cands.append(t)
+	if cands.is_empty():
+		return Vector2i(-1, -1)
+	# Prefer tiles inside DEFEND_ZONE
+	var defended: Array[Vector2i] = []
+	var rest: Array[Vector2i] = []
+	for c in cands:
+		if ZoneRegistry.tile_in_zone_type(c, ZoneRegistry.ZoneType.DEFEND):
+			defended.append(c)
+		else:
+			rest.append(c)
+	if not defended.is_empty():
+		_sort_tiles_index_order_remnant(defended, center, world)
+		return defended[0]
+	_sort_tiles_index_order_remnant(cands, center, world)
+	return cands[0]
+
+
+## Pick a tile near a wall for defense (protect/defend jobs).
+func _pick_defend_tile(
+		world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array
+) -> Vector2i:
+	var walls: Array[Vector2i] = _collect_wall_tiles_in_regions(data, regions, center)
+	if walls.is_empty():
+		return Vector2i(-1, -1)
+	# Find passable tiles adjacent to walls
+	var region_lookup: Dictionary = _regions_lookup(regions)
+	var cands: Array[Vector2i] = []
+	for w in walls:
+		for dy in range(-1, 2):
+			for dx in range(-1, 2):
+				if dx == 0 and dy == 0:
+					continue
+				var t := Vector2i(w.x + dx, w.y + dy)
+				if not data.in_bounds(t.x, t.y):
+					continue
+				if not Biome.is_passable(data.get_biome(t.x, t.y)):
+					continue
+				if not _tile_belongs_to_lookup(t, region_lookup):
+					continue
+				cands.append(t)
+	if cands.is_empty():
+		return Vector2i(-1, -1)
+	_sort_tiles_index_order_remnant(cands, center, world)
+	return cands[0]
 
 
 static func _center_tile_of_region_key(rk: int) -> Vector2i:
@@ -457,17 +964,6 @@ static func _select_planning_regions(
 
 
 static func _planning_region_cap_for_speed() -> int:
-	if GameManager == null:
-		return PLANNING_REGION_HARD_CAP
-	var gs: float = GameManager.game_speed
-	if gs >= 100.0:
-		return mini(24, PLANNING_REGION_HARD_CAP)
-	if gs >= 50.0:
-		return mini(32, PLANNING_REGION_HARD_CAP)
-	if gs >= 26.0:
-		return mini(48, PLANNING_REGION_HARD_CAP)
-	if gs >= 12.0:
-		return mini(64, PLANNING_REGION_HARD_CAP)
 	return PLANNING_REGION_HARD_CAP
 
 
@@ -494,12 +990,20 @@ static func _count_feature_in_regions(
 		data: WorldData, regions: PackedInt32Array, feature_id: int
 ) -> int:
 	var n: int = 0
+	var _count_abort: bool = false
 	for j in range(regions.size()):
+		if _budget_exceeded():
+			break
 		var rk2: int = int(regions[j])
 		var rx: int = rk2 & 0xFFFF
 		var ry: int = (rk2 >> 16) & 0xFFFF
 		for dy in 16:
+			if _count_abort:
+				break
 			for dx in 16:
+				if dy == 8 and dx == 0 and _budget_exceeded():
+					_count_abort = true
+					break
 				var x: int = rx * 16 + dx
 				var y: int = ry * 16 + dy
 				if not data.in_bounds(x, y):
@@ -515,19 +1019,41 @@ static func _scan_region_feature_summary(
 	var bed_n: int = 0
 	var wall_n: int = 0
 	var door_n: int = 0
+	var fire_pit_n: int = 0
+	var storage_hut_n: int = 0
+	# Phase 6: new building counts
+	var farm_n: int = 0
+	var workshop_n: int = 0
+	var granary_n: int = 0
+	var road_n: int = 0
+	var boatyard_n: int = 0
+	var library_n: int = 0
+	var market_n: int = 0
+	var barracks_n: int = 0
+	var apothecary_n: int = 0
+	var cellar_n: int = 0
 	var wx0: int = 1_000_000
 	var wx1: int = -1_000_000
 	var wy0: int = 1_000_000
 	var wy1: int = -1_000_000
 	var wall_any: bool = false
+	var _scan_abort: bool = false
 	for j in range(regions.size()):
+		if _budget_exceeded():
+			break
 		var rk2: int = int(regions[j])
 		var rx: int = rk2 & 0xFFFF
 		var ry: int = (rk2 >> 16) & 0xFFFF
 		for dy in 16:
+			if _scan_abort:
+				break
 			for dx in 16:
+				# Budget check every 64 tiles to prevent frame spikes
 				var x: int = rx * 16 + dx
 				var y: int = ry * 16 + dy
+				if ((dx == 8 and dy == 8) and _budget_exceeded()):
+					_scan_abort = true
+					break
 				if not data.in_bounds(x, y):
 					continue
 				var f: int = int(data.get_feature(x, y))
@@ -542,6 +1068,31 @@ static func _scan_region_feature_summary(
 					wy1 = maxi(wy1, y)
 				elif f == TileFeature.Type.DOOR:
 					door_n += 1
+				elif f == TileFeature.Type.FIRE_PIT:
+					fire_pit_n += 1
+				elif f == TileFeature.Type.STORAGE_HUT:
+					storage_hut_n += 1
+				# Phase 6: new building counts
+				elif f == TileFeature.Type.FARM_WHEAT or f == TileFeature.Type.FARM_CORN or f == TileFeature.Type.FARM_VEGETABLES or f == TileFeature.Type.HERB_GARDEN:
+					farm_n += 1
+				elif f == TileFeature.Type.WORKSHOP:
+					workshop_n += 1
+				elif f == TileFeature.Type.GRANARY:
+					granary_n += 1
+				elif f == TileFeature.Type.ROAD:
+					road_n += 1
+				elif f == TileFeature.Type.BOATYARD:
+					boatyard_n += 1
+				elif f == TileFeature.Type.LIBRARY:
+					library_n += 1
+				elif f == TileFeature.Type.MARKET:
+					market_n += 1
+				elif f == TileFeature.Type.BARRACKS:
+					barracks_n += 1
+				elif f == TileFeature.Type.APOTHECARY:
+					apothecary_n += 1
+				elif f == TileFeature.Type.CELLAR:
+					cellar_n += 1
 	return {
 		"bed_n": bed_n,
 		"wall_n": wall_n,
@@ -551,6 +1102,19 @@ static func _scan_region_feature_summary(
 		"wall_x1": wx1,
 		"wall_y0": wy0,
 		"wall_y1": wy1,
+		"fire_pit_n": fire_pit_n,
+		"storage_hut_n": storage_hut_n,
+		# Phase 6: new building counts
+		"farm_n": farm_n,
+		"workshop_n": workshop_n,
+		"granary_n": granary_n,
+		"road_n": road_n,
+		"boatyard_n": boatyard_n,
+		"library_n": library_n,
+		"market_n": market_n,
+		"barracks_n": barracks_n,
+		"apothecary_n": apothecary_n,
+		"cellar_n": cellar_n,
 	}
 
 
@@ -606,15 +1170,19 @@ static func _sort_tiles_index_order_remnant(
 	cands.sort_custom(func(a, b) -> bool:
 		var a2: Vector2i = a as Vector2i
 		var b2: Vector2i = b as Vector2i
+		var zone_bonus_a: int = -3 if ZoneRegistry.tile_in_zone_type(a2, ZoneRegistry.ZoneType.BUILD) else 0
+		var zone_bonus_b: int = -3 if ZoneRegistry.tile_in_zone_type(b2, ZoneRegistry.ZoneType.BUILD) else 0
 		var am: int = (
 				abs(a2.x - center.x)
 				+ abs(a2.y - center.y)
 				+ RemnantMemory.get_planner_penalty(a2, w)
+				+ zone_bonus_a
 		)
 		var bm: int = (
 				abs(b2.x - center.x)
 				+ abs(b2.y - center.y)
 				+ RemnantMemory.get_planner_penalty(b2, w)
+				+ zone_bonus_b
 		)
 		if am != bm:
 			return am < bm
@@ -631,12 +1199,16 @@ func _pick_nearest_bed_tile(
 	var region_lookup: Dictionary = _regions_lookup(regions)
 	for dy in range(-12, 13):
 		for dx in range(-12, 13):
+			if _budget_exceeded():
+				break
 			var t := Vector2i(center.x + dx, center.y + dy)
 			if not _tile_belongs_to_lookup(t, region_lookup):
 				continue
 			if not bool(main.call("settlement_planner_is_valid_bed_site", t)):
 				continue
 			cands.append(t)
+		if _budget_exceeded():
+			break
 	if cands.is_empty():
 		return Vector2i(-1, -1)
 	_sort_tiles_index_order_remnant(cands, center, _world)
@@ -709,6 +1281,8 @@ func _collect_wall_tiles_in_regions(
 static func _collect_wall_tiles_in_regions_nosort(
 		data: WorldData, regions: PackedInt32Array, max_tiles: int = -1
 ) -> Array[Vector2i]:
+	if _budget_exceeded():
+		return []
 	var out0: Array[Vector2i] = []
 	for j in range(regions.size()):
 		var rk2: int = int(regions[j])
@@ -731,6 +1305,8 @@ static func _collect_wall_tiles_in_regions_nosort(
 static func _collect_viable_door_tiles(
 		world: World, main: Node2D, _data: WorldData, center: Vector2i, regions: PackedInt32Array
 ) -> Array[Vector2i]:
+	if _budget_exceeded():
+		return []
 	var by_linear: Dictionary = {}
 	var region_lookup: Dictionary = _regions_lookup(regions)
 	for t in _collect_wall_tiles_in_regions_nosort(world.data, regions, PLANNER_WALL_SCAN_CAP):
@@ -796,6 +1372,8 @@ static func _zone_rect_3x3_anchored_at(center: Vector2i, _data: WorldData) -> Re
 static func _collect_bed_tiles_in_regions(
 		data: WorldData, regions: PackedInt32Array, max_tiles: int = -1
 ) -> Array[Vector2i]:
+	if _budget_exceeded():
+		return []
 	var outb: Array[Vector2i] = []
 	for j in range(regions.size()):
 		var rk2: int = int(regions[j])
@@ -862,6 +1440,8 @@ func _pick_expansion_wall_tile(
 		_world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array,
 		prefer_farthest: bool = false, feature_summary: Dictionary = {}
 ) -> Vector2i:
+	if _budget_exceeded():
+		return Vector2i(-1, -1)
 	var wx0: int = 1_000_000
 	var wx1: int = -1_000_000
 	var wy0: int = 1_000_000
@@ -931,7 +1511,7 @@ static func _derive_settlement_stage(
 	var path_ok: bool = _path_bed_to_center_exists(world, data, center, regions)
 	if bed_n > 0 and wall_n >= 6 and door_n >= 2 and span7 and path_ok:
 		return 2
-	if bed_n >= 2 and wall_n >= 4 and door_n >= 1:
+	if bed_n >= 2 and wall_n >= 2 and door_n >= 1:
 		return 1
 	return 0
 
@@ -939,6 +1519,8 @@ static func _derive_settlement_stage(
 static func _path_bed_to_center_exists(
 		world: World, data: WorldData, center: Vector2i, regions: PackedInt32Array
 ) -> bool:
+	if _budget_exceeded():
+		return true  # Assume path exists if budget exceeded — skip expensive check
 	var beds0: Array[Vector2i] = _collect_bed_tiles_in_regions(data, regions, PLANNER_BED_SCAN_CAP)
 	if beds0.is_empty():
 		return true
@@ -1006,6 +1588,8 @@ func _pick_door_tile_far_from_center(
 	var region_lookup: Dictionary = _regions_lookup(regions)
 	for dy2 in range(-8, 9):
 		for dx2 in range(-8, 9):
+			if _budget_exceeded():
+				break
 			var t3 := Vector2i(center.x + dx2, center.y + dy2)
 			if not _tile_belongs_to_lookup(t3, region_lookup):
 				continue
@@ -1014,6 +1598,8 @@ func _pick_door_tile_far_from_center(
 			if not bool(main.call("settlement_planner_is_valid_door_site", t3)):
 				continue
 			by_idx[t3.y * WorldData.WIDTH + t3.x] = t3
+		if _budget_exceeded():
+			break
 	if by_idx.is_empty():
 		return Vector2i(-1, -1)
 	var uniq: Array[Vector2i] = []
@@ -1027,6 +1613,8 @@ func _first_interior_bbox_wall_door(
 		_world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array,
 		cult: int, feature_summary: Dictionary = {}
 ) -> Vector2i:
+	if _budget_exceeded():
+		return Vector2i(-1, -1)
 	var wx0: int = 1_000_000
 	var wx1: int = -1_000_000
 	var wy0: int = 1_000_000
@@ -1079,3 +1667,299 @@ func _first_interior_bbox_wall_door(
 	else:
 		_sort_tiles_index_order_remnant(cin, center, _world)
 	return cin[0]
+
+
+# ==================== NEED-DRIVEN BUILD GATING ====================
+
+
+static func _build_intent_key(center_rk: int, build_type: String) -> String:
+	return "%d:%s" % [center_rk, build_type]
+
+
+## Priority chain tier: 0=Survival, 1=Shelter, 2=Storage, 3=Hearth,
+## 4=Tools, 5=Defense, 6=Comfort, 7=Identity, 8=Ambition.
+## Lower-tier needs MUST be satisfied before higher-tier builds are posted.
+const BOOTSTRAP_PRIORITY_CHAIN: Dictionary = {
+	"fire_pit": 0, "hearth": 0,
+	"forage": 0, "hunt": 0, "fish": 0,
+	"bed": 1, "shelter": 1,
+	"storage_hut": 2, "storage": 2, "stockpile": 2,
+	"farm": 3, "granary": 3,
+	"workshop": 4, "tool": 4,
+	"wall": 5, "door": 5, "protect": 5, "defend": 5,
+	"apothecary": 6, "cellar": 6, "cook": 6,
+	"marker_stone": 7, "grave": 7, "shrine": 7,
+	"library": 8, "market": 8, "barracks": 8, "ambition": 8,
+}
+
+## Minimum structures at each tier that must be present before advancing.
+## Key: tier_index -> {structure_type: min_count}
+const BOOTSTRAP_TIER_GATES: Dictionary = {
+	1: {"fire_pit": 1},                    # Need 1 hearth before shelter
+	2: {"bed": 1, "shelter": 1},           # Need 1 bed/shelter before storage
+	3: {"storage_hut": 1},                 # Need storage before farming
+	4: {"farm": 1, "fire_pit": 1},         # Need food production before tools
+	5: {"wall": 2},                         # Need 2 walls before defense
+	6: {"wall": 4, "fire_pit": 2},          # Need perimeter before comfort
+	7: {"wall": 6, "bed": 4},              # Need established settlement before identity
+	8: {"wall": 8, "bed": 6},              # Need mature settlement before ambition
+}
+
+
+## True when colony/settlement pressures justify posting this build category.
+## Also enforces the deterministic bootstrap priority chain: higher-tier builds
+## are blocked until lower-tier prerequisites are met.
+func _build_pressure_ok(settlement: Dictionary, build_type: String) -> bool:
+	if ColonySimServices == null:
+		return true
+	var center_rk: int = int(settlement.get("center_region", -1))
+	var food_p: float = ColonySimServices.get_food_pressure()
+	var housing_p: float = ColonySimServices.get_housing_pressure()
+	var warmth_p: float = ColonySimServices.get_warmth_pressure(center_rk)
+	var storage_p: float = ColonySimServices.get_storage_pressure(center_rk)
+	var cooking_p: float = ColonySimServices.get_cooking_pressure(center_rk)
+	# Priority chain gate: check if this build_type's tier is blocked by unmet lower-tier needs.
+	if BOOTSTRAP_PRIORITY_CHAIN.has(build_type):
+		var this_tier: int = BOOTSTRAP_PRIORITY_CHAIN[build_type] as int
+		if this_tier > 0:
+			var features: Dictionary = _scan_features_for_settlement(settlement)
+			if not _tier_prerequisites_met(this_tier, features):
+				return false
+	match build_type:
+		"bed", "shelter":
+			return housing_p > 0.12 or food_p <= 0.72
+		"fire_pit", "hearth":
+			return warmth_p > 0.10 or cooking_p > 0.08
+		"storage_hut", "storage":
+			return storage_p > 0.14
+		"granary":
+			return food_p > 0.28 or storage_p > 0.18
+		"farm":
+			return food_p > 0.32
+		"wall", "door", "protect", "defend":
+			return food_p <= 0.72 and housing_p <= 0.78 and warmth_p <= 0.48
+		"workshop", "market", "library", "barracks", "ambition":
+			if ColonySimServices.should_block_ambition_tier_build():
+				return false
+			return food_p <= 0.60 and housing_p <= 0.70 and warmth_p <= 0.40
+		_:
+			return true
+
+
+## Scan local features for the settlement. Returns a Dictionary suitable for
+## tier prerequisite checking.
+func _scan_features_for_settlement(settlement: Dictionary) -> Dictionary:
+	var center_tile: Vector2i = Vector2i(
+		int(settlement.get("center_tile_x", -1)),
+		int(settlement.get("center_tile_y", -1))
+	)
+	if center_tile.x < 0 or HeelKawnianManager == null:
+		return {}
+	return HeelKawnianManager._scan_local_features(center_tile, 12)
+
+
+## Check if all prerequisites for the given tier are met.
+## Scans the settlement features for required structures.
+func _tier_prerequisites_met(tier: int, features: Dictionary) -> bool:
+	if tier <= 0 or tier > 8:
+		return true
+	# Check all lower tiers for unmet needs.
+	for check_tier in range(1, tier + 1):
+		var gates: Dictionary = BOOTSTRAP_TIER_GATES.get(check_tier, {})
+		for struct_type: String in gates.keys():
+			var required_count: int = gates[struct_type] as int
+			var actual_count: int = int(features.get(struct_type, 0))
+			if actual_count < required_count:
+				return false
+	return true
+
+
+## Gate planner/auto-build posts: pressure, per-settlement cooldown, and duplicate pending jobs.
+func can_post_build_intent(
+		settlement: Dictionary, build_type: String, job_type: int, center_tile: Vector2i
+) -> bool:
+	if not _build_pressure_ok(settlement, build_type):
+		return false
+	var center_rk: int = int(settlement.get("center_region", -1))
+	if center_rk < 0 and WorldMemory != null:
+		center_rk = WorldMemory._region_key(center_tile.x, center_tile.y)
+	if ColonySimServices == null:
+		var tick_only: int = GameManager.tick_count if GameManager != null else 0
+		var key_only: String = _build_intent_key(center_rk, build_type)
+		if tick_only - int(_last_build_intent_tick.get(key_only, -1_000_000_000)) < BUILD_INTENT_COOLDOWN_TICKS:
+			return false
+		if job_type >= 0 and JobManager != null and center_tile.x >= 0:
+			if JobManager.has_pending_build_near(center_tile, job_type, 14):
+				return false
+		return true
+	var food_p: float = ColonySimServices.get_food_pressure()
+	var housing_p: float = ColonySimServices.get_housing_pressure()
+	var warmth_p: float = ColonySimServices.get_warmth_pressure(center_rk)
+	var storage_p: float = ColonySimServices.get_storage_pressure(center_rk)
+	var pressure_for_cd: float = 0.0
+	match build_type:
+		"bed", "shelter":
+			pressure_for_cd = housing_p
+		"fire_pit", "hearth":
+			pressure_for_cd = warmth_p
+		"storage_hut", "storage":
+			pressure_for_cd = storage_p
+		"farm", "granary":
+			pressure_for_cd = food_p
+		_:
+			pressure_for_cd = maxf(food_p, maxf(housing_p, warmth_p))
+	var cooldown_ticks: int = BUILD_INTENT_COOLDOWN_TICKS
+	if ColonySimServices != null:
+		cooldown_ticks = ColonySimServices.settlement_build_cooldown_ticks(build_type, pressure_for_cd)
+	var tick: int = GameManager.tick_count if GameManager != null else 0
+	var key: String = _build_intent_key(center_rk, build_type)
+	var last_tick: int = int(_last_build_intent_tick.get(key, -1_000_000_000))
+	if tick - last_tick < cooldown_ticks:
+		return false
+	if ColonySimServices != null and not ColonySimServices.can_post_settlement_build_kind(center_rk, build_type, pressure_for_cd):
+		return false
+	if job_type >= 0 and JobManager != null and center_tile.x >= 0:
+		if JobManager.has_pending_build_near(center_tile, job_type, 14):
+			return false
+	return true
+
+
+func mark_build_intent_posted(settlement: Dictionary, build_type: String) -> void:
+	var center_rk: int = int(settlement.get("center_region", -1))
+	if center_rk < 0:
+		return
+	var tick: int = GameManager.tick_count if GameManager != null else 0
+	_last_build_intent_tick[_build_intent_key(center_rk, build_type)] = tick
+	if ColonySimServices != null:
+		ColonySimServices.mark_settlement_build_kind_posted(center_rk, build_type)
+
+# ==================== Phase 5A: Woodshop / Market / Gateway ====================
+
+## Pick a tile for a woodshop — prefer forest-adjacent spots near settlement.
+func _pick_woodshop_tile(world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array) -> Vector2i:
+	var region_lookup: Dictionary = _regions_lookup(regions)
+	var best_forest_proximity: int = -1
+	var best_tile: Vector2i = Vector2i(-1, -1)
+	# Search radius 6 around center for forest-adjacent tiles
+	for dy in range(-6, 7):
+		for dx in range(-6, 7):
+			if _budget_exceeded():
+				break
+			var t: Vector2i = Vector2i(center.x + dx, center.y + dy)
+			if not _tile_belongs_to_lookup(t, region_lookup):
+				continue
+			if not data.in_bounds(t.x, t.y):
+				continue
+			if data.get_feature(t.x, t.y) != TileFeature.Type.NONE:
+				continue
+			if not Biome.is_passable(data.get_biome(t.x, t.y)):
+				continue
+			# Count tree features in surrounding 3x3 area
+			var tree_count: int = 0
+			for ndy in range(-1, 2):
+				for ndx in range(-1, 2):
+					var nt: Vector2i = Vector2i(t.x + ndx, t.y + ndy)
+					if data.in_bounds(nt.x, nt.y) and data.get_feature(nt.x, nt.y) == TileFeature.Type.TREE:
+						tree_count += 1
+			if tree_count > best_forest_proximity:
+				best_forest_proximity = tree_count
+				best_tile = t
+	if best_tile.x >= 0:
+		return best_tile
+	# Fallback: use infrastructure tile
+	return _pick_infrastructure_tile(world, main, data, center, regions)
+
+
+## Pick a tile for a market stall — prefer near gateway or trade-route tiles.
+func _pick_market_tile(world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array) -> Vector2i:
+	var region_lookup: Dictionary = _regions_lookup(regions)
+	var best_trade_proximity: int = 0
+	var best_tile: Vector2i = Vector2i(-1, -1)
+	# Check if settlement has a stored gateway tile
+	if TradeMemory != null:
+		for route in TradeMemory.trade_routes:
+			if not (route is Dictionary):
+				continue
+			var rd: Dictionary = route as Dictionary
+			var fr: int = int(rd.get("from_settlement", -1))
+			var to: int = int(rd.get("to_settlement", -1))
+			var center_rk: int = WorldMemory._region_key(center.x, center.y) if WorldMemory != null else -1
+			if fr != center_rk and to != center_rk:
+				continue
+			# Route connects to this settlement — find route tiles
+			var tiles_v: Variant = rd.get("tiles", rd.get("path", []))
+			if tiles_v is Array:
+				for tile_any in (tiles_v as Array):
+					if tile_any is Vector2i:
+						var rt: Vector2i = tile_any as Vector2i
+						# Check tiles adjacent to route tile
+						for adj in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
+							var at: Vector2i = rt + adj
+							if not _tile_belongs_to_lookup(at, region_lookup):
+								continue
+							if not data.in_bounds(at.x, at.y):
+								continue
+							if data.get_feature(at.x, at.y) != TileFeature.Type.NONE:
+								continue
+							if not Biome.is_passable(data.get_biome(at.x, at.y)):
+								continue
+							var dist: int = abs(at.x - center.x) + abs(at.y - center.y)
+							var score: int = 100 - dist  # Prefer close to route
+							if score > best_trade_proximity:
+								best_trade_proximity = score
+								best_tile = at
+	if best_tile.x >= 0:
+		return best_tile
+	# Fallback: use infrastructure tile
+	return _pick_infrastructure_tile(world, main, data, center, regions)
+
+
+## Detect trade-route gateway tiles and mark gateway zone on settlement entry.
+## Gateway = first route tile adjacent to a settlement region. Market/storage builds
+## should prefer tiles near the gateway for natural outward growth order:
+##   Gateway → Market/Storage → Hearth → Houses → Workshops
+func _detect_and_seed_gateway(world: World, main: Node2D, data: WorldData, center: Vector2i, regions: PackedInt32Array) -> void:
+	if TradeMemory == null or ZoneRegistry == null:
+		return
+	var center_rk: int = WorldMemory._region_key(center.x, center.y) if WorldMemory != null else -1
+	var region_lookup: Dictionary = _regions_lookup(regions)
+	var found_gateway: Vector2i = Vector2i(-1, -1)
+	# Scan all trade routes for tiles adjacent to this settlement's regions
+	for route in TradeMemory.trade_routes:
+		if not (route is Dictionary):
+			continue
+		var rd: Dictionary = route as Dictionary
+		var fr: int = int(rd.get("from_settlement", -1))
+		var to: int = int(rd.get("to_settlement", -1))
+		if fr != center_rk and to != center_rk:
+			continue
+		var tiles_v: Variant = rd.get("tiles", rd.get("path", []))
+		if not (tiles_v is Array):
+			continue
+		var route_tiles: Array = tiles_v as Array
+		for tile_any in route_tiles:
+			if not (tile_any is Vector2i):
+				continue
+			var rt: Vector2i = tile_any as Vector2i
+			# Check if this route tile is INSIDE a settlement region
+			if _tile_belongs_to_lookup(rt, region_lookup):
+				# This is the entry tile — the gateway
+				found_gateway = rt
+				break
+		if found_gateway.x >= 0:
+			break
+	if found_gateway.x < 0:
+		return
+	# Register a MARKET_ZONE around the gateway (3x3 area)
+	var zone_rect: Rect2i = Rect2i(found_gateway.x - 1, found_gateway.y - 1, 3, 3)
+	ZoneRegistry.register(ZoneRegistry.ZoneType.BUILD, zone_rect)
+	if WorldMemory != null:
+		WorldMemory.record_event({
+			"type": "gateway_seeded",
+			"settlement_center": center_rk,
+			"gateway_tile_x": found_gateway.x,
+			"gateway_tile_y": found_gateway.y,
+			"tick": GameManager.tick_count,
+		})
+		if OS.is_debug_build():
+			print("[SettlementPlanner] Gateway seeded at (%d,%d) for settlement %d" % [found_gateway.x, found_gateway.y, center_rk])

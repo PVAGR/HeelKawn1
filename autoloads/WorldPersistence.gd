@@ -21,6 +21,12 @@ var road_traces: Dictionary = {}
 ## Ruins: tile_position -> ruin data
 var ruins: Dictionary = {}
 
+## Placed items: tile_key -> PlaceableItem dict
+var placed_items: Dictionary = {}
+
+
+var ironman_mode: bool = false
+var _save_slot: String = ""
 
 func clear() -> void:
 	persistent_regions.clear()
@@ -28,6 +34,41 @@ func clear() -> void:
 	family_memory.clear()
 	road_traces.clear()
 	ruins.clear()
+
+func set_ironman(enabled: bool, slot: String = "ironman") -> void:
+	ironman_mode = enabled
+	_save_slot = slot
+
+func is_ironman() -> bool:
+	return ironman_mode
+
+func auto_save() -> void:
+	if not ironman_mode:
+		return
+	if _save_slot.is_empty():
+		_save_slot = "ironman"
+	var save_data: Dictionary = to_save_dict()
+	var file_path: String = "user://%s.save" % _save_slot
+	var file: FileAccess = FileAccess.open(file_path, FileAccess.WRITE)
+	if file != null:
+		file.store_var(save_data)
+		file.close()
+
+func load_ironman() -> Dictionary:
+	if not ironman_mode:
+		return {}
+	if _save_slot.is_empty():
+		_save_slot = "ironman"
+	var file_path: String = "user://%s.save" % _save_slot
+	if not FileAccess.file_exists(file_path):
+		return {}
+	var file: FileAccess = FileAccess.open(file_path, FileAccess.READ)
+	if file == null:
+		return {}
+	var data: Dictionary = file.get_var()
+	file.close()
+	from_save_dict(data)
+	return data
 
 
 func to_save_dict() -> Dictionary:
@@ -37,6 +78,7 @@ func to_save_dict() -> Dictionary:
 		"family_memory": family_memory.duplicate(true),
 		"road_traces": road_traces.duplicate(true),
 		"ruins": ruins.duplicate(true),
+		"placed_items": placed_items.duplicate(true),
 	}
 
 
@@ -74,9 +116,17 @@ func from_save_dict(d: Dictionary) -> void:
 	if raw_roads is Dictionary:
 		road_traces = raw_roads.duplicate(true)
 	
-	var raw_ruins: Variant = d.get("ruins", {})
-	if raw_ruins is Dictionary:
-		ruins = raw_ruins.duplicate(true)
+		var raw_ruins: Variant = d.get("ruins", {})
+		if raw_ruins is Dictionary:
+			ruins = raw_ruins.duplicate(true)
+		
+		# Load placed items
+		var raw_placed: Variant = d.get("placed_items", {})
+		if raw_placed is Dictionary:
+			for tile_key in raw_placed.keys():
+				var item_dict: Dictionary = raw_placed[tile_key]
+				var item: PlaceableItem = PlaceableItem.from_dict(item_dict)
+				placed_items[tile_key] = item
 
 
 func _default_entry() -> Dictionary:
@@ -104,6 +154,17 @@ func get_region_scar_level(region_key: int) -> int:
 		if v is Dictionary:
 			return int((v as Dictionary).get("scar_level", 0))
 	return 0
+
+
+## PERFORMANCE: Return only regions with scar_level > 0.
+## Used by PathFinder to skip the 65,536-tile full scan.
+func get_regions_with_scar() -> Dictionary:
+	var result: Dictionary = {}
+	for rk in persistent_regions:
+		var v: Variant = persistent_regions[rk]
+		if v is Dictionary and int((v as Dictionary).get("scar_level", 0)) > 0:
+			result[int(rk)] = true
+	return result
 
 
 func recompute() -> void:

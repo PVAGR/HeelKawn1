@@ -782,17 +782,10 @@ func _apply_death(pawn: Node, cause: String) -> void:
 	if "is_dead" in data and bool(data.get("is_dead")):
 		return  # HeelKawnian already marked dead - skip duplicate death processing
 
-	# Record death event
-	if _world_memory != null:
-		_world_memory.record_event({
-			"type": "pawn_death",
-			"pawn_id": int(data.id),
-			"pawn_name": data.get("display_name") if data.get("display_name") != null else "Unknown",
-			"cause": cause,
-			"tick": GameManager.tick_count,
-			"x": int(data.tile_pos.x) if data.tile_pos != null else 0,
-			"y": int(data.tile_pos.y) if data.tile_pos != null else 0,
-		})
+	# Single source of truth for the WorldMemory pawn_death event is
+	# HeelKawnian._die → WorldMemory.record_pawn_death (which throttles per
+	# pawn_id). This path used to log a second raw event here, doubling every
+	# death record in the chronicle.
 
 	# Kill pawn
 	if pawn.has_method("_die"):

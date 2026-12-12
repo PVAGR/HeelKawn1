@@ -12033,6 +12033,10 @@ func die(_p_cause: String) -> void:
 
 
 func _die(_p_cause: String = "") -> void:
+	# Re-entry guard: _die may be reached from several call sites in the same
+	# tick (e.g. starvation and old-age checks). Only the first call counts.
+	if data != null and "is_dead" in data and bool(data.get("is_dead")):
+		return
 	# CRITICAL: Mark pawn as dead FIRST to prevent re-entry and duplicate death processing
 	if data != null:
 		data.is_dead = true

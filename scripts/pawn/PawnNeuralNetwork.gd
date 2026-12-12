@@ -24,6 +24,13 @@ func _init(personality: Dictionary = {}) -> void:
 	_obfuscation_key = WorldRNG.rangei(1000000, 9999999)
 	_initialize_network_structure(personality)
 	_initialize_connections()
+	# Warm the forward matrices NOW instead of lazily on the first forward
+	# pass: the lazy build (~6000 connection lookups + String concats per
+	# layer) otherwise lands inside a pawn's first job decision, where it
+	# surfaced as 30-56ms claim stalls. Same math, same order — spawn-time
+	# cost instead of decision-time cost.
+	for li in range(1, layers.size()):
+		_get_forward_matrix(li)
 
 
 ## Initialize network structure based on personality
@@ -511,6 +518,10 @@ func from_dict(data: Dictionary) -> void:
 	learning_rate = data.get("learning_rate", 0.01)
 	_obfuscation_key = data.get("obfuscation_key", WorldRNG.rangei(1000000, 9999999))
 	_goap_from_dict(data.get("goap_v1", {}))
+	# Warm forward matrices so the first post-load decision doesn't pay the
+	# lazy build (see _init).
+	for li in range(1, layers.size()):
+		_get_forward_matrix(li)
 
 
 ## Deserialize connections

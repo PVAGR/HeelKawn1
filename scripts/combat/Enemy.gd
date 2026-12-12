@@ -16,7 +16,7 @@ const SPECIES_DATA: Dictionary = {
 	Type.RAIDER: {
 		"name": "Raider",
 		"color": Color("#8b0000"),  # dark red
-		"speed": 45.0,
+		"speed": 280.0,  # px/s at 1x; pawns walk 240px/s (24 tiles/s) — enemies must outrun them
 		"size": 5.0,
 		"health": 30.0,
 		"melee_damage": 8.0,  # per hit
@@ -26,7 +26,7 @@ const SPECIES_DATA: Dictionary = {
 	Type.BRIGAND: {
 		"name": "Brigand",
 		"color": Color("#b22222"),  # firebrick
-		"speed": 50.0,
+		"speed": 320.0,
 		"size": 5.5,
 		"health": 40.0,
 		"melee_damage": 10.0,
@@ -36,7 +36,7 @@ const SPECIES_DATA: Dictionary = {
 	Type.WARLORD: {
 		"name": "Warlord",
 		"color": Color("#8b0000"),  # dark red
-		"speed": 55.0,
+		"speed": 360.0,
 		"size": 6.5,
 		"health": 60.0,
 		"melee_damage": 15.0,
@@ -108,32 +108,50 @@ func bind(p_enemy_type: Type, p_tile: Vector2i, p_world: World) -> void:
 func _physics_process(delta: float) -> void:
 	if _dead or _incapacitated or _world == null:
 		return
-	
-	# Throttle physics updates to every 2 frames to reduce lag
-	if Engine.get_process_frames() % 2 != 0:
-		return
-	
+
 	_anim_t += delta * 5.5
 	
 	# Move along current path or toward target pawn
 	var target_world: Vector2
+	var chasing_pawn: bool = false
 	if _target_pawn != null and is_instance_valid(_target_pawn):
 		target_world = _target_pawn.position
+		chasing_pawn = true
 	elif not _current_path.is_empty() and _path_index < _current_path.size():
 		target_world = _world.tile_to_world(_current_path[_path_index])
 	else:
 		return
-	
-	var direction: Vector2 = (target_world - position).normalized()
+
 	var spec = SPECIES_DATA[enemy_type]
-	position += direction * spec.speed * delta
-	
-	# Check if reached tile
-	if position.distance_to(target_world) < spec.size * 2:
-		tile_pos = _world.world_to_tile(target_world)
+	# Enemies move in real time but all game logic (raid timers, AI, combat
+	# cooldowns) runs on game ticks. Scale movement by the game speed so a
+	# raid can actually cross the map within its tick budget at high speeds.
+	# Pawns move 24 tiles (240px) per game tick, so enemy spec speeds (~280px/s
+	# = 280px per 1s tick) keep raids able to run down fleeing pawns.
+	var speed_scale: float = clampf(GameManager.game_speed if GameManager != null else 1.0, 1.0, 200.0)
+	var step: float = spec.speed * delta * speed_scale
+	# Sweep through waypoints: a large step must carry over to the next tile
+	# instead of overshooting and oscillating around it forever.
+	while step > 0.0:
+		var to_target: Vector2 = target_world - position
+		var d: float = to_target.length()
+		if step < d:
+			position += to_target.normalized() * step
+			break
+		# Reached this waypoint; snap and continue with leftover step.
 		position = target_world
+		tile_pos = _world.world_to_tile(target_world)
+		step -= d
+		if chasing_pawn:
+			break
 		if not _current_path.is_empty() and _path_index < _current_path.size():
 			_path_index += 1
+			if _path_index < _current_path.size():
+				target_world = _world.tile_to_world(_current_path[_path_index])
+			else:
+				break
+		else:
+			break
 
 
 func _on_game_tick(tick: int) -> void:
@@ -157,7 +175,7 @@ func _on_game_tick(tick: int) -> void:
 	if _target_pawn != null and is_instance_valid(_target_pawn):
 		var dist_to_target: float = position.distance_to(_target_pawn.position)
 		var spec = SPECIES_DATA[enemy_type]
-		
+
 		if dist_to_target < spec.size * 3 + 8:  # Melee range
 			_attack_pawn(_target_pawn)
 		else:
@@ -172,10 +190,13 @@ func _on_game_tick(tick: int) -> void:
 			and _world.data.in_bounds(raid_destination_tile.x, raid_destination_tile.y)
 		if dest_valid:
 			var dest_world: Vector2 = _world.tile_to_world(raid_destination_tile)
-			if position.distance_to(dest_world) > SPECIES_DATA[enemy_type].vision_range * 1.5:
+			if position.distance_to(dest_world) > _world.TILE_PIXELS * 2.0:
 				_maybe_repath_to_target(raid_destination_tile, tick)
 			else:
-				# Close enough for vision to take over; drop the destination.
+				# Arrived at the raid target area; vision-based targeting
+				# (80-120px = 8-12 tiles) now takes over. Do not drop early:
+				# the old vision*1.5 threshold (120px) fired ~12 tiles away,
+				# after which enemies wandered blind and raids timed out.
 				raid_destination_tile = Vector2i(-999999, -999999)
 		if _current_path.is_empty() and WorldRNG.chance_for(_enemy_stream("idle_wander"), 0.05, _enemy_salt(3)):
 			_wander()

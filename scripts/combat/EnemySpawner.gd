@@ -152,11 +152,26 @@ func _spawn_forces_internal(
 		if chosen.is_empty() and not formal.is_empty() and formal[0] is Dictionary:
 			chosen = formal[0]
 		if not chosen.is_empty():
-			var cr: Variant = chosen.get("center_tile", chosen.get("center", null))
-			if cr is Vector2i:
-				raid_center = cr
-			elif cr != null:
-				raid_center = Vector2i(int((cr as Vector2).x), int((cr as Vector2).y))
+			# Settlements carry a center_region key (16x16-tile region index),
+			# not a tile. Decode it to the region's center tile.
+			var rk: int = int(chosen.get("center_region", -1))
+			if rk >= 0:
+				raid_center = Vector2i((rk & 0xFFFF) * 16 + 8, ((rk >> 16) & 0xFFFF) * 16 + 8)
+	# No formal settlement yet: aim at the living pawn cluster instead so
+	# early raids still march toward people rather than wandering blind.
+	if raid_center.x < 0 and world != null:
+		var pawns: Array = world.get_tree().get_nodes_in_group("pawns")
+		var best_pawn: Node = null
+		var best_id: int = 2147483647
+		for p in pawns:
+			if p == null or not is_instance_valid(p) or p.data == null or bool(p.data.is_dead):
+				continue
+			var pid: int = int(p.data.id)
+			if pid < best_id:
+				best_id = pid
+				best_pawn = p
+		if best_pawn != null:
+			raid_center = best_pawn.data.tile_pos
 
 	# When raiding a known settlement, pick the edge tile closest to it so the
 	# march-in is short and readable (deterministic: pure distance comparison).

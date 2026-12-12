@@ -6,6 +6,7 @@ extends SceneTree
 
 var _target_tick: int = 20000
 var _done: bool = false
+var _pending_finish: int = 0
 var _last_progress: int = -500
 
 
@@ -40,8 +41,15 @@ func _process(_delta: float) -> bool:
 		return false
 	var tick: int = int(gm.get("tick_count"))
 	if tick >= _target_tick:
-		_finish(tick)
-		return true
+		# Defer the report so the target tick's own game_tick cascade finishes
+		# before we snapshot: 104 listeners are dispatched across frames by
+		# TickManager's resumable scheduler, and at 200x a deep pending-tick
+		# backlog means late slots (e.g. the tick-3000 marriage pass) fire
+		# seconds after tick_count shows the target. 120 frames ~= 2s.
+		_pending_finish += 1
+		if _pending_finish >= 120:
+			_finish(tick)
+			return true
 	# Progress heartbeat so partial (timeout-killed) runs still report funnel trend.
 	if tick - _last_progress >= 500:
 		_last_progress = tick
@@ -64,4 +72,32 @@ func _finish(tick: int) -> void:
 	var counts: Dictionary = wm.call("get_event_type_counts") if wm != null and wm.has_method("get_event_type_counts") else {}
 	print("[EMERGE] teaching_success=%s emergence_chain_complete=%s famine_warning=%s" % [
 		str(counts.get("teaching_success", 0)), str(counts.get("emergence_chain_complete", 0)), str(counts.get("famine_warning", 0))])
+	# Family funnel: organic marriages/pregnancies under the per-pass cap.
+	var dfs: Node = root.get_node_or_null("DynastyFamilySystem")
+	if dfs != null:
+		print("[EMERGE] family marriages=%s pregnancies=%s" % [str(dfs.get("marriages").size() if dfs.get("marriages") is Dictionary else "?"), str(dfs.get("pregnancies").size() if dfs.get("pregnancies") is Dictionary else "?")])
+		if dfs.has_method("_find_eligible_partners"):
+			var elig: Array = dfs._find_eligible_partners(tick)
+			var ages: Array = []
+			for e in elig:
+				ages.append(int(e.get("age", -1)))
+			print("[EMERGE] eligible=%d ages=%s" % [elig.size(), str(ages)])
+	# Age distribution of the living (canonical accumulating age).
+	var pa: Node = root.get_node_or_null("PawnAccess")
+	if pa != null and pa.has_method("find_alive_pawns"):
+		var ys: Array = []
+		for p in pa.find_alive_pawns():
+			if p != null and is_instance_valid(p) and p.data != null:
+				ys.append(int(p.data.age_years))
+		ys.sort()
+		print("[EMERGE] age_years min=%s max=%s n=%d" % [str(ys[0]) if ys.size() > 0 else "?", str(ys[ys.size() - 1]) if ys.size() > 0 else "?", ys.size()])
+	# DIAG: is Dynasty actually connected to game_tick?
+	var gmn: Node = root.get_node_or_null("GameManager")
+	if gmn != null and gmn.has_signal("game_tick") and dfs != null:
+		var conns: Array = gmn.game_tick.get_connections()
+		var n: int = 0
+		for c in conns:
+			if c.callable.get_object() == dfs:
+				n += 1
+		print("[EMERGE] dynasty_game_tick_conns=%d total_conns=%d" % [n, conns.size()])
 	quit(0)

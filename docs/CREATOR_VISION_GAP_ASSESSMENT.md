@@ -173,6 +173,17 @@ The core acceptance test (adapted from the transcript A8 checklist + observation
   12/12 (request → accept → pickup → delivery feeds hunger 5→42, obligation closed,
   event recorded); A8 core still 9/9; zero script errors.
 - 🔶 Remaining Stage 3 breadth: in-UI playtest of the incarnation picker at 1x.
+- ✅ Organic marriage verified in real play (2026-12-12): a spawn bug seeded
+  `data.age` (18–55) but never `data.age_years` (the canonical accumulating
+  age, starts at 0), so every pawn read as a toddler to marriage/life-stage
+  systems until tick 31500 — the tick-3000 marriage pass found zero adults.
+  PawnSpawner now seeds `age_years` from the spawn age at all three sites;
+  death notifications no longer divide age by 360. Verified by 3000-tick
+  organic soak: 24 eligible adults, first pass at tick 3000 arranged exactly
+  2 weddings (per-pass cap), 0 script errors. Soak tool now reports the
+  family funnel (marriages/pregnancies/eligibility/ages) and defers its
+  final snapshot ~2s because the 104-listener game_tick cascade dispatches
+  across frames at 200x (late slots fire after tick_count shows the target).
 The transcript's stated next milestone: *"witnessing an actual HeelKawnian remain in the
 world, pursue their own activities and subsequently return to the control of their original
 player without losing their accumulated existence."*

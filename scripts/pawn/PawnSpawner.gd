@@ -391,6 +391,7 @@ func spawn_starters(world: World, required_component_id: int = -1) -> void:
 		else:
 			data.display_name = _pick_name(used_tiles, pawn_rng)
 		data.age = pawn_rng.randi_range(18, 55)
+		data.age_years = float(data.age)
 		data.gender = pawn_rng.randi_range(0, 1)
 		data.tile_pos = best_tile
 		data.color = PAWN_COLORS[placed % PAWN_COLORS.size()]
@@ -491,6 +492,7 @@ func spawn_generational_pawn(
 	else:
 		data.display_name = _pick_name_deterministic(naming_convention)
 	data.age = 20 + (int(tick_seed) % 5)
+	data.age_years = float(data.age)
 	data.gender = HeelKawnianData.Gender.MALE if (int(tick_seed) + pawns.size()) % 2 == 0 else HeelKawnianData.Gender.FEMALE
 	data.tile_pos = tile
 	data.color = PAWN_COLORS[pawns.size() % PAWN_COLORS.size()]
@@ -746,6 +748,7 @@ func spawn_pawn() -> void:
 		var data := HeelKawnianData.new()
 		data.display_name = _pick_name(used_tiles, rng)
 		data.age = rng.randi_range(18, 55)
+		data.age_years = float(data.age)
 		data.gender = rng.randi_range(0, 1)
 		data.tile_pos = tile
 		data.color = PAWN_COLORS[pawns.size() % PAWN_COLORS.size()]

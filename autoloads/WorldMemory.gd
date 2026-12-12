@@ -998,7 +998,9 @@ func record_pawn_death(
 	if event_overlay != null and event_overlay.has_method("notify_death"):
 		var age_years: float = 0.0
 		if pawn_data != null:
-			age_years = pawn_data.age / 360.0
+			# data.age is int years, kept synced to age_years (1 year = 1500
+			# ticks); the old /360.0 division displayed a 40-year-old as ~0.1.
+			age_years = float(pawn_data.age)
 		event_overlay.call("notify_death", pawn_name, age_years, cause, pawn_id)
 
 	# TEXT-RICH: Generate and show full pawn biography (ONLY ON FIRST DEATH, DEBUG ONLY)

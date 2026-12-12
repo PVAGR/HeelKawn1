@@ -479,6 +479,14 @@ var _is_dragging: bool = false
 ## First and current tile of the in-progress drag. (-1,-1) when not dragging.
 var _drag_start: Vector2i = Vector2i(-1, -1)
 var _drag_current: Vector2i = Vector2i(-1, -1)
+## Spectator left-drag camera pan (separate from build-designation drag).
+var _watch_pan_candidate: bool = false
+var _watch_pan_active: bool = false
+var _watch_pan_start_screen: Vector2 = Vector2.ZERO
+var _watch_pan_start_camera: Vector2 = Vector2.ZERO
+const WATCH_PAN_DRAG_THRESHOLD_PX: float = 5.0
+## Watch/spectator camera keyboard pan speed in world pixels/sec at 1.0 zoom.
+const WATCH_CAMERA_PAN_SPEED: float = 440.0
 
 ## Zones have their own size caps; build-mode stamps use a tile count cap to
 ## keep a stray wide drag from dumping 10k jobs into the queue.
@@ -1507,6 +1515,7 @@ func _emit_pawn_divergence_summary_if_needed(tick: int, force_exit: bool = false
 func _process(delta: float) -> void:
 	if _is_simulation_worker_mode():
 		return
+	_update_watch_camera_keyboard_pan(delta)
 	_meaning_ambient_mood = lerpf(
 		_meaning_ambient_mood, _get_meaning_ambient_mood_target(), minf(1.0, delta * MEANING_AMBIENT_SMOOTH)
 	)
@@ -1542,6 +1551,53 @@ func _process(delta: float) -> void:
 		_trace_redraw_timer = 0.0
 		if has_node("WorldTrace"):
 			$WorldTrace.queue_redraw()
+
+
+func _watch_pan_axis(negative_key: Key, positive_key: Key) -> float:
+	var axis: float = 0.0
+	if Input.is_key_pressed(negative_key):
+		axis -= 1.0
+	if Input.is_key_pressed(positive_key):
+		axis += 1.0
+	return axis
+
+
+func _watch_pan_vector() -> Vector2:
+	# Prefer InputMap actions so users can rebind; fall back to physical WASD for
+	# sessions that only have arrow defaults in ui_* actions.
+	var axis: Vector2 = Input.get_vector("ui_left", "ui_right", "ui_up", "ui_down")
+	var wasd_x: float = _watch_pan_axis(Key.KEY_A, Key.KEY_D)
+	var wasd_y: float = _watch_pan_axis(Key.KEY_W, Key.KEY_S)
+	if absf(wasd_x) > absf(axis.x):
+		axis.x = wasd_x
+	if absf(wasd_y) > absf(axis.y):
+		axis.y = wasd_y
+	return axis
+
+
+func _is_text_input_focused() -> bool:
+	var focused: Control = get_viewport().gui_get_focus_owner()
+	if focused == null:
+		return false
+	return focused is LineEdit or focused is TextEdit or focused is CodeEdit
+
+
+func _update_watch_camera_keyboard_pan(delta: float) -> void:
+	if _camera == null or _player_mode != PlayerMode.SPECTATOR:
+		return
+	if _is_text_input_focused():
+		return
+	if _creator_debug_menu != null and _creator_debug_menu.visible:
+		return
+	if _incarnation_picker != null and is_instance_valid(_incarnation_picker) and _incarnation_picker.visible:
+		return
+	var axis: Vector2 = _watch_pan_vector()
+	if axis == Vector2.ZERO:
+		return
+	_camera_follow_selected = false
+	var zoom_factor: float = maxf(0.35, _camera.zoom.x)
+	var step: Vector2 = axis.normalized() * WATCH_CAMERA_PAN_SPEED * delta * zoom_factor
+	_camera.global_position += step
 
 
 func _ensure_avatar_panel() -> void:
@@ -2947,7 +3003,8 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		Key.KEY_I:
 			_print_stockpile()
 		Key.KEY_D:
-			_toggle_draft_mode()
+			if event.shift_pressed:
+				_toggle_draft_mode()
 		Key.KEY_F5:
 			_colony_save()
 		Key.KEY_F8:
@@ -3001,6 +3058,10 @@ func _unhandled_key_input(event: InputEvent) -> void:
 			# off the next layer.
 			if _hud != null:
 				_hud.hide_tile_history()
+			if _watch_pan_active or _watch_pan_candidate:
+				_watch_pan_active = false
+				_watch_pan_candidate = false
+				return
 			if _is_dragging:
 				_cancel_drag()
 			elif _designation_mode != DesignationMode.NONE:
@@ -3019,6 +3080,18 @@ func _unhandled_input(event: InputEvent) -> void:
 			_handle_key_input(key)
 	if event is InputEventMouseMotion:
 		_update_hover_tile(event.position)
+		if _watch_pan_active and _camera != null:
+			# Drag camera opposite to cursor motion (grab-and-move feel).
+			_camera.global_position = _watch_pan_start_camera - ((event.position - _watch_pan_start_screen) / _camera.zoom.x)
+			get_viewport().set_input_as_handled()
+			return
+		if _watch_pan_candidate and _camera != null and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+			if event.position.distance_to(_watch_pan_start_screen) >= WATCH_PAN_DRAG_THRESHOLD_PX:
+				_watch_pan_active = true
+				_camera_follow_selected = false
+				_camera.global_position = _watch_pan_start_camera - ((event.position - _watch_pan_start_screen) / _camera.zoom.x)
+				get_viewport().set_input_as_handled()
+				return
 		# Safety net: if the toolbar / HUD swallowed the mouse-release (e.g.
 		# the player ended a drag over a UI button), we never got
 		# _on_left_release. Detect it here by polling the raw button state
@@ -3414,14 +3487,30 @@ func _on_left_press() -> void:
 		_queue_designation_redraw()
 		get_viewport().set_input_as_handled()
 	else:
-		_handle_select_click_at(get_global_mouse_position())
-		get_viewport().set_input_as_handled()
+		if _player_mode == PlayerMode.SPECTATOR and _camera != null:
+			_watch_pan_candidate = true
+			_watch_pan_active = false
+			_watch_pan_start_screen = get_viewport().get_mouse_position()
+			_watch_pan_start_camera = _camera.global_position
+		else:
+			_handle_select_click_at(get_global_mouse_position())
+			get_viewport().set_input_as_handled()
 
 
 ## Left-click release handler. If a drag was in progress, commit it.
 ## A same-tile press+release commits a single-tile rect, so the old click-
 ## to-place behavior is preserved.
 func _on_left_release() -> void:
+	if _watch_pan_active:
+		_watch_pan_active = false
+		_watch_pan_candidate = false
+		get_viewport().set_input_as_handled()
+		return
+	if _watch_pan_candidate:
+		_watch_pan_candidate = false
+		_handle_select_click_at(get_global_mouse_position())
+		get_viewport().set_input_as_handled()
+		return
 	if _is_dragging:
 		_commit_drag()
 		get_viewport().set_input_as_handled()
@@ -3431,6 +3520,11 @@ func _on_left_release() -> void:
 ## two keys feel consistent: drag > build mode > draft move (if pawn selected)
 ## > deselect (only if there was a selection / stale ref).
 func _on_right_press() -> void:
+	if _watch_pan_active or _watch_pan_candidate:
+		_watch_pan_active = false
+		_watch_pan_candidate = false
+		get_viewport().set_input_as_handled()
+		return
 	if _is_dragging:
 		_cancel_drag()
 		get_viewport().set_input_as_handled()
@@ -6682,7 +6776,7 @@ func _toggle_draft_mode() -> void:
 	_draft_mode_active = not _draft_mode_active
 	if OS.is_debug_build():
 		if _draft_mode_active:
-			print("[Draft] DRAFT MODE ENABLED - Click pawns to select for combat (D to toggle)")
+			print("[Draft] DRAFT MODE ENABLED - Click pawns to select for combat (Shift+D to toggle)")
 		else:
 			print("[Draft] Draft mode disabled")
 		# Release all drafted pawns from draft mode

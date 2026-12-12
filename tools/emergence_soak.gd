@@ -6,6 +6,7 @@ extends SceneTree
 
 var _target_tick: int = 20000
 var _done: bool = false
+var _last_progress: int = -500
 
 
 func _initialize() -> void:
@@ -41,6 +42,14 @@ func _process(_delta: float) -> bool:
 	if tick >= _target_tick:
 		_finish(tick)
 		return true
+	# Progress heartbeat so partial (timeout-killed) runs still report funnel trend.
+	if tick - _last_progress >= 500:
+		_last_progress = tick
+		var det0: Node = root.get_node_or_null("EmergenceDetector")
+		var s0: Dictionary = {}
+		if det0 != null and det0.has_method("get_emergence_stats"):
+			s0 = det0.call("get_emergence_stats")
+		print("[EMERGE] t=%d opened=%s acted=%s shared=%s" % [tick, str(s0.get("opened_total", "?")), str(s0.get("acted_total", "?")), str(s0.get("shared_total", "?"))])
 	return false
 
 

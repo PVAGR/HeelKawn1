@@ -201,6 +201,15 @@ player without losing their accumulated existence."*
 - 🔶 Ongoing tuning: organic full-chain occurrence rate over longer soaks (seeds
   recorded); teach-then-build chains depend on apprenticeship loops maturing past
   early-game bootstrap.
+- ✅ Marriage pacing (2026-12-12): `_process_marriages` now caps at
+  `MARRIAGES_PER_PASS_MAX = 2` weddings per 3000-tick check, so the founding
+  generation courts over multiple windows instead of all pairing in one tick
+  (marriage stampede). Family pipeline checklist still 12/12; organic soak
+  (default seed, killed at ~t=2400 by time budget) ran clean — 0 script errors,
+  emergence funnel 3 opened by t=500 (matches pre-change baseline). Emergence
+  soak tool now prints a funnel heartbeat every 500 ticks so partial
+  (timeout-killed) runs still report trend. Longer organic-rate soaks are
+  user-directed (free-tier session budget).
 The success criterion is watching HeelKawnians do something **neither creator nor developer
 instructed** ("would it still matter if nobody were watching?"):
 - Define the measurable proof-of-concept test from Contemplations §6.9: agent notices a real

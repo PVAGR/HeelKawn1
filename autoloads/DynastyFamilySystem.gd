@@ -42,6 +42,9 @@ const MARRIAGE_MAX_FIRST_AGE: int = 50
 ## Pregnancy duration in ticks: 0.75 sim years (1500 ticks per sim year).
 const PREGNANCY_DURATION: int = 1125
 
+# Soft pacing cap: at most this many weddings per _process_marriages pass.
+const MARRIAGES_PER_PASS_MAX: int = 2
+
 ## Base chance of conception per birth check
 const CONCEPTION_BASE_CHANCE: float = 0.15
 
@@ -164,7 +167,11 @@ func _on_game_tick(tick: int) -> void:
 # ============================================================
 
 func _process_marriages(tick: int) -> void:
-	"""Find eligible pawns and arrange marriages."""
+	"""Find eligible pawns and arrange marriages.
+
+	Capped per pass so the founding generation courts over multiple
+	checks instead of all pairing in a single tick (marriage stampede).
+	"""
 	if PawnAccess == null:
 		return
 	var eligible: Array[Dictionary] = _find_eligible_partners(tick)
@@ -172,7 +179,10 @@ func _process_marriages(tick: int) -> void:
 		return
 	# Try to match partners
 	var matched: Dictionary = {}
+	var arranged: int = 0
 	for i in range(eligible.size()):
+		if arranged >= MARRIAGES_PER_PASS_MAX:
+			break
 		if matched.has(i):
 			continue
 		var pa: Dictionary = eligible[i]
@@ -184,6 +194,7 @@ func _process_marriages(tick: int) -> void:
 				_arrange_marriage(pa, pb, tick)
 				matched[i] = true
 				matched[j] = true
+				arranged += 1
 				break
 
 

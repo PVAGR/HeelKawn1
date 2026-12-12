@@ -54,6 +54,8 @@ var _eviction_occurred: bool = false
 var _first_event_tick_by_type: Dictionary = {}
 ## event_type -> total retained events (O(1) counters for large timelines).
 var _event_type_counts: Dictionary = {}
+var _emergence_detector_ref: Node = null
+var _emergence_detector_miss: bool = false
 ## region_key -> latest pawn-death tick (hot-path settlement/rebirth query index).
 var _pawn_death_last_tick_by_region: Dictionary = {}
 ## Per-pawn death throttle: pawn_id -> last death record tick. Prevents
@@ -479,6 +481,21 @@ func record_event(e: Dictionary) -> void:
 		var event_type: String = str(payload.get("type", "unknown"))
 		EventBus.emit(event_type, payload)
 
+	# Stage 4: optional emergence hook (§6.9 chain detector). Loose lookup so
+	# the kernel never depends on the detector being present. Reference cached
+	# after first resolve; retry until boot settles (autoload order means the
+	# detector may not exist when the first events are recorded).
+	if _emergence_detector_ref == null:
+		var boot_settled: bool = GameManager != null and GameManager.tick_count > 200
+		if not _emergence_detector_miss or not boot_settled:
+			_emergence_detector_ref = get_node_or_null("/root/EmergenceDetector")
+			_emergence_detector_miss = _emergence_detector_ref == null
+	if _emergence_detector_ref != null:
+		# Guard against feedback loops: the detector's own completion events
+		# are not themselves chain material.
+		if str(payload.get("type", "")) != "emergence_chain_complete":
+			_emergence_detector_ref.observe(payload)
+
 
 ## PHASE 4: Skill-gated event significance filter
 ## Events are only recorded if they represent meaningful thresholds
@@ -513,8 +530,8 @@ func _event_passes_significance_threshold(e: Dictionary) -> bool:
 	var core_events: Array = ["pawn_death", "birth", "pawn_birth", "settlement_founded",
 							  "settlement_destroyed", "settlement_revived", "settlement_abandoned",
 							  "knowledge_inscribed", "knowledge_read", "teaching_event", "skill_taught",
-							  "generational_birth", "ai_chronicle_written", "ai_layer_decision",
-							  "heelkawnian_development", "chronicle_summary"]
+							  "teaching_success", "generational_birth", "ai_chronicle_written", "ai_layer_decision",
+							  "heelkawnian_development", "chronicle_summary", "emergence_chain_complete"]
 	if core_events.has(typ):
 		return true
 
@@ -555,7 +572,7 @@ func _event_passes_significance_threshold(e: Dictionary) -> bool:
 		return true
 
 	# Craft events: always record (visible material culture)
-	if typ in ["tool_crafted", "tool_break", "food_cooked", "book_bound", "ink_made",
+	if typ in ["tool_crafted", "tool_break", "gear_break", "food_cooked", "book_bound", "ink_made",
 			   "paper_made", "leather_tanned", "pen_crafted"]:
 		return true
 

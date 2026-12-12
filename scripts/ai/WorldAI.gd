@@ -420,6 +420,7 @@ func _create_cultural_neurons() -> Dictionary:
 		"cultural_exchange": {"value": 0.0, "activation": 0.0, "connections": []},
 		"knowledge_distribution": {"value": 0.0, "activation": 0.0, "connections": []},
 		"knowledge_scarcity": {"value": 0.0, "activation": 0.0, "connections": []},
+		"knowledge_retention": {"value": 0.5, "activation": 0.0, "connections": []},
 		"teaching_activity": {"value": 0.0, "activation": 0.0, "connections": []}
 	}
 

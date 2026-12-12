@@ -476,6 +476,15 @@ func _event_text(typ: String, e: Dictionary) -> String:
 				return "emergent pattern: %s" % pattern
 			return "emergent pattern detected"
 
+		"emergence_chain_complete":
+			# §6.9: someone noticed a real constraint, acted, taught, and a
+			# second person built on it — none of it instructed.
+			var initiator: String = str(e.get("initiator_name", "")).strip_edges()
+			if initiator.is_empty():
+				initiator = "someone"
+			var constraint: String = str(e.get("constraint", "a constraint")).replace("_", " ")
+			return "%s noticed %s, acted, taught — and another built on it (emergence)" % [initiator, constraint]
+
 		"historical_saturation":
 			return "historical saturation — many events recorded"
 

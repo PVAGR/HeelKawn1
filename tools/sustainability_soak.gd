@@ -56,6 +56,7 @@ func _sample(tick: int) -> Dictionary:
 	var thirst: float = 0.0
 	var rest: float = 0.0
 	var health: float = 0.0
+	var age: float = 0.0
 	var starving: int = 0
 	var counted: int = 0
 	for p in alive:
@@ -66,6 +67,7 @@ func _sample(tick: int) -> Dictionary:
 		thirst += float(d.get("thirst"))
 		rest += float(d.get("rest"))
 		health += float(d.get("health"))
+		age += float(d.get("age_years"))
 		if float(d.get("hunger")) < 25.0:
 			starving += 1
 		counted += 1
@@ -74,6 +76,7 @@ func _sample(tick: int) -> Dictionary:
 		s["avg_thirst"] = snappedf(thirst / counted, 0.1)
 		s["avg_rest"] = snappedf(rest / counted, 0.1)
 		s["avg_health"] = snappedf(health / counted, 0.1)
+		s["avg_age"] = snappedf(age / counted, 0.1)
 	s["starving"] = starving
 	var css: Node = root.get_node_or_null("ColonySimServices")
 	if css != null:
@@ -115,6 +118,19 @@ func _finish(tick: int) -> void:
 		if delta != 0:
 			deltas[k] = delta
 	print("[SOAK] EVENT_DELTAS %s" % JSON.stringify(deltas))
+	# Death forensics: kind 0 = pawn, kind 1 = animal (WorldMemory.Kind)
+	if wm != null and wm.has_method("get_events"):
+		var events: Array = wm.call("get_events")
+		var death_lines: Array[String] = []
+		for ev in events:
+			if int(ev.get("kind", -1)) == 0 or int(ev.get("kind", -1)) == 1:
+				death_lines.append("t=%d kind=%d type=%s cause=%s pawn=%s" % [
+					int(ev.get("tick", -1)), int(ev.get("kind", -1)),
+					str(ev.get("type", "?")), str(ev.get("cause", ev.get("data", {}).get("cause", "?"))),
+					str(ev.get("pawn_id", ev.get("data", {}).get("pawn_id", "?")))])
+		print("[SOAK] DEATHS count=%d" % death_lines.size())
+		for line in death_lines.slice(0, 60):
+			print("[SOAK] DEATH %s" % line)
 	var first: Dictionary = _samples[0] if _samples.size() > 0 else {}
 	var last: Dictionary = _samples[-1] if _samples.size() > 0 else {}
 	print("[SOAK] POPULATION %d -> %d | starving_last=%s | famine_press_last=%s" % [

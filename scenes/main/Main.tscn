@@ -129,6 +129,55 @@ script = ExtResource("9_info")
 [node name="ChronicleBook" type="CanvasLayer" parent="UI_Viewport"]
 script = ExtResource("47_chronicle_book")
 
+[node name="Panel" type="PanelContainer" parent="UI_Viewport/ChronicleBook"]
+layout_mode = 3
+anchors_preset = 8
+anchor_left = 0.5
+anchor_top = 0.5
+anchor_right = 0.5
+anchor_bottom = 0.5
+offset_left = -300.0
+offset_top = -280.0
+offset_right = 300.0
+offset_bottom = 280.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="Margin" type="MarginContainer" parent="UI_Viewport/ChronicleBook/Panel"]
+layout_mode = 2
+theme_override_constants/margin_left = 12
+theme_override_constants/margin_top = 10
+theme_override_constants/margin_right = 12
+theme_override_constants/margin_bottom = 10
+
+[node name="VBox" type="VBoxContainer" parent="UI_Viewport/ChronicleBook/Panel/Margin"]
+layout_mode = 2
+
+[node name="Header" type="HBoxContainer" parent="UI_Viewport/ChronicleBook/Panel/Margin/VBox"]
+layout_mode = 2
+
+[node name="Title" type="Label" parent="UI_Viewport/ChronicleBook/Panel/Margin/VBox/Header"]
+layout_mode = 2
+size_flags_horizontal = 3
+text = "CHRONICLE BOOK"
+
+[node name="CloseButton" type="Button" parent="UI_Viewport/ChronicleBook/Panel/Margin/VBox/Header"]
+layout_mode = 2
+custom_minimum_size = Vector2(32, 0)
+text = "X"
+
+[node name="Scroll" type="ScrollContainer" parent="UI_Viewport/ChronicleBook/Panel/Margin/VBox"]
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="ChronicleText" type="RichTextLabel" parent="UI_Viewport/ChronicleBook/Panel/Margin/VBox/Scroll"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+bbcode_enabled = true
+fit_content = true
+scroll_active = false
+
 [node name="SeedGallery" type="CanvasLayer" parent="UI_Viewport"]
 script = ExtResource("48_seed_gallery")
 

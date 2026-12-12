@@ -12,7 +12,7 @@ const SAVE_PATH: String = "user://settings.json"
 const MOBILE_PROFILE_VERSION: int = 1
 # Bump when defaults change in a way that should override stale persisted
 # values: saved files below this version get the new defaults re-applied.
-const SETTINGS_VERSION: int = 2
+const SETTINGS_VERSION: int = 3
 
 ## Schema: defines every setting the UI can expose.
 ## type: "bool" | "int" | "float" | "enum"
@@ -60,7 +60,7 @@ const SCHEMA: Array[Dictionary] = [
 		"min": 8,
 		"max": 16,
 		"step": 1,
-		"default": 11,
+		"default": 14,
 	},
 	{
 		"key": "show_hotkey_hints",
@@ -199,6 +199,8 @@ func _migrate_settings_version() -> void:
 		return
 	if saved < 2:
 		_values["hud_mode"] = 0  # Simple HUD becomes the player default
+	if saved < 3:
+		_values["hud_font_size"] = 14  # readable default at laptop resolutions
 	_values["settings_version"] = SETTINGS_VERSION
 	save()
 

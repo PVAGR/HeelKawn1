@@ -406,22 +406,15 @@ func _build_expensive_hud_lines(simple_hud: bool) -> Array[String]:
 	_prune_freed_pawns_in_spawner()
 	var lines: Array[String] = []
 	if simple_hud:
+		# Creator-readable default: identity → what the colony is doing
+		# right now (work + role) → supplies → people → development story.
+		# Abstract world-sim lines (egregore, divergence, polities, region
+		# meaning, wildlife, profession breakdown) stay verbose-only — they
+		# were the main source of HUD overwhelm.
 		lines.append(_settlement_identity_line())
-		lines.append(_egregore_line())
-		lines.append(_civilization_divergence_line())
-		lines.append(_polities_realm_line())
+		lines.append(_jobs_line_simple())
 		lines.append(_stockpile_simple_line())
 		lines.append(_pawn_line_simple())
-		lines.append(_profession_breakdown_line())
-		var beds_ln: String = _beds_line_simple()
-		if beds_ln != "":
-			lines.append(beds_ln)
-		var wildlife_ln: String = _wildlife_line_simple()
-		if wildlife_ln != "":
-			lines.append(wildlife_ln)
-		var meaning_ln: String = _region_meaning_line()
-		if meaning_ln != "":
-			lines.append(meaning_ln)
 		lines.append(_narrative_rail_line())
 	else:
 		lines.append(_settlement_identity_line())

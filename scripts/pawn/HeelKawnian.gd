@@ -2344,7 +2344,7 @@ func _notify_autonomy_feedback(action_key: String) -> void:
 		return
 	_last_autonomy_feedback = action_key
 	# Debug print disabled for performance
-	if _action_popup != null and data != null:
+	if _action_popup != null and data != null and is_selected:
 		_action_popup.show_action_context(data.display_name, "Autonomy: %s" % action_key, "", "", "")
 
 
@@ -3893,6 +3893,10 @@ func record_skill_gain(skill: String, amount: int) -> void:
 
 func _show_action_popup_for_job(job: Job) -> void:
 	if data == null or _action_popup == null:
+		return
+	# UX: popups only for the pawn the player has selected — one per screen,
+	# never a wall of floating text over the whole colony.
+	if not is_selected:
 		return
 	
 	var action_name: String = Job.describe_type(job.type)

@@ -10,6 +10,9 @@ signal setting_changed(key: String, new_value: Variant)
 
 const SAVE_PATH: String = "user://settings.json"
 const MOBILE_PROFILE_VERSION: int = 1
+# Bump when defaults change in a way that should override stale persisted
+# values: saved files below this version get the new defaults re-applied.
+const SETTINGS_VERSION: int = 2
 
 ## Schema: defines every setting the UI can expose.
 ## type: "bool" | "int" | "float" | "enum"
@@ -47,7 +50,7 @@ const SCHEMA: Array[Dictionary] = [
 		"section": "Display",
 		"type": "enum",
 		"options": ["Simple", "Debug"],
-		"default": 1,  # 1 = Debug (full info)
+		"default": 0,  # 0 = Simple (player-facing); the debug wall is opt-in
 	},
 	{
 		"key": "hud_font_size",
@@ -181,10 +184,23 @@ func _ready() -> void:
 		_values[entry["key"]] = entry["default"]
 	# Then overlay persisted values (if any)
 	_load()
+	_migrate_settings_version()
 	_apply_mobile_defaults_if_needed()
 	# Apply display settings on startup
 	_apply_display_settings()
 	setting_changed.connect(_on_setting_changed)
+
+
+## One-time migration: when this version exceeds the saved file's version,
+## re-apply changed defaults (e.g. hud_mode Simple) and re-save.
+func _migrate_settings_version() -> void:
+	var saved: int = int(_values.get("settings_version", 0))
+	if saved >= SETTINGS_VERSION:
+		return
+	if saved < 2:
+		_values["hud_mode"] = 0  # Simple HUD becomes the player default
+	_values["settings_version"] = SETTINGS_VERSION
+	save()
 
 
 func _apply_mobile_defaults_if_needed() -> void:
@@ -296,6 +312,10 @@ func _load() -> void:
 	if json.parse(text) != OK:
 		return
 	var data: Dictionary = json.data
+	# Migration marker is kept out of the schema (invisible to the settings
+	# UI) but must survive load/save — read it explicitly.
+	if data.has("settings_version"):
+		_values["settings_version"] = int(data["settings_version"])
 	for key in data:
 		if _values.has(key):
 			_values[key] = data[key]

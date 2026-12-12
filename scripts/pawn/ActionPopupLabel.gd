@@ -20,17 +20,19 @@ func _ready() -> void:
 
 
 func show_action_context(pawn_name: String, action: String, personality_context: String, goal_context: String, memory_context: String) -> void:
+	# Plain text only — this is a Label, not a RichTextLabel; BBCode tags
+	# ([color=…], [b]) previously leaked onto the screen as literal text.
 	var lines: Array[String] = []
-	lines.append("[b]%s[/b]" % pawn_name)
+	lines.append(pawn_name)
 	lines.append(action)
-	
+
 	if not personality_context.is_empty():
-		lines.append("[color=#dcb478]%s[/color]" % personality_context)
+		lines.append(personality_context)
 	if not goal_context.is_empty():
-		lines.append("[color=#aed581]%s[/color]" % goal_context)
+		lines.append(goal_context)
 	if not memory_context.is_empty():
-		lines.append("[color=#90caf9]%s[/color]" % memory_context)
-	
+		lines.append(memory_context)
+
 	text = "\n".join(lines)
 	visible = true
 	modulate.a = 1.0

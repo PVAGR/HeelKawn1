@@ -1,0 +1,130 @@
+# HeelKawn Vision — Gap Assessment & Roadmap
+**Author:** Mistral Vibe (current developer agent) · **Date:** 2026-12-12
+**Basis:** Creator's Contemplations Volume I (2026-12-09), Creator Universe Vision Statement,
+the CHQ/THQ transcript archive (24,025 lines, analyzed in full), and a direct audit of this
+Godot repository (138 registered autoloads, 204 scripts, boot + 600-tick soak verified).
+
+This doc answers Richard's question: *where are we, and what must be done for the game to
+function properly?* It deliberately follows the Contemplations' rule: distinguish canon,
+implemented, verified, and speculative. Nothing below claims a feature exists without
+evidence seen in this repo or in a run performed on this machine.
+
+---
+
+## 1. Where we are (the honest picture)
+
+### Two codebases exist; this Godot repo is the living one
+The transcript archive records the **Roblox (Luau)** build as "current implementation"
+(~27 scripts, milestones A1–A9, AC1/AC2, Development 095, native acceptance 0/9 verified).
+Meanwhile this **Godot 4.6 repo** has grown far past its "handoff" description: 138 autoload
+systems including Incarnation, Multiplayer, Currency, Religion, Disease, Bloodline,
+Ecology, Library, Veil, Schism, and a verified-stable deterministic kernel
+(600-tick headless soak: zero errors on 2026-12-12).
+
+**Assessment:** the Godot repo is now the mainline. Maintaining two divergent codebases
+with no shared test suite is the single largest risk to the project. The Roblox build's
+value is its *verified milestone discipline* (acceptance checklists, observation campaigns),
+not its code.
+
+### Verified working in this repo (evidence: local runs, 2026-12-12)
+- Godot 4.6.2 project imports, boots, and simulates 600 ticks headless with **zero script errors**
+- Deterministic kernel spine: WorldMemory (fact ledger, ~24 event kinds), WorldMeaning
+  (derived region/settlement/bloodline/period meanings + pressure events — docs claiming
+  "0%" are stale; it is substantially built and consumed by AI, HUD, pawns, tooltips)
+- TickManager pacing (1 tick/sec at 1x), CrashTrap, spatial culling
+- Spectator camera pan, chronicle book UI, HUD, inspector panels
+- ~60-subsystem breadth (ecology, disease, trade, religion, schism, diplomacy, war,
+  bloodlines, teaching, ruins, weather, day/night) — **present but mostly unverified in depth**
+
+### Verified broken / debt found this session
+- AI_README.md project-status sections contradict the code (WorldMeaning "0%", Phase 2 "~30%")
+- 14 stray `.backup/.bak/.methods` files inside `autoloads/` (deployment-hygiene hazard)
+- Root-level debris files (fixed this session, commit e1c868cc)
+- ChronicleBook UI existed only as a bare CanvasLayer — dead feature, now fixed (a0ccc0ec)
+- SeedGallery UI dormant (no caller) — left as-is intentionally
+- **Depth problem:** breadth of systems is enormous; verification depth is thin. The
+  transcript's own doctrine says it best: "a claim that code should work is not evidence
+  that it does work."
+
+### The vision, tiered (from the Contemplations + closing vision statement)
+| Tier | Content | Status |
+|---|---|---|
+| T0 — Kernel | Deterministic facts, memory, meaning, persistence, ticks | **Working, verified** |
+| T1 — Living settlement | Pawns sustain ordinary lives: food, homes, farms, families, teaching, death | **Partially built; needs verification & balance** |
+| T2 — Player experience | Spectator, incarnation, chronicle, inspect, no forced purpose | **Largely built; needs polish pass** |
+| T3 — Autonomy proof | HeelKawnians do unscripted things (the "They are all Truman" test) | **Not yet demonstrated anywhere** |
+| T4 — Society scale | Governance, economy, cultures, religion, war at civilization scale | **Prototyped in code, unverified** |
+| T5 — Meta-infrastructure | Multiplayer, Records, uploads, decentralized hosting, interworld travel | **Names only; nothing verified** |
+| T6 — 1:1 physics & the grand thesis | Electromagnetism, real experiments, immutable knowledge ledger | **Aspirational; decades-scale** |
+
+---
+
+## 2. What must be done for the game to "function properly"
+
+Ordered by dependency, per the transcript's own CHQ-022 dependency order
+(identity → intentions → generations → ambitions) and the principle
+*"don't build government over individuals who can't sustain ordinary lives."*
+
+### Stage 1 — Truth and hygiene (days)
+1. ✅ Incorporate creator documents into `docs/lore/` (this commit)
+2. Remove `.backup` files from autoloads (this commit)
+3. Correct stale status in AI_README.md / docs/HEELKAWN_STATE.md against audited reality
+4. Delete the abandoned Roblox-side divergence decision: declare this repo mainline (Creator sign-off)
+
+### Stage 2 — Ordinary lives actually sustain (1–3 weeks of focused work)
+The core acceptance test, adapted from the transcript (A8 checklist + observation campaigns):
+- A settlement of 10+ pawns runs 24+ in-game hours unassisted at 1x with **no starvation spiral,
+  no job spam, no pathing failures** (automated soak at 10,000+ ticks with metrics, not vibes)
+- Food chain: farm → harvest → store → cook → eat closes without creator help
+- Habitation stages real: shelter → home → established home; pawns occupy finished buildings
+- Death → burial/memorial → ruins → land recovery visibly persists (kernel payoff)
+- Balance fixes the AI_README already flags: food spiral, housing pressure, labor pacing
+
+### Stage 3 — The resident/incarnation loop verified (2–4 weeks)
+The transcript's stated next milestone: *"witnessing an actual HeelKawnian remain in the
+world, pursue their own activities and subsequently return to the control of their original
+player without losing their accumulated existence."*
+- IncarnationManager/PlayerIncarnationSystem: enter body → live → die/spectate → re-enter,
+  with persistent identity, memory, and body epochs
+- Port the A8 9-point acceptance checklist to Godot and run it to 9/9
+- Family/consent/caregiving pipeline enabled after resident loop is stable
+
+### Stage 4 — Emergence evidence (ongoing, the actual point)
+The success criterion is watching HeelKawnians do something **neither creator nor developer
+instructed** ("would it still matter if nobody were watching?"):
+- Define the measurable proof-of-concept test from Contemplations §6.9: agent notices a real
+  environmental constraint → proposes a relevant action → acts with available resources →
+  observes the result → retains learning → shares it; a later agent improves on it
+- Instrument WorldMemory/ChronicleLog to *detect* such events automatically instead of
+  relying on the creator watching
+- Tuning passes until candidate events occur at a satisfying rate (seeds recorded, runs replayed)
+
+### Stage 5 — Scale & society (1–2 months)
+- Population scaling 100 → 1,000 → 10,000 individuals with LOD simulation tiers
+  ("the camera must not determine who exists") — TickBudgetManager exists; needs profiling
+- Governance, economy, culture emergence **after** Stage 2 holds at scale
+- Determinism audit: same seed → identical history at every scale
+
+### Stage 6 — Meta-infrastructure (months+, only after 1–5)
+- Multiplayer, HeelKawnian Records (attribution/evidence/versioning), world sharing,
+  decentralized hosting, interworld travel — per Contemplations §6.7–6.8, open interfaces
+  and portable data first; never before save/branching/identity are robust
+
+---
+
+## 3. Direct answers to the creator's open questions
+
+- **How long?** A *functioning properly* single-player HeelKawn (Stages 1–4) is realistically
+  **2–3 months** of focused, verified development at the current pace. Stages 5–6 are the
+  lifelong project the Contemplations anticipate. No honest estimate can promise the
+  T5/T6 thesis on a fixed date, and the transcript's own engineering notes agree.
+- **What must be done first?** Stage 2. Everything in the vision rests on HeelKawnians
+  sustaining ordinary lives without help. That is also the only stage that unblocks the
+  proof-of-concept the whole universe exists for.
+- **Roblox or Godot?** Godot is years ahead in this repo. The Roblox build should be treated
+  as a completed experiment whose milestone discipline we port, not a parallel mainline.
+  (Creator decision to confirm — flagged, not silently decided, per Volume I §8.)
+- **Biggest risk:** breadth without verification. 138 autoloads, most never exercised by a
+  test. The discipline that made the Roblox build legible (checklists, native verification,
+  one ZIP per correspondence) should be reborn here as: every new system lands with a
+  headless soak or unit test that runs in CI (`sim-quality-gate` already exists — extend it).

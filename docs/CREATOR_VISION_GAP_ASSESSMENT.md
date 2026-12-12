@@ -80,14 +80,24 @@ Ordered by dependency, per the transcript's own CHQ-022 dependency order
   47 teaching events — zero script errors.
 - ✅ Desert seed 1313: population sustains but NO polity formalizes in 10k ticks —
   biome-dependent formalization gap (open).
-- ⚠️ COMBAT INERT: an INVASION cataclysm spawned 8 enemies that timed out after
-  500 ticks with ZERO engagement or casualties on either side. Death is currently
-  only reachable via old age (>70 sim-years ≈ tick 70k+). Death→ruins persistence
-  untested until combat or aging reaches testable horizons.
+- ✅ COMBAT FIXED (2026-12-12, commit da4734a4): the "COMBAT INERT" finding had four
+  stacked root causes, all fixed and verified: (1) enemy spec speeds (45–55 px/s) were
+  far below pawn walk speed (240 px/s) — raiders could never catch anyone; (2) movement
+  overshot waypoints and oscillated at high sim speed; (3) raids resolved no destination
+  (settlements store `center_region`, not a tile) and spawned on a random map edge;
+  (4) the 35-day early-survival grace window (tick 0–21000) floors pawn health at 20 —
+  pawns are *by design* unkillable early, which masked all combat testing. Verified with
+  `stress_invasion_soak.gd --mature`: 8 raiders march from the nearest edge to the
+  settlement/pawn cluster, acquire targets, kill — `pawn_death` event + memorials recorded.
+- ✅ DOUBLE-RECORDED DEATHS FIXED (2026-12-12, commit 8ecc69df): `SurvivalSystem._apply_death`
+  logged a raw `pawn_death` event bypassing `WorldMemory.record_pawn_death`'s per-pawn
+  throttle, then `HeelKawnian._die` logged the same death again. The soak's 48 death
+  records for 24 pawns were exactly 2x duplication, not a collapse anomaly. `_die` is now
+  the single source of truth, with the missing `is_dead` re-entry guard added.
 - 🔶 POPULATION COLLAPSE under investigation: 30k-tick temperate soak is stable for
-  18 sim-years, then collapses 25→1 around tick 27k with 13–20 famine warnings and
-  48 pawn_death records (24 pawns — double-recording suspected). Deterministic
-  rerun with death-cause dump in progress.
+  18 sim-years, then collapses 25→1 around tick 27k with 13–20 famine warnings. The
+  48-vs-24 death-count half of this mystery is resolved (see above); the famine spiral
+  itself is still open.
 - 🔶 DETERMINISM DISCREPANCY: two 30k runs of the same seed produced different
   event counts (famine 13 vs 20; polity_founded 2 vs 1). Godot 4.6 auto-randomizes
   `RandomNumberGenerator.new()` and the global RNG per process — confirmed

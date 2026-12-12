@@ -3343,6 +3343,12 @@ func _on_game_tick(tick: int) -> void:
 			section_us["rebirth_recompute"] = Time.get_ticks_usec() - t0
 			if _tick_budget_exceeded(tick_budget_start_usec):
 				return
+		# FAST FORMALIZATION LANE: the settlement gate loop alone is cheap;
+		# run it between recomputes so proto camps don't wait up to 4000 ticks
+		# for their next founding evaluation. Founding only — endings stay on
+		# the recompute pass above.
+		if _world_time_lane_due("settl_formal_fast", 800, 117):
+			SettlementMemory.run_formalization_pass(_world)
 		_maybe_record_regional_skirmish(tick)
 		_resolve_pending_skirmishes(tick)
 

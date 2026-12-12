@@ -78,8 +78,20 @@ Ordered by dependency, per the transcript's own CHQ-022 dependency order
 - ✅ First REAL 10k-tick temperate soak: population 24→25 (birth), zero starving,
   famine pressure resolves, ORGANIC bootstrap founds a polity (~tick 7k), 140 structures,
   47 teaching events — zero script errors.
-- ✅ Desert seed 1313: population sustains but NO polity formalizes in 10k ticks —
-  biome-dependent formalization gap (open).
+- ✅ Desert seed 1313 polity gap FIXED (2026-12-12): two stacked root causes, both
+  fixed and verified with `settlement_gate_probe.gd` (~2.5 min run). (1) Formalization
+  was only ever evaluated inside `SettlementMemory.recompute()`, which runs every
+  4000 ticks — a young world got ~2 founding chances in 10k ticks, and the guild
+  gate's 600-tick stability window effectively demanded an identical 6-pawn roster
+  across those distant snapshots. Added `run_formalization_pass()` (founding gates
+  only, no region rebuild, endings still on the slow pass) on an 800-tick lane in
+  Main. Desert 1313 now formalizes its first polity at tick 683. (2) Recompute
+  re-picked settlement centers by most-pawn-deaths, so one death in a neighboring
+  region flipped the polity's identity and orphaned the formal settlement (observed:
+  formal #655370 destroyed at tick 3959, community split into 3 competing protos).
+  `_pick_center_region()` now pins the center to an active historical formal polity
+  when the cluster contains one; verified the polity survives the first recompute
+  with identity and formal status intact.
 - ✅ COMBAT FIXED (2026-12-12, commit da4734a4): the "COMBAT INERT" finding had four
   stacked root causes, all fixed and verified: (1) enemy spec speeds (45–55 px/s) were
   far below pawn walk speed (240 px/s) — raiders could never catch anyone; (2) movement

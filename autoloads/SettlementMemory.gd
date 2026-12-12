@@ -894,7 +894,19 @@ func is_historical_formal_active(center_rk: int) -> bool:
 	return bool(_historical_formal.get(center_rk, {}).get("active", false))
 
 
-func _apply_guild_settlement_gate(world: World) -> void:
+## Fast formalization lane: re-run ONLY the settlement gate over existing
+## settlements (no region rebuild, so it is cheap enough for a short lane).
+## recompute() runs every 4000 ticks, which gives a young world ~2 founding
+## chances in its first 10k ticks and additionally demands an identical guild
+## roster across those snapshots before the 600-tick stability window can
+## ever be satisfied. This pass evaluates the same founding gates on the
+## fast cadence; founding opportunities only — emptiness/collapse endings
+## stay on the slow recompute pass (count_empty=false).
+func run_formalization_pass(world: World) -> void:
+	_apply_guild_settlement_gate(world, false)
+
+
+func _apply_guild_settlement_gate(world: World, count_empty: bool = true) -> void:
 	for i in range(settlements.size()):
 		if not (settlements[i] is Dictionary):
 			continue
@@ -985,8 +997,10 @@ func _apply_guild_settlement_gate(world: World) -> void:
 		elif was_formal:
 			var end_reason: String = "abandoned_collapsed" if collapsed else "abandoned_empty"
 			if not collapsed and living_here <= 0:
-				var streak: int = int(_historical_formal.get(center_rk, {}).get("empty_streak", 0)) + 1
-				(_historical_formal[center_rk] as Dictionary)["empty_streak"] = streak
+				var streak: int = int(_historical_formal.get(center_rk, {}).get("empty_streak", 0))
+				if count_empty:
+					streak += 1
+					(_historical_formal[center_rk] as Dictionary)["empty_streak"] = streak
 				if streak < FORMAL_EMPTY_END_STREAK:
 					_touch_historical_formal(center_rk)
 					st["is_formal_settlement"] = true
@@ -2395,6 +2409,24 @@ func _max_last_pawn_death_tick_in_cluster(cluster: Array) -> int:
 func _pick_center_region(cluster: Array) -> int:
 	if cluster.is_empty():
 		return -1
+	# IDENTITY STABILITY: a region holding an active historical formal polity
+	# keeps the center across recomputes. The deaths-based fallback below
+	# re-derives the center from current WorldMeaning data, so a single death
+	# in a neighboring region used to flip the center to a new region key on
+	# the next recompute — orphaning the founded polity's identity, splitting
+	# the community into competing protos, and dropping formal status.
+	var oldest_ft: int = -1
+	var oldest_k: int = -1
+	for rk_any in cluster:
+		var rk: int = int(rk_any)
+		if not is_historical_formal_active(rk):
+			continue
+		var ft: int = int(_historical_formal.get(rk, {}).get("founding_tick", -1))
+		if oldest_k < 0 or ft < oldest_ft or (ft == oldest_ft and rk < oldest_k):
+			oldest_ft = ft
+			oldest_k = rk
+	if oldest_k >= 0:
+		return oldest_k
 	var best_k: int = -1
 	var best_pd: int = -1
 	for rk_any in cluster:

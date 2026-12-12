@@ -180,9 +180,11 @@ func _ready() -> void:
 
 
 func _initialize_fire_rng() -> void:
+	# NOTE: WorldRNG exposes current_seed(), not get_seed(); a missing-method
+	# check used to silently fall back to a constant 42 (seed-blind fires).
 	var seed_val: int = 42
-	if WorldRNG != null and WorldRNG.has_method("get_seed"):
-		seed_val = WorldRNG.get_seed()
+	if WorldRNG != null and WorldRNG.has_method("current_seed"):
+		seed_val = WorldRNG.current_seed()
 	_fire_spread_rng.seed = seed_val
 
 
@@ -190,6 +192,9 @@ func initialize_for_world(world: Node) -> void:
 	"""Initialize ecology arrays for the given world's dimensions."""
 	if world == null or world.data == null:
 		return
+	# Re-seed the fire RNG per world so different seeds give different fires
+	# (the _ready call runs before the world seed is configured).
+	_initialize_fire_rng()
 	var tile_count: int = WorldData.WIDTH * WorldData.HEIGHT
 	if _soil_quality.size() == tile_count:
 		return  # Already initialized

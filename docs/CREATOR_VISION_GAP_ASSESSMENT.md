@@ -72,7 +72,32 @@ Ordered by dependency, per the transcript's own CHQ-022 dependency order
 4. Delete the abandoned Roblox-side divergence decision: declare this repo mainline (Creator sign-off)
 
 ### Stage 2 — Ordinary lives actually sustain (1–3 weeks of focused work)
-The core acceptance test, adapted from the transcript (A8 checklist + observation campaigns):
+**Progress log (2026-12-12, verified headless runs at 200x):**
+- ✅ CRITICAL harness fix: `-s` SceneTree scripts need `_initialize()`, never `_ready()`.
+  Every prior headless run (incl. sim_boot_smoke.gd) silently simulated an empty world.
+- ✅ First REAL 10k-tick temperate soak: population 24→25 (birth), zero starving,
+  famine pressure resolves, ORGANIC bootstrap founds a polity (~tick 7k), 140 structures,
+  47 teaching events — zero script errors.
+- ✅ Desert seed 1313: population sustains but NO polity formalizes in 10k ticks —
+  biome-dependent formalization gap (open).
+- ⚠️ COMBAT INERT: an INVASION cataclysm spawned 8 enemies that timed out after
+  500 ticks with ZERO engagement or casualties on either side. Death is currently
+  only reachable via old age (>70 sim-years ≈ tick 70k+). Death→ruins persistence
+  untested until combat or aging reaches testable horizons.
+- 🔶 POPULATION COLLAPSE under investigation: 30k-tick temperate soak is stable for
+  18 sim-years, then collapses 25→1 around tick 27k with 13–20 famine warnings and
+  48 pawn_death records (24 pawns — double-recording suspected). Deterministic
+  rerun with death-cause dump in progress.
+- 🔶 DETERMINISM DISCREPANCY: two 30k runs of the same seed produced different
+  event counts (famine 13 vs 20; polity_founded 2 vs 1). Godot 4.6 auto-randomizes
+  `RandomNumberGenerator.new()` and the global RNG per process — confirmed
+  empirically. `EcologySystem._fire_spread_rng` was unseeded (fixed 2026-12-12,
+  also seed-blind via nonexistent `WorldRNG.get_seed()`); `LegendSystem` raw
+  `randf()` are only null-fallbacks. Frame-rate-dependent logic at 200x is the
+  remaining suspect; v2-vs-v3 sample comparison showed no divergence through
+  tick ~3.5k. Full determinism audit required (canon-locked requirement).
+
+The core acceptance test (adapted from the transcript A8 checklist + observation campaigns):
 - A settlement of 10+ pawns runs 24+ in-game hours unassisted at 1x with **no starvation spiral,
   no job spam, no pathing failures** (automated soak at 10,000+ ticks with metrics, not vibes)
 - Food chain: farm → harvest → store → cook → eat closes without creator help

@@ -292,6 +292,21 @@ player without losing their accumulated existence."*
   under cap; ages 22–55 (age-seed fix holding). Fence compliance:
   `emergence_soak.gd` + `claim_perf_checklist.gd` now enforce
   `--playtest-no-save` per the Permanent Tool Rule.
+- ✅ Knowledge-loss notice attribution (2026-12-12): the §6.9 NOTICE phase
+  could never use `knowledge_lost` events — they carried no pawn_id and no
+  region, so the detector starved on them. The global loss path (last
+  carrier died, no records exist) now passes the last-known location
+  through `KnowledgeSystem._notify_world_ai_knowledge_loss` →
+  `WorldAI.on_knowledge_lost`, which records `r` = the containing region
+  (`WorldMemory._region_key`); living pawns in that region attribute the
+  notice via the detector's existing region path (the same path proven by
+  famine_warning in the 3k soak). The dying carrier is deliberately NOT
+  the attributed pawn — it cannot act or teach, so a pawn_id attribution
+  would dead-end the chain. New `tools/diag_knowledge_loss_probe.gd`
+  verifies compile, the new arity, and the tile→region encode/decode
+  round-trip (rk=458761 → region (9,7), matching the documented F10
+  decode). Boot smoke OK, 0 script errors. Deterministic: pure coordinate
+  math, no RNG, no kernel-logic change.
 The success criterion is watching HeelKawnians do something **neither creator nor developer
 instructed** ("would it still matter if nobody were watching?"):
 - Define the measurable proof-of-concept test from Contemplations §6.9: agent notices a real

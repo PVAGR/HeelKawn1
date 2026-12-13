@@ -389,7 +389,7 @@ func _check_knowledge_loss(knowledge_type: KnowledgeType) -> void:
 				"truly_lost": true,
 			}
 			_record_knowledge_loss(knowledge_type, "no_carriers_and_no_records")
-			_notify_world_ai_knowledge_loss(knowledge_type)
+			_notify_world_ai_knowledge_loss(knowledge_type, last_location)
 			# Record TRULY_LOST event for CivilizationStage and other consumers
 			WorldMemory.record_event({
 				"type": "knowledge_truly_lost",
@@ -811,10 +811,13 @@ func _count_recent_teaching(knowledge_type: KnowledgeType, within_ticks: int) ->
 	
 	return count
 
-func _notify_world_ai_knowledge_loss(knowledge_type: KnowledgeType) -> void:
-	# Notify WorldAI of knowledge loss to update neural network
+func _notify_world_ai_knowledge_loss(knowledge_type: KnowledgeType, last_location: Vector2i = Vector2i(-1, -1)) -> void:
+	# Notify WorldAI of knowledge loss to update neural network.
+	# last_location lets the loss event carry the region whose community lost
+	# the knowledge, so the emergence detector can attribute the NOTICE phase
+	# to living pawns there (the dying carrier cannot act or teach).
 	if WorldAI != null and WorldAI.has_method("on_knowledge_lost"):
-		WorldAI.on_knowledge_lost(knowledge_type)
+		WorldAI.on_knowledge_lost(knowledge_type, last_location)
 
 func _notify_world_ai_knowledge_risk(knowledge_type: KnowledgeType, carrier_count: int) -> void:
 	# Notify WorldAI of knowledge risk to update neural network

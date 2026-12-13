@@ -1737,22 +1737,28 @@ func _broadcast_event_to_settlements(event: WorldEvent) -> void:
 
 # === Knowledge System Integration ===
 
-func on_knowledge_lost(knowledge_type: int) -> void:
+func on_knowledge_lost(knowledge_type: int, last_known_location: Vector2i = Vector2i(-1, -1)) -> void:
 	# Called when a knowledge type is completely lost (no carriers remain)
 	var cult_neurons = neural_world_matrix["cultural_neurons"]
-	
+
 	# Increase knowledge scarcity neuron
 	cult_neurons["knowledge_scarcity"].value = min(cult_neurons["knowledge_scarcity"].value + 0.15, 1.0)
-	
+
 	# Decrease teaching activity neuron
 	cult_neurons["teaching_activity"].value = max(cult_neurons["teaching_activity"].value - 0.1, 0.0)
-	
-	# Record event
-	WorldMemory.record_event({
+
+	# Record event. The last-known location gives the loss a region: the
+	# living community there is who notices the constraint (the emergence
+	# detector attributes region events to affected pawns; the dying carrier
+	# cannot act or teach, so a pawn_id attribution would dead-end the chain).
+	var loss_event: Dictionary = {
 		"type": "knowledge_lost",
 		"knowledge_type": knowledge_type,
 		"tick": GameManager.tick_count
-	})
+	}
+	if last_known_location.x >= 0 and last_known_location.y >= 0:
+		loss_event["r"] = WorldMemory._region_key(last_known_location.x, last_known_location.y)
+	WorldMemory.record_event(loss_event)
 	
 	if GameManager.verbose_logs():
 		print("[WorldAI] Knowledge type %d lost - updating neural network" % knowledge_type)

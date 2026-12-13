@@ -1262,3 +1262,17 @@ ow_tick), never float-based; all RNG stays in WorldRNG named streams (the new wa
 **Verification:** probe PASS (all 12 checks); `sim_boot_smoke.gd` OK (0 script errors); `a8_resident_checklist.gd` 9/9 at tick 850 (real deaths flow through the new record_pawn_death → observe path); 900t emergence soak EXIT=0, 0 script errors, funnel signature identical to the pre-change run (opened=8 acted=8 shared=4 completed=1). All runs fenced (`--playtest-no-save`).
 
 **Known remaining / notes:** the food-notice family is now famine_warning (2 emitters) + survival_warning (pawn_id, grace-period only) + famine deaths (region-attributed); `record_starvation_event` remains an unwired emitter for future callers. `settlement_collapse` attribution still carries unverified settlement_id semantics. Longer-soak chain-rate tuning remains user-directed.
+
+---
+
+### 2026-12-12 — Session: Mistral Vibe (Continuation 3: Settlement-Collapse Notice Attribution — NOTICE Family Complete)
+
+**Time:** ~UTC
+
+**What was done:**
+
+1. **`settlement_collapse` attribution** (`autoloads/CollapseSystem.gd`, both event sites). The event reached the detector via `record_event` but carried only `settlement_id`, so the NOTICE branch starved (no pawn_id, no `r`). Verified the id semantics before use: `SettlementAIBridge._sync_settlements` constructs SettlementAI ids from `st.center_region` and decodes them as rx/ry region coords — so settlement_id IS the stable center_region encoded region key. Both collapse sites now also carry `r` = settlement_id (with a comment documenting the verified chain SettlementAI ← SettlementAIBridge ← center_region), letting the detector's proven region attribution fire: surviving neighbors notice the shelter constraint. If no living pawns remain in the region, 0 chains open (honest no-op).
+
+**Verification:** `sim_boot_smoke.gd` OK (0 script errors, fenced); the region-routing path itself is probe-proven (`tools/diag_knowledge_loss_probe.gd`).
+
+**Status:** every live NOTICE type is now attribution-capable — famine_warning, survival_warning (pawn_id), gear_break (pawn_id), knowledge_lost (region via last-known location), famine deaths (region), settlement_collapse (region). Remaining Stage-4 items are user-directed: 200x playtest acceptance and longer-soak chain-rate tuning. Known budget-blocked items in the assessment doc: 30k-tick population-collapse soak and the 30k determinism discrepancy (each ~50+ min, over the free-tier per-run budget; the determinism divergence is the documented pre-existing frame-coupling limitation).

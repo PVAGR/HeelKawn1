@@ -327,6 +327,17 @@ player without losing their accumulated existence."*
   checklist 9/9 (real deaths through the new path), 900t soak identical
   funnel signature (opened=8 acted=8 shared=4 completed=1), 0 script
   errors.
+- ✅ Settlement-collapse notice attribution (2026-12-12): the last starved
+  NOTICE type. The `settlement_collapse` event reached the detector via
+  `record_event` but carried only `settlement_id` — verified via
+  `SettlementAIBridge._sync_settlements` that this id IS the stable
+  `center_region` encoded region key (it is decoded as rx/ry for the
+  settlement position), so both collapse event sites now also carry
+  `r` = settlement_id and the detector's proven region attribution fires:
+  the surviving neighbors notice the shelter constraint. Boot smoke OK,
+  0 script errors. Every live NOTICE type is now attribution-capable
+  (famine_warning, survival_warning, gear_break, knowledge_lost, famine
+  deaths, settlement_collapse).
 The success criterion is watching HeelKawnians do something **neither creator nor developer
 instructed** ("would it still matter if nobody were watching?"):
 - Define the measurable proof-of-concept test from Contemplations §6.9: agent notices a real

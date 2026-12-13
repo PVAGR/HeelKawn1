@@ -244,6 +244,11 @@ func _handle_collapse(settlement_id: int) -> void:
 	WorldMemory.record_event({
 		"type": "settlement_collapse",
 		"settlement_id": settlement_id,
+		# settlement_id is the stable center_region encoded key (SettlementAIBridge
+		# constructs SettlementAI ids from st.center_region), so it doubles as the
+		# region key the §6.9 detector's NOTICE attribution decodes: the surviving
+		# neighbors are the ones who notice the shelter constraint.
+		"r": settlement_id,
 		"tick": GameManager.tick_count,
 		"survivors": survivors,
 	})
@@ -457,6 +462,8 @@ func _record_collapse_event(settlement_id: int, survivors: Dictionary) -> void:
 	var event: Dictionary = {
 		"type": "settlement_collapse",
 		"settlement_id": settlement_id,
+		# Region key for the §6.9 detector (see the other settlement_collapse site).
+		"r": settlement_id,
 		"survivors": survivors,
 		"tick": GameManager.tick_count
 	}

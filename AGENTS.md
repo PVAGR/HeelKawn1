@@ -1246,3 +1246,19 @@ ow_tick), never float-based; all RNG stays in WorldRNG named streams (the new wa
 **Verification:** knowledge-loss probe PASS (compile, arity=2, 4 round-trips OK); `sim_boot_smoke.gd` OK (0 script errors, tick 10 reached, fenced); 3k soak EXIT=0 with 0 SCRIPT ERRORs under the new fence.
 
 **Known remaining / notes:** `KNOWLEDGE_LOST` (uppercase, settlement path) still carries settlement_id whose region-key semantics are unverified — left alone deliberately. `knowledge_truly_lost`/`knowledge_degraded` events remain outside the detector's NOTICE list (their `last_carrier_id` points at a dead pawn). Notice diversity remains the open Stage-4 tuning lever (user-directed longer soaks).
+
+---
+
+### 2026-12-12 — Session: Mistral Vibe (Continuation 2: Famine-Death Notice Attribution + Dead starvation_event Cleanup)
+
+**Time:** ~UTC
+
+**What was done:**
+
+1. **Notice-source audit corrections.** Two earlier grep-only audit claims were wrong: (a) `survival_warning` DOES carry `pawn_id` — the field precedes `"type"` in the dict literal and an 8-line-after grep missed it; no fix needed. (b) `starvation_event` is not merely unwatched — `record_starvation_event` (`autoloads/WorldMemory.gd:1201`) exists but has ZERO call sites, so the NOTICE type was dead config. Lesson: variable-built/compact-key events evade `"type": "X"` greps — read the emitter source before concluding.
+2. **Famine-death attribution** (`autoloads/WorldMemory.gd`, `autoloads/EmergenceDetector.gd`). `pawn_death` events never reached the detector: `record_pawn_death` appends via `_append` and bypasses `record_event` (the only observe site). Now `record_pawn_death` observes the detector after `_append` (deaths are rare; minimal view kept cheap), and the detector routes cause `starvation`/`dehydration` deaths to region chains for the LIVING pawns of the death region (`_open_region_chains`, same proven path as famine_warning; the dead pawn is never attributed — it cannot act or teach). Non-famine causes open nothing. `_detector_view_of` gained the compact `"t"` tick fallback (record_* family) and copies `cause`. The dead `starvation_event` type was removed from `NOTICE_TYPES` + `EMERGENCE_EVENT_TYPES` (the emitter function and the kind-mapper/severity tables stay — they are independent).
+3. **Probe extended to functional** (`tools/diag_knowledge_loss_probe.gd`): static checks in `_initialize`, functional part deferred to the first `_process` frame (autoloads register after `_initialize` under `-s`). Swaps in a stub `/root/PawnAccess` (real one has no pawns without a booted world) with 4 fake pawns (3 in the death region, 1 outside) and drives the real detector: synthetic starvation death → 3 chains for living mates [1,2,3] (constraint=food, notice_type=pawn_death, dead pawn 99 excluded); `old_age` death → 0 chains; compact-`t`/`cause` view mapping verified both ways. Stub removed and real PawnAccess restored after.
+
+**Verification:** probe PASS (all 12 checks); `sim_boot_smoke.gd` OK (0 script errors); `a8_resident_checklist.gd` 9/9 at tick 850 (real deaths flow through the new record_pawn_death → observe path); 900t emergence soak EXIT=0, 0 script errors, funnel signature identical to the pre-change run (opened=8 acted=8 shared=4 completed=1). All runs fenced (`--playtest-no-save`).
+
+**Known remaining / notes:** the food-notice family is now famine_warning (2 emitters) + survival_warning (pawn_id, grace-period only) + famine deaths (region-attributed); `record_starvation_event` remains an unwired emitter for future callers. `settlement_collapse` attribution still carries unverified settlement_id semantics. Longer-soak chain-rate tuning remains user-directed.

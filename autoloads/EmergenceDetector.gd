@@ -9,8 +9,10 @@ extends Node
 ## occurs, records an "emergence_chain_complete" event with the evidence.
 ##
 ## Chain shape (all phases time-windowed, deterministic):
-##   NOTICE : famine_warning / knowledge_lost / gear_break / settlement_state_change
+##   NOTICE : famine_warning / knowledge_lost / gear_break / settlement_collapse
 ##            / survival_warning — a real constraint touching the pawn's world
+##            / pawn_death with cause starvation|dehydration — a famine death
+##            region-attributed to the living neighbors (see observe())
 ##   ACT    : same pawn acts with available resources (structure_built /
 ##            hearth_built / storage_built / tool_crafted / forage / gather /
 ##            job_completed) within the window
@@ -27,7 +29,6 @@ const NOTICE_TYPES: Dictionary = {
 	"famine_warning": "food",
 	"knowledge_lost": "knowledge",
 	"gear_break": "tools",
-	"starvation_event": "food",
 	"survival_warning": "survival",
 	"settlement_collapse": "shelter",
 }
@@ -94,6 +95,16 @@ func observe(e: Dictionary) -> void:
 			# Region-level constraint (e.g. famine_warning): the pawns living
 			# in that region are the ones who notice it.
 			_open_region_chains(int(e["r"]), NOTICE_TYPES[etype], etype, tick)
+	elif etype == "pawn_death":
+		# A famine death is a famine signal: living pawns in the same region
+		# face the same constraint. The dead pawn cannot act or teach, so the
+		# notice is region-attributed (same proven path as famine_warning),
+		# never pawn-attributed — a pawn_id attribution would dead-end the
+		# chain on a corpse.
+		var dcause: String = str(e.get("cause", ""))
+		if dcause == "starvation" or dcause == "dehydration":
+			if e.has("r"):
+				_open_region_chains(int(e["r"]), "food", etype, tick)
 	elif ACT_TYPES.has(etype):
 		_on_action(e, etype, tick)
 	elif etype == "teaching_success":

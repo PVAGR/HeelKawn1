@@ -472,7 +472,7 @@ func _recompute_last_pawn_death_tick_for_region(rk: int) -> void:
 ## EmergenceDetector's NOTICE_TYPES / ACT_TYPES / teaching_success.
 const EMERGENCE_EVENT_TYPES: Dictionary = {
 	"famine_warning": true, "knowledge_lost": true, "gear_break": true,
-	"starvation_event": true, "survival_warning": true, "settlement_collapse": true,
+	"survival_warning": true, "settlement_collapse": true,
 	"structure_built": true, "hearth_built": true, "storage_built": true,
 	"tool_crafted": true, "forage_event": true, "resource_gathered": true,
 	"food_cooked": true, "job_completed": true, "teaching_success": true,
@@ -518,12 +518,15 @@ func _ensure_emergence_detector() -> void:
 func _detector_view_of(e: Dictionary) -> Dictionary:
 	var view: Dictionary = {
 		"type": str(e.get("type", "")),
-		"tick": int(e.get("tick", GameManager.tick_count if GameManager != null else 0)),
+		# record_* family uses the compact "t" key; record_event uses "tick".
+		"tick": int(e.get("tick", e.get("t", GameManager.tick_count if GameManager != null else 0))),
 	}
 	if e.has("pawn_id"):
 		view["pawn_id"] = int(e["pawn_id"])
 	if e.has("r"):
 		view["r"] = int(e["r"])
+	if e.has("cause"):
+		view["cause"] = str(e["cause"])
 	if e.has("teacher_id"):
 		view["teacher_id"] = int(e["teacher_id"])
 	if e.has("apprentice_id"):
@@ -1010,6 +1013,14 @@ func record_pawn_death(
 			e["last_words"] = str(pawn_data.last_words)
 		e["obituary_narrative"] = _compose_pawn_obituary(pawn_data, pawn_name, cause, settle_nm, killer)
 	_append(e)
+
+	# §6.9: a famine death (starvation/dehydration) is a famine signal — the
+	# living pawns in the same region face the same constraint. The detector
+	# region-attributes those deaths (the dead pawn cannot act or teach).
+	# Deaths are rare; the minimal view keeps this cheap.
+	_ensure_emergence_detector()
+	if _emergence_detector_ref != null:
+		_emergence_detector_ref.observe(_detector_view_of(e))
 
 	if EventBus != null:
 		EventBus.emit(EventBus.EVENT_PAWN_DIED, {

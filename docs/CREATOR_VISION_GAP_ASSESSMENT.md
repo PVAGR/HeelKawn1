@@ -307,6 +307,26 @@ player without losing their accumulated existence."*
   round-trip (rk=458761 → region (9,7), matching the documented F10
   decode). Boot smoke OK, 0 script errors. Deterministic: pure coordinate
   math, no RNG, no kernel-logic change.
+- ✅ Famine-death notice attribution (2026-12-12): audit corrections first —
+  `survival_warning` already carries `pawn_id` (the earlier grep-only audit
+  read past it; no fix needed), while `starvation_event` turned out to be
+  dead config: `record_starvation_event` exists but has ZERO call sites, so
+  the NOTICE type could never fire. The real starvation signal is a famine
+  death, and `pawn_death` events never reached the detector at all
+  (`record_pawn_death` bypasses `record_event`). Now: famine deaths (cause
+  `starvation`/`dehydration`) are observed and region-attributed to the
+  LIVING pawns of the death region (same proven path as famine_warning;
+  the dead pawn is never attributed — it cannot act or teach); non-famine
+  deaths open nothing; the dead `starvation_event` type was removed from
+  `NOTICE_TYPES` + `EMERGENCE_EVENT_TYPES` (the emitter function stays for
+  future callers). `_detector_view_of` gained the compact `"t"` key
+  fallback and copies `cause`. The probe now includes a functional test
+  (stubbed PawnAccess, real detector): a synthetic starvation death opens
+  3 chains for the living region-mates while the dead pawn is excluded
+  and `old_age` opens 0. Verified: probe PASS, boot smoke OK, a8 resident
+  checklist 9/9 (real deaths through the new path), 900t soak identical
+  funnel signature (opened=8 acted=8 shared=4 completed=1), 0 script
+  errors.
 The success criterion is watching HeelKawnians do something **neither creator nor developer
 instructed** ("would it still matter if nobody were watching?"):
 - Define the measurable proof-of-concept test from Contemplations §6.9: agent notices a real

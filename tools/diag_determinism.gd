@@ -18,10 +18,16 @@ const RUN_TO_TICK := 2000
 const FINGERPRINT_INTERVAL := 500
 const FRAME_CAP := 20000
 
+## Optional bound: `--det-to=N` user arg caps the run (free-tier budget);
+## the tick-500/1000 anchors already discriminated the historical fixed-fps
+## divergence, so bounded runs keep the experiment's power.
+var _run_to_tick := RUN_TO_TICK
+var _fp_interval := FINGERPRINT_INTERVAL
+
 var _frame := 0
 var _phase := "boot"
 var _done := false
-var _last_fingerprint_tick := 0
+var _next_anchor := FINGERPRINT_INTERVAL
 
 var _gm: Node = null
 var _tm: Node = null
@@ -30,7 +36,27 @@ var _main: Node = null
 func _al(name: String) -> Node:
 	return root.get_node_or_null("/root/" + name)
 
+## Synchronously finish the pending game_tick cascade. The first harness
+## observation of tick_count == N always has tick N's slots pending
+## (tick_count is assigned inside begin_game_tick_dispatch), so draining from
+## here completes the SAME listener sequence from the SAME start state in
+## every run — the fingerprint then reads transaction-complete state with
+## wall-clock dispatch pacing removed from the measurement entirely.
+func _drain_cascade() -> void:
+	if _gm == null:
+		return
+	var steps := 0
+	while _gm.get("_gt_pending_active") == true and steps < 500:
+		_gm.call("game_tick_step", int(_gm.get("_gt_pending_tick")))
+		steps += 1
+
 func _initialize() -> void:
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--det-to="):
+			_run_to_tick = maxi(100, int(a.get_slice("=", 1)))
+		elif a.begins_with("--det-interval="):
+			_fp_interval = maxi(50, int(a.get_slice("=", 1)))
+	_next_anchor = _fp_interval
 	var gm_trace: Node = root.get_node_or_null("GameManager")
 	if gm_trace != null:
 		if gm_trace.has_method("set_game_tick_trace_enabled"):
@@ -95,11 +121,11 @@ func _fingerprint() -> void:
 		if pd == null:
 			continue
 		var tile = pd.get("tile_pos")
-		rows.append("p=%d tile=%s age=%d life=%s sid=%d hunger=%d thirst=%d rest=%d mood=%d" % [
+		rows.append("p=%d tile=%s age=%d life=%s sid=%d hunger=%.4f thirst=%.4f rest=%.4f mood=%.4f" % [
 			int(pd.get("id")), str(tile if tile != null else "?"),
 			int(pd.get("age")), str(pd.get("life_stage")),
-			int(pd.get("settlement_id")), int(pd.get("hunger")),
-			int(pd.get("thirst")), int(pd.get("rest")), int(pd.get("mood")),
+			int(pd.get("settlement_id")), float(pd.get("hunger")),
+			float(pd.get("thirst")), float(pd.get("rest")), float(pd.get("mood")),
 		])
 	rows.sort()
 	for r in rows:
@@ -128,21 +154,23 @@ func _process(_delta: float) -> bool:
 			_phase = "run"
 			if _tm != null and _tm.has_method("set_speed"):
 				_tm.call("set_speed", 1.0)
-			print("DETMOD: Main ready, running at fixed 1x to tick %d" % RUN_TO_TICK)
+			print("DETMOD: Main ready, running at fixed 1x to tick %d" % _run_to_tick)
 		return false
 	if _phase == "run":
 		var t: int = int(_gm.get("tick_count"))
-		if t - _last_fingerprint_tick >= FINGERPRINT_INTERVAL:
-			_last_fingerprint_tick = t
-			print("DETMOD =================  fingerprint anchor  =================")
+		if t >= _next_anchor:
+			_drain_cascade()
+			print("DETMOD =================  fingerprint anchor (tick=%d, cascade drained)  =================" % t)
 			_fingerprint()
-		if t >= RUN_TO_TICK:
+			_next_anchor += _fp_interval
+		if t >= _run_to_tick:
+			_drain_cascade()
 			_phase = "done"
 			_gm.call("pause")
 			var tm2: Node = root.get_node_or_null("/root/TickManager")
 			if tm2 != null and tm2.has_method("pause"):
 				tm2.call("pause")
-			print("DETMOD =================  FINAL fingerprint  =================")
+			print("DETMOD =================  FINAL fingerprint (tick=%d, cascade drained)  =================" % t)
 			_fingerprint()
 			_done = true
 			quit(0)

@@ -118,6 +118,28 @@ Ordered by dependency, per the transcript's own CHQ-022 dependency order
   `randf()` are only null-fallbacks. Frame-rate-dependent logic at 200x is the
   remaining suspect; v2-vs-v3 sample comparison showed no divergence through
   tick ~3.5k. Full determinism audit required (canon-locked requirement).
+- 🔶 DETERMINISM BOUNDED A/B (2026-12-12, update to the item above): the
+  harness (`tools/diag_determinism.gd`) was rebuilt to fingerprint at
+  **cascade-drained anchors** — the resumable game_tick cascade dispatches
+  across frames, so reading state the moment `tick_count` hits an anchor reads
+  partial-transaction state that varies with wall-clock dispatch pacing (the
+  prior 2026-09-03 "diverges at every anchor even with --fixed-fps" finding is
+  superseded as a measurement artifact; the soak tool already deferred
+  snapshots ~120 frames for the same reason). With drained anchors, two
+  --fixed-fps 60 runs to tick 1000 (anchors every 100, float-precision pawn
+  state) are **bit-identical at every anchor in tiles, needs, settlements,
+  stockpiles, jobs, and pressures — except one self-healing transient: a
+  ±0.13 mood offset on a single pawn near tick 100 that re-converges by the
+  next anchor** (location varies run pair to run pair). Mechanism class:
+  the 6ms wall-clock slice budget groups cascade/transaction work per frame,
+  so discrete events keyed to accumulated progress (work completion → JOY/
+  CONTENTMENT mood events, sampled on `tick % 10`) land 1–3 ticks earlier or
+  later per run; the decaying event state then differs transiently and
+  expires. No behavioral state diverged at bounded scale. The 30k discrepancy
+  (famine 13 vs 20) is plausibly the same jitter crossing discrete thresholds
+  over long horizons; the full 30k audit remains open (budget), and the
+  candidate fix — count-bounded instead of µs-bounded per-frame work, or
+  tick-quantized work progress — is deferred as a kernel cross-cut.
 
 The core acceptance test (adapted from the transcript A8 checklist + observation campaigns):
 - A settlement of 10+ pawns runs 24+ in-game hours unassisted at 1x with **no starvation spiral,
